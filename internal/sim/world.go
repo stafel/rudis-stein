@@ -1,0 +1,593 @@
+package sim
+
+import (
+	"time"
+
+	"github.com/rudisstein/shop-sim/internal/model"
+	"github.com/rudisstein/shop-sim/internal/scenario"
+	"github.com/rudisstein/shop-sim/internal/timeline"
+)
+
+// worldStep is the story-time resolution of the state integration. It is fixed
+// and independent of the run mode: a --speed 1 run and a --window 45m run
+// integrate the same one-minute steps and therefore produce the same state
+// sequence. Everything else (timestamps, tick spacing) is derived from it.
+const worldStep = time.Minute
+
+// Facts are the story constants the integrator needs.
+type Facts struct {
+	Subscribers    int
+	Blocked        int
+	MessageBytes   int64
+	LocalMailBytes int64
+	SpoolMax       int64
+	OwnDomain      string
+	Domains        []string // external domains, own domain is separate
+}
+
+// NewFacts derives the facts from the scenario cast.
+func NewFacts(sc *scenario.Scenario) Facts {
+	return Facts{
+		Subscribers:    sc.Cast.Subscribers,
+		Blocked:        sc.Cast.BlockedRecipients,
+		MessageBytes:   sc.Cast.MessageBytes,
+		LocalMailBytes: 18 * 1024,
+		SpoolMax:       sc.Cast.SpoolMaxBytes,
+		OwnDomain:      "rudisauto.ch",
+		Domains:        append([]string{}, sc.Cast.ExternalDomains...),
+	}
+}
+
+// retryLadder is the MTA retry schedule after the first failure: the classic
+// 15m/30m/1h/2h/4h/8h/16h ladder. It is why one bad campaign keeps producing
+// log lines for days.
+var retryLadder = []time.Duration{
+	15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour,
+	4 * time.Hour, 8 * time.Hour, 16 * time.Hour,
+}
+
+// Domain coordinates for the cumulative counters.
+const (
+	domainOther  = 0 // any external domain that accepts
+	domainBlockA = 1 // the first blocking domain
+	domainBlockB = 2 // the second blocking domain
+	domainOwn    = 3
+	numDomains   = 4
+)
+
+const (
+	classPermanent = 0
+	classTransient = 1
+	numClasses     = 2
+	numCodes       = 2
+)
+
+// Recipient outcome indexes.
+const (
+	recipSent = iota
+	recipBlocked
+	recipDelivered
+	recipBounced
+	recipPending
+	numRecipients
+)
+
+// Snapshot is the world state at a story instant. All counters are cumulative;
+// the engine derives per-tick deltas from them.
+type Snapshot struct {
+	Story time.Duration
+	Phase string
+
+	// Shop
+	ShopUp         bool
+	ShopLoad       float64 // request multiplier; users retry during an outage
+	ShopLatency    float64 // latency multiplier
+	ShopErrorRate  float64 // share of 5xx
+	Orders         float64 // cumulative
+	Revenue        float64 // cumulative, CHF
+	CartsAbandoned float64 // cumulative
+
+	// Mail
+	QueueActive     int
+	QueueDeferred   int
+	SpoolUsed       int64
+	SpoolFull       bool
+	LocalBlocked    bool
+	IMAPLatency     float64
+	LoginFailure    float64
+	CampaignLeft    float64
+	Inbound         float64 // cumulative messages handed to the MTA
+	Sends           float64 // cumulative SMTP transactions started
+	DeliveredTotal  float64 // cumulative
+	BouncedTotal    float64 // cumulative
+	DeferredTotal   float64 // cumulative
+	PermanentErrors float64 // cumulative 550 answers
+
+	// Node level
+	FilesystemAvail int64
+	FDLimit         int
+	CPULoad         float64
+
+	// Tickets
+	TicketRate float64 // per minute at this instant
+	Tickets    float64 // cumulative
+
+	// Cumulative per-domain counters.
+	Attempts   [numDomains][numClasses][numCodes]float64
+	Delivered  [numDomains]float64
+	Deferred   [numDomains]float64
+	Bounced    [numDomains]float64
+	Recipients [numRecipients]float64
+}
+
+// World integrates the incident once and answers state queries by story time.
+type World struct {
+	facts   Facts
+	res     scenario.Resolution
+	tl      *timeline.Timeline
+	samples []Snapshot
+
+	campaignStart time.Duration
+	restartAt     time.Duration
+	dbCommandAt   time.Duration
+	restoreAt     time.Duration // the shop returns at this instant
+	storyEnd      time.Duration
+}
+
+// NewWorld integrates the world state over the (already clipped) timeline.
+func NewWorld(sc *scenario.Scenario, res scenario.Resolution, tl *timeline.Timeline) *World {
+	w := &World{
+		facts:         NewFacts(sc),
+		res:           res,
+		tl:            tl,
+		storyEnd:      tl.Story,
+		campaignStart: -1,
+		restartAt:     -1,
+		dbCommandAt:   -1,
+		restoreAt:     -1,
+	}
+	for _, seg := range tl.Segments {
+		switch seg.Phase.ID {
+		case "campaign":
+			w.campaignStart = seg.Start
+		case "mta-restart":
+			w.restartAt = seg.Start
+		case "db-command":
+			w.dbCommandAt = seg.Start
+		case "restore":
+			// The shop stays broken until 40 percent into the restore.
+			w.restoreAt = seg.Start + seg.Duration()*2/5
+		}
+	}
+	w.samples = make([]Snapshot, int(tl.Story/worldStep)+2)
+	w.integrate()
+	return w
+}
+
+// At returns the state at the given story offset.
+func (w *World) At(story time.Duration) Snapshot {
+	i := int(story / worldStep)
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(w.samples) {
+		i = len(w.samples) - 1
+	}
+	return w.samples[i]
+}
+
+// StoryEnd is the story length the world covers.
+func (w *World) StoryEnd() time.Duration { return w.storyEnd }
+
+// Facts exposes the story constants.
+func (w *World) Facts() Facts { return w.facts }
+
+// Resolution exposes the fault set the world was integrated with.
+func (w *World) Resolution() scenario.Resolution { return w.res }
+
+func (w *World) integrate() {
+	f := w.facts
+	dt := worldStep.Seconds()
+
+	const (
+		sendRate  = 3.0            // campaign messages per second (3.1 MB each, ~75 Mbit/s uplink)
+		drainRate = 3.0            // deliveries per second; the relay is paced by the MTA
+		localRate = 40.0 / 86400.0 // shared mailboxes, messages per second
+	)
+
+	blockedShare := 0.0
+	if f.Subscribers > 0 {
+		blockedShare = float64(f.Blocked) / float64(f.Subscribers)
+	}
+
+	var (
+		queued        float64 // messages in the spool
+		blockedQueued float64 // of those, the ones a 550 will never let go
+		localQueued   float64
+		campaignLeft  = float64(f.Subscribers)
+		spoolFull     bool
+		localBlocked  bool
+
+		// cumulative counters
+		sends     float64
+		inbound   float64
+		delivered float64
+		bounced   float64
+		deferred  float64
+		perm550   float64
+		tickets   float64
+		orders    float64
+		revenue   float64
+		carts     float64
+
+		// newly blocked messages per step, needed for the retry ladder
+		newBlocked = make([]float64, len(w.samples))
+
+		// The last backup predates the deploy: after the restore, the order counter
+		// falls back to this value. That is a real counter reset, not a gap, and it
+		// is what the "data loss" exercise has to find.
+		backupOrders  float64
+		backupRevenue float64
+		deployStart   = w.phaseStart("deploy")
+
+		fault   = w.res.Axes.MTAFault
+		driver  = w.res.Axes.QueueDriver
+		isFlood = driver == scenario.QueueNewsletterFlood
+	)
+
+	for i := range w.samples {
+		story := time.Duration(i) * worldStep
+		phase := w.tl.PhaseAt(story)
+		s := Snapshot{Story: story, Phase: phase.ID, ShopUp: true}
+
+		// ---- what feeds the queue ------------------------------------------------------
+		var sendsThisStep float64
+		if !spoolFull && campaignLeft > 0 {
+			rate := sendRate
+			if !isFlood {
+				rate = 0.05 // a normal trickle of legitimate mail
+			}
+			sendsThisStep = rate * dt
+			if sendsThisStep > campaignLeft {
+				sendsThisStep = campaignLeft
+			}
+			nb := sendsThisStep * blockedShare
+			queued += sendsThisStep
+			blockedQueued += nb
+			campaignLeft -= sendsThisStep
+			sends += sendsThisStep
+			inbound += sendsThisStep
+		}
+		newBlocked[i] = blockedQueued
+
+		// ---- the MTA honouring (or ignoring) a permanent 550 ---------------------------
+		// Counts the messages that reach a ladder step during this integration step.
+		// Analytic, so thousands of stuck messages stay O(steps).
+		retriesThisStep := float64(0)
+		for _, delay := range retryLadder {
+			lag := int(delay / worldStep)
+			if i-lag-1 < 0 {
+				continue
+			}
+			retriesThisStep += newBlocked[i-lag] - newBlocked[i-lag-1]
+		}
+
+		switch fault {
+		case scenario.MTAFaultRetryOn550:
+			// The bug: a permanent error does not remove the message.
+			perm550 += retriesThisStep
+		case scenario.MTAFaultBounceAfter5xx:
+			// Correct behaviour: the message leaves the queue, a bounce is generated,
+			// and the bounce itself arrives as new inbound mail (backscatter).
+			if blockedQueued > 0 {
+				perm550 += blockedQueued
+				bounced += blockedQueued
+				inbound += blockedQueued
+				queued -= blockedQueued
+				blockedQueued = 0
+			}
+		case scenario.MTAFaultNone:
+			// Nothing is rejected; the queue drains normally.
+			blockedQueued = 0
+		}
+
+		// ---- deliveries ----------------------------------------------------------------
+		// Deliveries always proceed, even when the spool is full: each delivery frees
+		// 3.1 MB, which the relay immediately fills again. That sawtooth is what keeps
+		// the spool at 100 percent instead of deadlocking.
+		deliverable := queued - blockedQueued
+		if deliverable < 0 {
+			deliverable = 0
+		}
+		n := drainRate * dt
+		if n > deliverable {
+			n = deliverable
+		}
+		queued -= n
+		delivered += n
+		deferred += n * 0.012 // greylisting
+		inbound += n * 0.012
+
+		// ---- local mail ----------------------------------------------------------------
+		// Shared mailboxes receive a normal trickle; the helpdesk flood raises it.
+		rate := localRate
+		if phase.ID == "imap-degradation" || phase.ID == "cab-detection" {
+			rate *= 3
+		}
+		if localBlocked {
+			// Nothing can be written to the spool: every inbound local message defers.
+			inbound += rate * dt
+			deferred += rate * dt
+		} else {
+			inbound += rate * dt
+		}
+
+		// ---- spool ----------------------------------------------------------------------
+		spoolUsed := int64((queued+localQueued)*float64(f.MessageBytes)) + f.LocalMailBytes
+		if spoolUsed >= f.SpoolMax {
+			spoolUsed = f.SpoolMax
+			spoolFull = true
+		}
+		if spoolFull && spoolUsed < f.SpoolMax-(f.MessageBytes*20) {
+			spoolFull = false
+		}
+		// Local delivery needs real room: at 95 percent the mailbox write fails, and it
+		// only recovers once a quarter of the spool is free again.
+		fullness := float64(spoolUsed) / float64(f.SpoolMax)
+		if fullness >= 0.95 {
+			localBlocked = true
+		} else if fullness < 0.75 {
+			localBlocked = false
+		}
+		if graceRestart(story, w.restartAt, w.res.Axes.Recovery) {
+			// The false hope: after the restart the spool compacts enough for a few
+			// minutes of local delivery, then everything re-blocks. Nothing was fixed.
+			localBlocked = false
+		} else if spoolUsed < f.SpoolMax/2 {
+			localBlocked = false
+		}
+
+		// ---- restart ---------------------------------------------------------------------
+		if w.restartAt >= 0 && story == w.restartAt {
+			switch w.res.Axes.Recovery {
+			case scenario.RecoveryFalseHope:
+				// The queue is re-read, so the active queue looks briefly empty while
+				// the deferred queue is untouched. Nothing is fixed.
+			case scenario.RecoveryTrue:
+				bounced += blockedQueued
+				queued -= blockedQueued
+				blockedQueued = 0
+			}
+		}
+
+		// ---- shop ------------------------------------------------------------------------
+		if deployStart >= 0 && story == deployStart {
+			backupOrders, backupRevenue = orders, revenue
+		}
+		if w.restoreAt >= 0 && story == w.restoreAt {
+			orders, revenue = backupOrders, backupRevenue
+		}
+		s.ShopUp = w.shopUp(story)
+		if s.ShopUp {
+			orderRate := 1.1 / 60.0 // per second
+			orders += orderRate * dt
+			revenue += orderRate * dt * 94.5
+			carts += 0.6 / 60.0 * dt
+		}
+		if !s.ShopUp {
+			s.ShopErrorRate = 1
+			s.ShopLatency = 3.5
+			s.ShopLoad = 1.4 // users retry, so request volume rises during the outage
+		} else if spoolFull {
+			s.ShopLatency = 1.15
+			s.ShopLoad = 1.05
+		} else {
+			s.ShopLatency = 1
+			s.ShopLoad = 1
+		}
+
+		// ---- tickets ---------------------------------------------------------------------
+		rate = w.ticketRate(story)
+		tickets += rate * dt / 60.0
+		s.TicketRate = rate
+		s.Tickets = tickets
+
+		// ---- IMAP and node ---------------------------------------------------------------
+		s.IMAPLatency = 1 + 18*fullness*fullness*fullness
+		if graceRestart(story, w.restartAt, w.res.Axes.Recovery) {
+			s.IMAPLatency = 1.1
+		}
+		if localBlocked {
+			s.LoginFailure = 0.11
+		} else {
+			s.LoginFailure = 0.004
+		}
+		s.FilesystemAvail = f.SpoolMax - spoolUsed
+		s.FDLimit = 1024 - int(300*fullness)
+		s.CPULoad = 0.2 + 3.1*fullness
+		if localBlocked {
+			s.CPULoad += 0.8
+		}
+
+		// ---- snapshot ---------------------------------------------------------------------
+		inFlight := 0
+		if deliverable > 0 {
+			inFlight = min(4, int(deliverable)) // smtpd destination concurrency
+		}
+		s.QueueActive = inFlight
+		s.QueueDeferred = max(0, int(blockedQueued))
+		s.SpoolUsed = spoolUsed
+		s.SpoolFull = spoolFull
+		s.LocalBlocked = localBlocked
+		s.CampaignLeft = campaignLeft
+		s.Inbound = inbound
+		s.Sends = sends
+		s.DeliveredTotal = delivered
+		s.BouncedTotal = bounced
+		s.DeferredTotal = deferred
+		s.PermanentErrors = perm550
+		s.Orders = orders
+		s.Revenue = revenue
+		s.CartsAbandoned = carts
+
+		// Outcome split over domains. The two blocking domains accept nothing, which
+		// is exactly what a permanent 550 means.
+		s.Delivered[domainOther] = delivered * 0.82
+		s.Delivered[domainOwn] = delivered * 0.18
+		s.Bounced[domainBlockA] = bounced * 0.6
+		s.Bounced[domainBlockB] = bounced * 0.4
+		s.Deferred[domainOther] = deferred * 0.7
+		s.Deferred[domainOwn] = deferred * 0.3
+
+		// Attempt counters: accepted, permanently rejected, temporarily deferred.
+		s.Attempts[domainOther][classPermanent][0] = s.Delivered[domainOther]
+		s.Attempts[domainOwn][classPermanent][0] = s.Delivered[domainOwn]
+		s.Attempts[domainBlockA][classPermanent][0] = s.Bounced[domainBlockA] * 0.098
+		s.Attempts[domainBlockB][classPermanent][0] = s.Bounced[domainBlockB] * 0.065
+		code := 0
+		if fault == scenario.MTAFaultNone {
+			// No rejections at all: only the 250 counter moves.
+			code = 0
+		} else {
+			code = 1 // 550
+		}
+		s.Attempts[domainBlockA][classPermanent][code] = perm550*0.6 + s.Bounced[domainBlockA]
+		s.Attempts[domainBlockB][classPermanent][code] = perm550*0.4 + s.Bounced[domainBlockB]
+		s.Attempts[domainOther][classTransient][0] = s.Delivered[domainOther]
+		s.Attempts[domainOther][classTransient][1] = s.Deferred[domainOther]
+		s.Attempts[domainOwn][classTransient][0] = s.Delivered[domainOwn]
+
+		s.Recipients[recipSent] = float64(f.Subscribers) - campaignLeft
+		s.Recipients[recipBlocked] = blockedQueued
+		s.Recipients[recipDelivered] = delivered
+		s.Recipients[recipBounced] = bounced
+		s.Recipients[recipPending] = campaignLeft
+
+		w.samples[i] = s
+	}
+}
+
+// graceRestart reports whether the four-minute false-hope window after the MTA
+// restart is open.
+func graceRestart(story, restartAt time.Duration, recovery string) bool {
+	if restartAt < 0 || recovery != scenario.RecoveryFalseHope {
+		return false
+	}
+	return story >= restartAt && story < restartAt+4*time.Minute
+}
+
+// phaseStart returns the story offset at which the phase starts, or -1.
+func (w *World) phaseStart(id string) time.Duration {
+	for _, seg := range w.tl.Segments {
+		if seg.Phase.ID == id {
+			return seg.Start
+		}
+	}
+	return -1
+}
+
+// shopUp reports whether the shop serves requests at the story instant.
+func (w *World) shopUp(story time.Duration) bool {
+	switch w.res.Axes.OperatorAction {
+	case scenario.OperatorNone, scenario.OperatorFeatureFlag:
+		// Nothing is broken, or the feature flag is flipped safely.
+		return true
+	default:
+		if w.dbCommandAt < 0 || story < w.dbCommandAt {
+			return true
+		}
+		if w.restoreAt < 0 {
+			return false
+		}
+		return story >= w.restoreAt
+	}
+}
+
+// ticketRate is the helpdesk ticket rate per minute at the story instant.
+//
+// The most important value in this function is the one that is missing: during
+// outage-unnoticed the shop is down and nobody files a ticket for an hour.
+func (w *World) ticketRate(story time.Duration) float64 {
+	phase := w.tl.PhaseAt(story)
+	switch phase.ID {
+	case "imap-degradation":
+		start := w.phaseStart("imap-degradation")
+		elapsed := (story - start).Minutes()
+		switch {
+		case elapsed < 0:
+			return 0
+		case elapsed > 60:
+			return 4
+		default:
+			return 4 * elapsed / 60
+		}
+	case "cab-detection":
+		return 3
+	case "mta-restart":
+		return 5
+	case "db-command":
+		return 0.5
+	case "outage-unnoticed":
+		return 0
+	case "outage-noticed":
+		elapsed := (story - w.phaseStart("outage-noticed")).Minutes()
+		if elapsed < 20 {
+			return 28
+		}
+		return 9
+	case "artifact-rescue":
+		return 6
+	case "restore":
+		if story < w.phaseStart("restore")+40*time.Minute {
+			return 5
+		}
+		return 1.2
+	case "recovery-tail":
+		return 0.8
+	default:
+		return 0
+	}
+}
+
+// DomainName maps a domain index to a hostname.
+func (w *World) DomainName(idx int) string {
+	f := w.facts
+	switch idx {
+	case domainBlockA:
+		if len(f.Domains) > 0 {
+			return f.Domains[0]
+		}
+		return "gmx.ch"
+	case domainBlockB:
+		if len(f.Domains) > 1 {
+			return f.Domains[1]
+		}
+		return "bluewin.ch"
+	case domainOwn:
+		return f.OwnDomain
+	default:
+		return f.Domains[min(len(f.Domains)-1, 2)]
+	}
+}
+
+// ServiceVersion returns the service version in effect at the story instant. The
+// weekly deploy and the restore both change it, which makes the version label
+// worth looking at.
+func (w *World) ServiceVersion(sc *scenario.Scenario, story time.Duration) string {
+	deployAt := w.phaseStart("deploy")
+	restoreAt := w.phaseStart("restore")
+	if deployAt >= 0 && story >= deployAt && (restoreAt < 0 || story < restoreAt) {
+		return sc.Cast.DeployVersion
+	}
+	return sc.Cast.PreviousVersion
+}
+
+// Untraced reports whether a service emits no spans at all.
+func Untraced(service string) bool {
+	for _, s := range model.UntracedServices() {
+		if s == service {
+			return true
+		}
+	}
+	return false
+}

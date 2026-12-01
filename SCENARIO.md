@@ -1,0 +1,186 @@
+# SCENARIO — "the newsletter Friday" (rudisauto.ch)
+
+The single incident every preset of this simulator tells, and what the data must
+show. Source of truth: `postmortem.md`. Everything below is the *story*; the
+YAML `scenarios/newsletter-leak.yaml` is the machine-readable version of the same
+facts (timings and cast there, fault axes in the presets).
+
+The story is German-Swiss corporate reality: log messages from the shop and CI are
+English (like the code), business-facing lines — helpdesk tickets, CAB mail,
+security report — are German. Students must handle both.
+
+---
+
+## 1. Cast
+
+| Element | Value |
+|---|---|
+| Company / shop | Rüdis Auto AG, `www.rudisauto.ch` (shop), `shop-api` behind it |
+| Mail infra | `mail01.rudisauto.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced** |
+| Shop SMTP path | `mail-relay` (the app's SMTP client wrapper) → `mail01` |
+| Newsletter | feature "Kunden-Newsletter", `newsletter-worker` batch job, deployed Friday evening as `v1.4.0` |
+| Recipients | **12 400** verified customers, 6 external domains + own domain |
+| Message | single message, **3.1 MB** (inline images), all recipients in `To:` (in the default preset) |
+| Blocking targets | `gmx.ch` and `bluewin.ch` answer `550 5.7.1 SPAM filter has blocked this source IP` for **6 700** recipients (54 %) |
+| Local mailboxes | `security@`, `newsletter@`, `jobs@`, `hrdienst@` ("Spezialthemen-Postfächer") |
+| Backup | last successful backup **Friday, before the deploy** |
+| Deployment pipeline | `delivery` — no artifact history, one developer, no rollback |
+
+Numbers are chosen so the arithmetic survives a curious student:
+
+- one 3.1 MB message × 12 400 recipients ≈ **38.4 GB** of outbound `DATA` on a
+  mail host with a **20 GB** spool ⇒ the spool fills up with one campaign;
+- 6 700 permanently failing recipients that are never removed keep ≈ **21.8 GB**
+  pinned, more than the 20 GiB spool can hold, so the spool sits at 100 % and
+  even *local* delivery — which shares the spool — fails from Saturday on.
+
+---
+
+## 2. Story timeline
+
+`T0` = story offset 0. Idle segments are collapsed to zero wall time by default
+(`--keep-idle` to restore them) but **still advance world state**.
+
+| # | Phase id | Kind | Story start | Duration | Story label | What happens |
+|---|---|---|---|---|---|---|
+| 1 | `pre-deploy` | active | 0 | 90 m | Fri 18:00–19:30 | Healthy shop, healthy mail, ~3 req/s, few mails |
+| 2 | `deploy` | active | 90 | 10 m | Fri 19:30–19:40 | `newsletter-worker v1.4.0` deployed; dev sends himself one newsletter (1 recipient, 3.1 MB) — works |
+| 3 | `gap-fri-night` | **idle** | 100 | 800 m | → Sat 09:00 | nothing emitted; no state change of interest |
+| 4 | `campaign` | active | 900 | 60 m | Sat 09:00–10:00 | campaign `NL-2024-11` to 12 400 recipients, one SMTP transaction each, `To:`-header with all addresses |
+| 5 | `spam-loop` | active | 960 | 180 m | Sat 10:00–13:00 | `550` answers on 6 700 recipients; retried anyway with backoff; spool 12 % → 100 %; queue never drains |
+| 6 | `gap-weekend` | **idle** | 1140 | 2580 m | → Mon 08:00 | spool reaches 100 %, first `ENOSPC`, local delivery starts deferring; users notice nothing yet |
+| 7 | `imap-degradation` | active | 3720 | 150 m | Mon 08:00–10:30 | IMAP `FETCH` p95 ×20, login failures, helpdesk tickets ramp, no new mail in special-topic mailboxes |
+| 8 | `gap-monday` | **idle** | 3870 | 2670 m | → Wed 07:00 | incident still open; queues/tickets unchanged |
+| 9 | `cab-detection` | active | 6540 | 45 m | Wed 07:00–07:45 | `security@` receives the Monday-evening disclosure report (sent by a customer), CAB meets, privacy incident declared |
+| 10 | `mta-restart` | active | 6585 | 30 m | Wed 07:45–08:15 | `mail01` restarted: metric **gap**, queue resets to 0, deliveries flow again, 4 m later the spool refills from the still-queued flood |
+| 11 | `db-command` | active | 6615 | 2 m | Wed 08:15–08:17 | developer runs `DELETE FROM newsletter_recipients …` on production → `shop-api` panics, `shop-web` 5xx |
+| 12 | `outage-unnoticed` | active | 6617 | 60 m | Wed 08:17–09:17 | 100 % 5xx, orders 0, **no tickets yet** (monitoring alone flags it) |
+| 13 | `outage-noticed` | active | 6677 | 120 m | Wed 09:17–11:17 | helpdesk flood, on-call wakes up, `delivery` build of old artifact fails (no history) |
+| 14 | `artifact-rescue` | active | 6797 | 60 m | Wed 11:17–12:17 | attempts to rebuild/roll back: pipeline errors, missing artifact, no tag |
+| 15 | `restore` | active | 6857 | 120 m | Wed 12:17–14:17 | Friday backup restored; shop returns; orders from Fri 19:40 → Wed 12:17 are gone |
+| 16 | `recovery-tail` | active | 6977 | 60 m | Wed 14:17–15:17 | healthy again, burn-rate charts, data-loss discovery |
+
+**Totals** — story 7 037 min (≈ 4.9 days), of which **987 min (16 h 27 m) are
+active** and 6 050 min idle. Idle collapse is what makes the story watchable.
+
+### Wall-clock mapping
+
+| Mode | Formula | Full story takes |
+|---|---|---|
+| `--speed 1` | 1 story-min = 1 wall-min | 16 h 27 m |
+| `--speed 50` | 1 story-min = 1.2 wall-s | **19 m 44 s** (recommended live) |
+| `--speed max` | flow-controlled | seconds to minutes, throughput bound |
+| `--window 45m` | 987 story-min → 45 wall-min (1 wall-min ≈ 21.9 story-min) | 45 m of data, 180 scrapes at 15 s |
+| `--window 90m` | 1 wall-min ≈ 11 story-min | 90 m of data, 360 scrapes — better resolution |
+
+At `--window 45m` the shortest phases are thin: `mta-restart` (30 story-min)
+covers ≈ 1 m 22 s of wall time ≈ **5 scrape points**. That is enough to see the
+gap and the reset, not enough to see a trend — use `--window 90m` when the
+restart is the lesson. This is the single documented limitation of compressed
+mode.
+
+---
+
+## 3. Variant axes and presets
+
+Axis values are enumerated in `DESIGN.md §6.2`. Presets:
+
+| Preset | disclosure | mta_fault | queue_driver | recovery | operator_action | One-line pitch |
+|---|---|---|---|---|---|---|
+| **`leak-to-field`** (default) | `to_field` | `retry_on_550` | `newsletter_flood` | `restart_false_hope` | `db_delete_where` | The postmortem, unchanged |
+| `bcc-flood` | `bcc_ok` | `retry_on_550` | `newsletter_flood` | `restart_false_hope` | `db_delete_where` | Same technical failure without the privacy incident |
+| `spam-block-loop` | `bcc_ok` | `retry_on_550` | `reputation_only` | `restart_false_hope` | `feature_flag_disable` | No campaign at all: reputation alone, and the "fix" is done correctly |
+| `bounce-storm` | `bcc_ok` | `bounce_after_5xx` | `newsletter_flood` | `restart_true` | `db_delete_where` | MTA behaves correctly; the mail server still drowns in 6 700 bounces |
+| `clean-run` | `bcc_ok` | `none` | `newsletter_flood` | `restart_true` | `none` | Control group: the same week, nothing breaks |
+
+`--set mta_fault=bounce_after_5xx --set recovery=restart_true` composes any
+point in the space; `--randomize-variant` draws one deterministically from the
+seed.
+
+### 3.1 What each variant must produce
+
+**Timings never change between variants** — only fault semantics. Any deviation
+there is a bug, and the digest test catches it.
+
+| Variant | Distinctive metric evidence | Distinctive log/trace evidence |
+|---|---|---|
+| `leak-to-field` | `newsletter.recipients=12400` on one trace; `smtp.delivery.attempts_total{class="permanent",code="550"}` reaches ~45 000 with `result_total{outcome="delivered"}` flat for those domains; spool → 100 % | campaign span carries `newsletter.mode=to_field`; IMAP `FETCH` p95 ×20; `security@` message log line at `cab-detection` |
+| `bcc-flood` | identical queue/spool curves, **no** `newsletter.mode=to_field`, and 12 400 separate `to=<kunde.…>` lines instead of one `To:` header | no disclosure ticket; everything else identical to default |
+| `spam-block-loop` | queue low but **never zero**, `attempts_total{class="permanent"}` climbing on a base of ~3 msg/min instead of a campaign burst; the spool crosses 100 % far more slowly (it takes days of trickle, not one campaign) | no campaign span at all; `feature_flag_disable` audit line instead of a `DELETE`; **shop stays up** (no 5xx cliff) |
+| `bounce-storm` | `attempts_total{class="permanent"}` rises but `result_total{outcome="bounced"}` also rises; the deferred queue ends at **0** and the spool returns to baseline instead of staying pinned; a second wave of inbound bounce messages spikes the queue again | `postfix/bounce` lines, DSN generation per 550; restart genuinely fixes it, `recovery` shows a clean return to baseline |
+| `clean-run` | all baseline; campaign drains normally; no `550` series at all; spool never fills; no counter reset | no incidents; useful as "what a working dashboard looks like" before the real run |
+
+Two comparison exercises depend on this: bcc-flood vs default (same failure, no
+leak) and bounce-storm vs default (correct MTA handling, different failure
+mode). Keep both sets of data around — they are cheap.
+
+---
+
+## 4. Signal expectations per phase
+
+Format: **metrics** / **traces** / **logs**. `▲` = rising, `▼` = falling,
+`=` = steady.
+
+| Phase | Metrics | Traces | Logs |
+|---|---|---|---|
+| `pre-deploy` | `http.server.request.duration` p95 ≈ 120 ms `=`; orders ≈ 1/min; queue ≈ 0 for `postfix.qmgr.messages`; spool 12 % `=` | browse → cart → checkout traces, all OK | access logs, occasional `INFO` |
+| `deploy` | new series appear: `newsletter.job.duration`, `newsletter.recipients`; deploy counter +1 | `delivery.pipeline` span (build, deploy); test-send SMTP client span, 1 recipient | `Deployed newsletter-worker v1.4.0`, `Test send to self: OK (1 recipient in 4.2s)` |
+| `campaign` | `newsletter.recipients{outcome=sent}` → 12 400 ▲; queue rises until the spool caps it at ~6 600; spool 12 % → 100 % ▲; `smtp.delivery.attempts_total{code="250"}` follows deliveries | **one** campaign span with `newsletter.recipients=12400`; ~66 k sampled request traces from background traffic | one `queued as` line per recipient with `to=<kunde.…@domain>`, **one 421 KB `To:` header** in the default variant |
+| `spam-loop` | `attempts_total{class="permanent",code="550"}` ▲ to ~45 000 by the end; `result_total{outcome="delivered"}` flat for `gmx.ch`/`bluewin.ch`; deferred queue → ~6 600; spool → 100 % | retry attempts appear as **separate** short client spans (no parent campaign span — correlation is gone) | `550 5.7.1 SPAM filter has blocked this source IP`, then `status=deferred (host gmx.ch said: 550 …)`; no explanation, no trace ids |
+| `gap-weekend` (idle) | no samples — **staleness gap**; last value still queryable | no spans | no logs from shop; a single `postfix` line at resume shows the damage |
+| `imap-degradation` | `dovecot.imap.command.duration{command="FETCH"}` p95 180 ms → 4.2 s ▲; `imap.login.failures` ▲; `node_filesystem_avail_bytes` ↓ toward 0; `special mailbox new mail = 0` since Sat | IMAP is **untraced** — no spans, only metrics + logs | `writing message: No space left on device`, `Helpdesk-Ticket #4471: E-Mail-Client reagiert nicht`, `Postfach jobs@ hat seit Samstag keine neuen Mails` |
+| `gap-monday` (idle) | gap | — | — |
+| `cab-detection` | error-budget burn ▲; queue still full; spool 100 % | none related to mail | `Mail von externer Adresse an security@: Newsletter-Verteiler offengelegt`, CAB protocol line, incident declared |
+| `mta-restart` | `dovecot.imap.command.duration` p95 back to baseline for ~4 story-minutes, `node_filesystem_avail_bytes` briefly above 0, then everything re-blocks; **`messages_deferred` never drops** | none | `restart requested by operator`, `queue re-read`, then the same `550` lines again |
+| `db-command` | `http.server.request.count{status=500}` 0 → 100 % ▲ in <1 m; `shop.orders.completed` → 0; `db.client.connections.usage{state="used"}` → max | first failing traces: `shop-web` 500 with `shop-api` child `pq: syntax error`; then no traces at all for some routes (process dead) | developer command line (audit log), `FATAL: terminating connection due to administrator command`, panic stack traces, `502` at the edge |
+| `outage-unnoticed` | 100 % 5xx `=`; orders 0; **no ticket metric** | all failing | access logs 500s, repeated panics, **no business logs** |
+| `outage-noticed` | ticket rate ▲ sharply; burn rate alarm fires; `delivery` job failures ▲ | failed pipeline spans | `Helpdesk-Ticket … Shop nicht erreichbar`, on-call page, `build failed: no artifact for tag v1.3.9` |
+| `artifact-rescue` | deploy attempts 0 successes; `delivery.build.failures` ▲ | failing CI spans | `git describe` errors, `Artifact nicht gefunden`, `Rollback nicht möglich` |
+| `restore` | 5xx → 0 in one step at the restore point; queue empty; spool ~12 % | healthy traces resume with a new `service.version` | `Restore from backup 2024-11-29 (Friday) started/finished`, `Datenverlust seit Freitag möglich` |
+| `recovery-tail` | orders resume but `shop.orders.completed` shows a **counter reset**; revenue gap | healthy | data-loss investigation lines, postmortem meeting invite |
+
+Counter resets, staleness gaps, missing traces for a working component, and
+uncorrelated logs are all intentional. They are the reason this is not just a
+"make a dashboard go red" toy.
+
+---
+
+## 5. Student checklist (what a good investigation finds)
+
+Hand out without the answers (`docs/exercises.md`); the facilitator version with
+timestamps, trace IDs and queries is `docs/answers.md`.
+
+1. **When did the mail server start failing, and what was the first signal?**
+   (Answer shape: `spam-loop`, first `550`, not the Monday helpdesk tickets.)
+2. **Why did local delivery stop while the outbound queue was the problem?**
+   (Shared spool, not separate queues.)
+3. **Which domains rejected the mail, with which code, and what did the MTA do
+   with a permanent 5xx?** (`retry_on_550` ⇒ semantics violation: permanent
+   errors must remove the message.)
+4. **Was the Wednesday restart a fix?** (No: series gap + queue reset + refill.)
+5. **What caused the shop outage, and how long was it undetected?** (Destructive
+   `DELETE`; ~60 min with zero tickets.)
+6. **Can you correlate a shop error to the failing database statement?** (Trace
+   `pq: syntax error` → but no link to the audit log: correlation gap.)
+7. **What data was lost and how do you prove it from telemetry?**
+   (Counter reset + orders gap Fri 19:40 → Wed 12:17.)
+8. **Was customer data exposed, when, and how do you know?** (Only in
+   `leak-to-field`/`to_field`: header size, `newsletter.mode`, disclosure mail.)
+9. **Which alerts would have shortened this by hours?** (Queue age, permanent-
+   error ratio, `5xx` rate, disk usage — all derivable from emitted series.)
+10. **Which signals were useless and why?** (Uncorrelated MTA logs, no IMAP
+    traces, vendor-style metric names.)
+
+---
+
+## 6. Deliberate traps (facilitator notes)
+
+| Trap | Where | Intended friction |
+|---|---|---|
+| Two metric vocabularies | `postfix.*`/`dovecot.*` vs `http.server.*` | no single query answers "is mail healthy" |
+| Untraced mailbox delivery | entire `mail01` | you cannot trace a mailbox; you must infer from metrics + logs |
+| Correlated-looking but unrelated 500s | `db-command` → panic | the *cause* is in an audit log, not in a span |
+| Silent restart | `mta-restart` | `increase()` over the gap looks like recovery, `rate()` hides it |
+| Idle gaps | all `idle` phases | naive `avg_over_time` over the whole window is misleading |
+| One trace for 12 400 sends | `campaign` | trace volume ≠ user impact |
+| Bounce backscatter | `bounce-storm` | fixing the MTA creates a *new* inbound flood |

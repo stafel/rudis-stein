@@ -1,0 +1,63 @@
+# Live run with the control API, for demonstrating the incident in class.
+#
+#   kubectl -n otel-lab port-forward svc/shop-sim 8081:8081
+#   curl -X POST localhost:8081/control/pause
+#   curl localhost:8081/status
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-sim
+  namespace: otel-lab
+  labels:
+    app.kubernetes.io/name: shop-sim
+    app.kubernetes.io/part-of: otel-lab
+  annotations:
+    shop-sim.dev/synthetic: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: shop-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shop-sim
+        app.kubernetes.io/part-of: otel-lab
+    spec:
+      restartPolicy: Always
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: shop-sim
+          image: localhost/shop-sim:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --otlp=otel-collector:4317
+            - --speed=50
+            - --variant=leak-to-field
+            - --anchor=now
+            - --profile=vm
+            - --control=:8081
+          ports:
+            - {name: control, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 3
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-sim
+  namespace: otel-lab
+  labels:
+    app.kubernetes.io/part-of: otel-lab
+spec:
+  selector:
+    app.kubernetes.io/name: shop-sim
+  ports:
+    - {name: control, port: 8081, targetPort: 8081}

@@ -1,0 +1,9 @@
+.git
+.gitignore
+.venv
+docs
+*.md
+deploy
+Containerfile
+.containerignore
+Makefile

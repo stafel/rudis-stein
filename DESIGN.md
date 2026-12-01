@@ -1,0 +1,438 @@
+# shop-sim — design
+
+A **telemetry-only** simulator for the email/newsletter incident described in
+`postmortem.md`. It fabricates OpenTelemetry signals (metrics, traces, logs) that
+look exactly like the ones a small self-built online shop plus its mail server
+would emit during that incident, and pushes them over OTLP to a collector the
+students control.
+
+It is a **teaching device**, not an emulator: there is no HTTP listener, no SMTP
+client, no database, no mailbox. Nothing that could be probed exists. Only
+signals exist.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+- Produce a **coherent, causally closed** incident: metrics agree with logs,
+  traces agree with metrics, and the story is discoverable from the data alone
+  (nobody gets a narrative handout with the timestamps in it).
+- **Deterministic**: same seed + same variant ⇒ byte-identical signal set,
+  independent of run mode, speed, wall-clock anchor, parallelism or how many
+  times it is run.
+- **Three time regimes** from one binary: real time (live in class), N× speed
+  up, and "as instant as it gets" bulk load for pre-staging a student VM.
+- **Two vocabulary worlds** on purpose: the shop speaks OTel semantic
+  conventions, the mail server speaks Postfix/Dovecot-style metric names and
+  uncorrelated log lines. Correlating them is part of the exercise.
+- Cheapest possible footprint so it fits on a small VM: single static binary,
+  ~15 MB distroless image, runs as a k3s `Job` (bulk load) or `Deployment`
+  (live), or under `docker-compose` for a local smoke test.
+
+### Non-goals
+
+- No load generation against real services, no protocol conformance, no
+  exploitable SMTP/IMAP behaviour.
+- No perfect fidelity to a real Postfix. Where realism and pedagogy conflict,
+  the simulator picks the version students can *reason about*.
+- Not a chaos-engineering tool for production clusters. Every manifest here is
+  namespaced to the lab and explicitly annotated as synthetic.
+- No Grafana dashboards are shipped (students build them). Only the collector,
+  backends and an optional smoke-test stack are provided.
+
+---
+
+## 2. Where the data goes
+
+```
+                     ┌───────────────────────────── VM / k3s namespace: otel-lab
+ shop-sim ──OTLP/gRPC│   otel-collector  ──┬──► Prometheus (metrics, 15s)
+ (Job or Deployment) │   :4317             ├──► Loki     (logs)
+                     │   memory_limiter,   └──► Tempo    (traces)
+                     │   batch, retry
+                     └─────────────────────────────┬──► Grafana :3000
+                                                   └── datasources pre-wired
+```
+
+- Transport: **OTLP over gRPC** (`:4317`). OTLP/HTTP is not implemented; every
+  standard collector deployment has gRPC on by default, and gRPC keeps the
+  instant-load path fast.
+- The simulator sends **already-batched, already-timestamped** requests. It does
+  not rely on the collector to fix ordering or timing, because instant load
+  depends on full control over sample timestamps (`§5`).
+- The collector is expected to be **the students' own**; the lab stack in
+  `deploy/` is the reference implementation and the smoke-test target.
+
+---
+
+## 3. Architecture
+
+```
+scenario YAML (embedded, overridable)
+        │
+        ▼
+┌──────────────────┐   variant resolution    ┌─────────────────┐
+│ scenario.Load    │────────────────────────►│ effective axes  │
+└──────────────────┘   (--variant | --set |  └─────────────────┘
+                        --randomize-variant)
+        │
+        ▼
+┌──────────────────┐
+│ timeline.Build   │   story phases → segments, idle collapse,
+└──────────────────┘   story↔wall mapping
+        │
+        ▼
+┌──────────────────┐   virtual clock ticks (story time)
+│ sim engine       │───┬─► world state: queue depth, spool bytes,
+└──────────────────┘   │   delivery outcomes, error rate, DB pool …
+        │              │
+        │              └─► derived: are we disk-full? are 550s retried?
+        │                  is the shop down? → these are *computed*,
+        │                  never scripted per-signal
+        ▼
+┌──────────────────┐
+│ emitters         │ metrics (incl. histograms) │ traces │ logs
+└──────────────────┘
+        │
+        ▼
+┌──────────────────┐
+│ otlp.Client      │ batch, split, retry, throttle (--speed max backpressure)
+└──────────────────┘
+```
+
+Key rule: **the world state is integrated, the signals are derived from it.**
+Queue depth is not a hardcoded ramp, it is `∫(arrivals − departures) dt`, and
+deferral counters are incremented by the same retry loop that produces the MTA
+log lines. This is what stops a student from finding a contradiction (e.g. a
+queue that shrinks while the deferral rate rises) and losing trust in the data.
+
+Background traffic (browsing, carts, orders) runs on its own generator so
+dashboards are never empty and the outage phase has a visible cliff rather than
+"the only series stopped".
+
+---
+
+## 4. Determinism
+
+Determinism is a hard requirement: the facilitator's answer key contains literal
+trace IDs and log lines, and two students must be able to compare screens.
+
+Rules:
+
+1. **No shared RNG stream.** Every random decision is
+   `hash(seed, entity_id, purpose, index)` (splitmix64 over FNV-1a of the UTF-8
+   parts). Adding a draw for one recipient cannot shift another's outcome.
+2. **No wall clock in generation.** All timestamps derive from the story
+   timeline. `time.Now()` is used only to place the anchor (`--anchor now`) and
+   to pace emission.
+3. **No map iteration in emission order.** Label sets are sorted; services and
+   series are emitted in declared order.
+4. **No dependence on pacing.** Two runs with the same configuration produce
+   byte-identical streams, including ordering, and that is asserted by a digest
+   test over metrics, logs and spans. Across *different* compression windows the
+   guarantee is deliberately weaker, and it is worth stating precisely: the event
+   stream (logs, spans, trace ids) is identical, the metric series set and the
+   final cumulative value of every counter are identical, but per-sample
+   aggregation windows differ because tick boundaries fall elsewhere. Sample
+   granularity is a property of the run, not of the incident.
+5. **Variant selection is deterministic too.** `--randomize-variant` picks axes
+   with draws derived from the seed, so the same seed reproduces the same random
+   variant. `shop-sim variants --randomize --seed 7` prints the pick without
+   emitting.
+
+Per-entity identity (trace IDs, span IDs, per-recipient DSN outcomes) is
+generated from `(seed, entity)` so that a recipient's fate — accepted, deferred,
+`550` — is fixed for the whole scenario, even though it is retried fifty times.
+
+---
+
+## 5. Time model
+
+### 5.1 Story time
+
+The scenario declares phases in **story time**, starting at story offset 0
+(virtually "Friday 18:00"). Durations are story minutes/hours, e.g. the outage
+is 180 story-minutes even though it was 6 real hours — the story is already
+compressed in the data (the postmortem's six hours are not useful to plot; the
+*shape* is).
+
+Two segment kinds:
+
+- `active` — signals are emitted for the whole span.
+- `idle` — nights and weekends. Signals stop; **world state keeps advancing**
+  analytically (queues grow, spool fills, counters drift), so the first active
+  segment after a gap starts from a believable state. This is what makes
+  "no new mail since Saturday" true in the data rather than merely asserted in
+  a log line.
+
+Idle segments collapse to zero wall time by default (`--keep-idle` restores
+them). Their story time still advances, so they appear in logs as a jump and in
+metrics as a genuine **series gap** — staleness is a teaching target, not an
+accident.
+
+### 5.2 Wall mapping
+
+One timeline, three pacing modes:
+
+| Mode | Flag | Wall duration of an active segment | Use |
+|---|---|---|---|
+| Real time | `--speed 1` | story duration | live demo in class |
+| Speed up | `--speed N` | story duration ÷ N | 16 h of story in ~20 min at N=50 |
+| Instant | `--speed max` | as fast as the collector accepts | pre-staging a VM |
+| Compressed | `--window W` (implies max throughput) | share of `W` | instant load with human-readable graphs |
+
+`wall(story_t)` = anchor + (active story elapsed before `story_t`) ÷ scale,
+where `scale = N` for real time/speed-up and `scale = activeStory / W` for
+compressed mode.
+
+**Why compressed mode exists.** Loki and Tempo accept backdated data happily —
+five days of logs can be dumped in seconds. Prometheus does not: appending
+samples older than the head's 2-hour block window fails with
+`out of bounds`. So in compressed mode the *entire* active story is mapped onto
+the last `--window` (default **45m**, `--window 90m` for more resolution) and
+written in chronological order, so each sample lands inside Prometheus's
+acceptance horizon and students still see ramps, cliffs and gaps on a 15s
+scrape interval at 1m/5m resolution.
+
+| Window | Samples/series at 15s | Prometheus 2.x safe | Notes |
+|---|---|---|---|
+| 30m | 120 | yes | cramped, short phases are 3–4 points |
+| 45m | 180 | yes | **default** |
+| 90m | 360 | yes | better resolution, recommended in class |
+| ≥2h | 480+ | no | needs Mimir or `out_of_order_time_window` |
+
+For Mimir/long-retention setups, `--anchor historical` keeps the true
+Fri→Wed wall-clock timestamps (idle gaps included) instead. Documented, opt-in,
+and the one thing that can silently lose metric samples if a student picks it
+with plain Prometheus.
+
+### 5.3 Emission pacing
+
+- Real time / speed-up: a scheduler walks **wall-spaced** ticks of one metric
+  interval (default 15 s), sleeps until `wall(tick)`, emits, repeats. The story
+  time covered by one tick is `interval × scale`, so at `--speed 50` a tick
+  covers 12.5 story-minutes and the run lasts `987 min / 50 ≈ 20 min`. Samples
+  always arrive at a realistic 15 s spacing, whatever the speed.
+- Events are generated on a fixed story-time grid (one-second buckets for
+  requests, one-minute buckets for mail and tickets) that is independent of tick
+  spacing, which is why the event stream does not change with the window.
+- Instant: no sleeping at all; the same ticks are turned into requests as fast
+  as the collector accepts them, strictly in chronological order per signal
+  family, one request at a time. Ordering beats parallelism here: Prometheus
+  rejects out-of-order samples, so a 45 m load is 541 sequential requests taking
+  about 1.6 s, which is fast enough and cannot corrupt the timeline.
+- `--skip-idle` (default on) / `--keep-idle`, `--from`, `--to`, `--phase <id>`
+  select a sub-range of story time for targeted demos.
+
+---
+
+## 6. Scenario and variants
+
+### 6.1 Schema
+
+One YAML per incident (`scenarios/*.yaml`, embedded in the binary with `go:embed`
+and overridable by path). It holds:
+
+- `metadata` (name, description, seed),
+- the cast (`shop`, `mail`, `cast` — domains, subscriber count, service names),
+- `phases` (story timeline, kind active/idle, duration, story label),
+- `volume` (baseline req/s, metric interval, span sampling),
+- `variants` — named presets over fault axes.
+
+**Scenario files carry timings; variants carry faults only.** A variant may not
+change a phase duration, a service name or a metric name. Consequence: the
+facilitator's timeline, the exercise sheet and the answer key stay valid across
+all variants, and a class can split into groups with different variants and
+still compare dashboards.
+
+### 6.2 Axes
+
+| Axis | Values | What it controls |
+|---|---|---|
+| `recipient_disclosure` | `to_field`, `bcc_ok`, `bcc_missing_to_empty` | 12 400 addresses in `To:`, a single 3.1 MB message, vs. correct `Bcc:`. Drives privacy-leak evidence and message size/`DATA` duration. |
+| `mta_fault` | `retry_on_550`, `bounce_after_5xx`, `none` | Whether a permanent `550 SPAM filter has blocked this source IP` is honoured or retried forever. |
+| `queue_driver` | `newsletter_flood`, `reputation_only` | Whether the queue is fed by the 12 400-recipient campaign or only by a normal trickle of mail against a blocked source IP. |
+| `recovery` | `restart_false_hope`, `restart_true` | Whether the Wednesday MTA restart clears the queue (then re-ramps) or actually fixes it. |
+| `operator_action` | `db_delete_where`, `feature_flag_disable`, `none` | The Monday/Wednesday "quick fix": a destructive `DELETE` (shop down), a safe flag flip (shop stays up), or nothing. |
+
+The composed axes are exactly what produces the local-delivery starvation:
+`550` + retry ⇒ permanent failure never removes the message ⇒ spool grows ⇒
+`ENOSPC` ⇒ *all* delivery, local included, defers ⇒ the special-topic mailboxes
+receive nothing since Saturday. Nothing about "internal mail stops" is scripted.
+
+### 6.3 Presets
+
+`leak-to-field` (default, = the postmortem), `bcc-flood`, `spam-block-loop`,
+`bounce-storm`, plus `--set axis=value` for a custom point in the space and
+`--randomize-variant` for a fold drawn deterministically from the seed.
+
+---
+
+## 7. Signal inventory
+
+Services (all `service.name` values): `shop-web`, `shop-api`, `catalog`,
+`cart`, `checkout`, `customer`, `newsletter-worker`, `mail-relay` (the shop's
+SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
+`ticketing` (helpdesk).
+
+| Family | Shape | Deliberate characteristics |
+|---|---|---|
+| HTTP server (shop) | `http.server.request.duration` histogram + `http.server.request.count` | OTel semconv, `http.route`, `http.response.status_code`; 100% 5xx during outage |
+| Business | `shop.orders.completed`, `shop.revenue.total`, `shop.cart.abandoned` | go to zero at the outage; data-loss window visible after restore |
+| DB | `db.client.connections.usage{state}`, query duration histogram | pool exhaustion is *derived* from error+retry rate, not scripted |
+| Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes` | Postfix-style names, no OTel semconv |
+| Mail delivery | `smtp.delivery.attempts_total{class,code,remote_domain}`, `smtp.delivery.result_total` | `class="permanent"` climbing with `delivered` flat is the smoking gun |
+| Spool | `postfix.qmgr.spool_used_bytes`, `spool_max_bytes` | crosses 100% ⇒ `ENOSPC` logs |
+| IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `imap.login.failures` | latency cliff Monday |
+| Host | `node_filesystem_avail_bytes`, `node_cpu`, `process_open_fds` | the disk-full story at the OS level |
+| Traces | HTTP server span → client span (SMTP) → internal; batch job span for the campaign | one trace carries `newsletter.recipients=12400`, `newsletter.mode=to` |
+| Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output | logs explain what metrics only hint at |
+
+Intentional asymmetries, each one an exercise: MTA logs have no `trace_id` and
+no OTel resource attributes (so a trace-based jump to logs fails); MTA metric
+names use dots where Postfix uses underscores; mailbox delivery spans do not
+exist at all (untraced legacy system); the campaign job emits exactly **one**
+trace for 12 400 recipients.
+
+---
+
+## 8. Nasty signals (opt-in)
+
+Off by default because they can hurt a shared cluster. `--nasty` enables all,
+`--nasty=cardinality,spam` a subset.
+
+| Flag value | Effect | Lesson |
+|---|---|---|
+| `cardinality` | an extra `shop.request.info` series per request, labelled with `request_id` (16 k → 90 k data points on a 45 m load) | runaway series count, cost |
+| `spam` | half of all requests additionally log a DEBUG line (≈+110 k lines on a 45 m load) | Loki cost, filtering strategy |
+| `uncorrelated` | strips the trace id from every application error log | why correlation matters |
+| `noisy-events` | removes the deploy, restart, audit and campaign marker lines | how hard it is without markers |
+
+---
+
+## 9. Volume
+
+Measured on a full story at `--volume 1.0` (seed 20241201). "Prometheus samples"
+is roughly six times the OTLP data point count, because each histogram is stored
+as one series per bucket. The second column decides whether a 4 GB VM survives,
+the first decides how long the load takes:
+
+| Signal | Approx | Dominated by |
+|---|---|---|
+| OTLP metric data points | 16 k (instant 45 m) … 720 k (live 1x) | 984 Prometheus samples per scrape, 180 vs 3 948 scrapes |
+| log lines | 280 k | MTA retry lines (~180/min of active story), access logs |
+| spans | 200 k | background traffic, campaign fan-out |
+
+`--volume f` scales traffic rates and per-recipient fan-out (not the story, not
+the timings). `--volume 0.1` is the setting for a laptop; the default profiles
+are `--profile vm` (1.0) and `--profile small` (0.2). `plan` prints the exact
+per-signal estimate for the configured run before anything is sent.
+
+---
+
+## 10. CLI surface
+
+```
+shop-sim run      [--variant=|--set a=b --set c=d|--randomize-variant] [--seed N]
+                  [--speed 1|N|max | --window 45m] [--anchor now|historical]
+                  [--otlp host:4317] [--from|--to|--phase] [--keep-idle]
+                  [--volume F] [--nasty=...] [--workers N] [--dry-run]
+shop-sim load     # same flags, defaults to --speed max --window 45m
+shop-sim plan     # timeline table + volume estimate + resolved axes, sends nothing
+shop-sim variants # list presets and axes; --randomize shows the seed's pick
+shop-sim serve    # run + control endpoint
+shop-sim version
+```
+
+`serve` adds a small HTTP control API so the facilitator can stop the story at a
+tick boundary during class, without restarting:
+
+```
+GET  /status                     phase, story time, ticks, sent counts, failed batches
+POST /control/pause              stop at the next tick boundary
+POST /control/resume             continue
+GET  /healthz
+```
+
+Pausing only happens between ticks and changes nothing about the content, so a
+paused-and-resumed run is identical to an uninterrupted one. Changing the speed
+mid-run and jumping to a phase are deliberately **not** implemented: both would
+re-anchor the mapping and silently change what the already-emitted data means.
+Restart the run instead.
+
+---
+
+## 11. Deployment
+
+### Image
+
+Static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:non-root`
+(or `scratch` + CA bundle), `ENTRYPOINT ["/shop-sim"]`, `USER 65532`, ~15 MB
+target. Built with podman:
+
+```bash
+podman build -t localhost/shop-sim:0.1 .
+```
+
+### k3s
+
+- `deploy/k3s/00-namespace.yaml` … `10-otel-stack.yaml` — collector + Prometheus
+  + Loki + Tempo + Grafana, with a `local-path` PVC for each.
+- `deploy/k3s/20-shop-sim-job.yaml` — `Job`, `restartPolicy: Never`,
+  `--speed max --window 45m`, used to pre-load a student VM; `backoffLimit: 0`
+  because a deterministic run either succeeds or tells you why it didn't.
+- `deploy/k3s/30-shop-sim-deployment.yaml` — `Deployment` with `serve`, exposed
+  via `Service` on the pod network only.
+- Both carry `app.kubernetes.io/part-of: otel-lab` and a
+  `shop-sim.dev/synthetic: "true"` annotation so nobody mistakes the data for
+  real traffic.
+
+### Local smoke test
+
+`deploy/compose/docker-compose.yml` (works with `podman compose` or
+`docker compose`) with the same five components, no PVs, for validating a change
+in the emitter before touching a cluster.
+
+---
+
+## 12. Repository layout
+
+```
+cmd/shop-sim/            CLI entrypoint, subcommand wiring
+internal/scenario/       schema, embedded YAML, validation, variant resolution
+internal/timeline/       phases → segments, idle collapse, story↔wall mapping
+internal/clock/          pacing modes
+internal/rng/            hash-based deterministic draws
+internal/sim/            world state, narrative engine, queues, phases
+internal/emit/           metrics, traces, logs construction
+internal/otlp/           gRPC client, batching, flow control
+internal/model/          cast, service and metric name registries
+scenarios/               incident YAML (embedded)
+deploy/k3s, deploy/compose
+docs/                    exercises + answer key (facilitator copy)
+Containerfile
+```
+
+---
+
+## 13. Risks and how they are handled
+
+| Risk | Handling |
+|---|---|
+| Prometheus rejects backdated samples in instant mode | compressed window (§5.2), chronological writes, `plan` warns when `--window ≥ 2h` |
+| Collector overwhelmed on instant load, samples dropped silently | bounded in-flight batches, `Export` errors surface as a non-zero exit and a `/status` counter; `--speed max` prints points/s |
+| Determinism broken by a stray `time.Now()` or map range | digest test across speeds; emission order from slices only |
+| Data too large for a student VM | `--volume`, `--profile small`, `plan` volume estimate |
+| Students treat generated data as real | `synthetic: "true"` resource attributes + annotation, and a `deployment.environment.name: otel-lab` everywhere |
+| Variant drift making the answer key wrong | variants are restricted to fault axes, validated against the schema |
+| Story leaks its own answers (e.g. a log saying "queue is full because of retries") | MTA logs stay terse and vendor-like; no explanatory lines |
+
+---
+
+## 14. Open questions (none blocking)
+
+- Whether to ship an optional `Grafana` dashboard as a *facilitator* reference
+  (not for students) — deferred until after the emitter works.
+- `arm64` image variant — trivial, only if lab nodes need it.

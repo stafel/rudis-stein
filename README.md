@@ -1,0 +1,97 @@
+# shop-sim
+
+Synthetic OpenTelemetry for one very bad week at Rüdis Auto AG.
+
+`shop-sim` fabricates the metrics, traces and logs that a small self-built
+online shop and its mail server would have emitted during the newsletter
+incident described in `postmortem.md`, and pushes them over OTLP to a collector
+you control. It is a teaching device for an observability course: nothing real
+exists, only signals.
+
+```bash
+make build
+./bin/shop-sim variants                    # the fault presets
+./bin/shop-sim plan --window 45m           # what a run would send, and how much
+./bin/shop-sim load --otlp localhost:4317  # instant load, backdated 45 minutes
+./bin/shop-sim run --speed 50              # live demo, about 20 minutes
+./bin/shop-sim serve --speed 1 --control :8081   # live + pause/resume API
+```
+
+## What it sends
+
+| Signal | What is in it |
+|---|---|
+| Metrics | OTel semconv for the shop, Postfix/Dovecot-style names for the mail server, histograms with explicit buckets, business counters |
+| Traces | HTTP server → client → DB spans, one campaign span for 12 400 recipients, retries as orphaned spans |
+| Logs | access logs, panics, MTA deferrals and `550` replies, IMAP errors, German helpdesk tickets, CAB and audit lines |
+
+Everything is deterministic: the same seed and variant always produce the same
+data, so the answer key in `docs/answers.md` refers to literal trace IDs and log
+lines.
+
+## Three time regimes
+
+| Mode | Flag | Effect |
+|---|---|---|
+| live | `--speed 1` | 16 h 27 m of story in real time |
+| speed up | `--speed N` | same story in `16h27m / N` (N=50 → ~20 min) |
+| instant | `--speed max` / `load` | as fast as the collector accepts |
+
+In instant mode the story is compressed onto the last `--window` (default 45 m)
+so that a default Prometheus accepts every backdated sample — it rejects
+appends older than about two hours. Loki and Tempo take the backdated logs and
+traces either way.
+
+## Variants
+
+Default is `leak-to-field`, the postmortem as written. `--variant` picks another
+preset, `--set axis=value` composes your own, `--randomize-variant` draws one
+from the seed (reproducibly).
+
+```bash
+./bin/shop-sim variants
+./bin/shop-sim run --variant bounce-storm --speed 50
+./bin/shop-sim run --set mta_fault=bounce_after_5xx --set recovery=restart_true
+./bin/shop-sim variants --randomize-variant --seed 7
+```
+
+Variants change faults only. Phase durations, service names and metric names are
+identical in every preset, so exercises and dashboards work everywhere.
+
+## Lab stack
+
+```bash
+make up      # podman compose: collector, Prometheus, Loki, Tempo, Grafana
+make load    # load the default incident into it
+make down
+```
+
+On k3s:
+
+```bash
+podman build -t localhost/shop-sim:0.1.0 .
+k3s ctr images import <(podman save localhost/shop-sim:0.1.0)   # or push to a registry
+kubectl apply -f deploy/k3s/
+```
+
+`deploy/k3s/60-shop-sim-job.yaml` pre-loads a student VM;
+`deploy/k3s/61-shop-sim-deployment.yaml` runs it live with the control API.
+
+## Documentation
+
+| File | Contents |
+|---|---|
+| `postmortem.md` | the source incident, as written in German |
+| `DESIGN.md` | architecture, time model, determinism, variants, failure modes |
+| `SCENARIO.md` | timeline, per-variant expected signals, traps, student checklist |
+| `docs/exercises.md` | the student handout |
+| `docs/answers.md` | facilitator answer key with queries |
+
+## Flags worth knowing
+
+`--volume` scales traffic and log volume (default profile `vm` = 1.0,
+`--profile small` = 0.2 for a laptop). `--nasty` opts into the deliberate traps
+(`cardinality`, `spam`, `uncorrelated`, `noisy-events`, or `all`), which are off
+by default because they hurt a shared cluster. `--phase`, `--from`, `--to` jump
+into a part of the story; `--keep-idle` keeps the nights instead of collapsing
+them.

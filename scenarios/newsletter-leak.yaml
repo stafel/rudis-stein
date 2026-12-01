@@ -1,0 +1,208 @@
+# The incident described in postmortem.md, expressed as data.
+#
+# Timings live here; faults live in the variants below. A variant may never
+# change a phase duration, a service name or a metric name: the facilitator's
+# answer key and the exercise sheet must stay valid for every preset.
+apiVersion: sim/v1
+
+metadata:
+  name: newsletter-leak
+  description: >-
+    Friday-evening newsletter deploy on rudisauto.ch. A 3.1 MB message to 12400
+    customers blocks the MTA on a permanent 550, fills the spool, starves local
+    mailboxes, and is finally "fixed" with a destructive database command that
+    takes the shop down for the rest of the day.
+  seed: 20241201
+  # Wall-clock time of story offset 0. Only used with --anchor historical.
+  story_origin: "2024-11-29T18:00:00+01:00"
+
+cast:
+  company: Rüdis Auto AG
+  shop_fqdn: www.rudisauto.ch
+  mail_host: mail01.rudisauto.ch
+  subscribers: 12400            # verified newsletter recipients
+  message_bytes: 3250586        # 3.1 MiB, inline images
+  blocked_recipients: 6700      # gmx.ch + bluewin.ch, 550 blocked source IP (54% of the base)
+  blocked_domains: [gmx.ch, bluewin.ch]
+  external_domains: [gmx.ch, bluewin.ch, hispeed.ch, sunrise.ch, outlook.com, gmail.com]
+  spool_max_bytes: 21474836480  # 20 GiB; 6700 stuck 3.1 MiB messages are 21.8 GB
+  local_mailboxes: [security@rudisauto.ch, newsletter@rudisauto.ch, jobs@rudisauto.ch, hrdienst@rudisauto.ch]
+  newsletter_id: NL-2024-11
+  deploy_version: v1.4.0
+  previous_version: v1.3.9      # exists in git, artifact was never kept
+  backup_label: "2024-11-29 (Freitag)"  # last backup, before the deploy
+
+volume:
+  baseline_rps: 3.2             # shop requests per simulated second
+  metric_interval: 15s          # one scrape worth of samples per tick
+  span_sampling: 0.35           # fraction of requests traced
+  profile_vm: 1.0
+  profile_small: 0.2
+
+default_variant: leak-to-field
+
+variants:
+  leak-to-field:
+    description: The postmortem exactly as written.
+    teaches:
+      - queue saturation from one oversized batch
+      - permanent 5xx retried forever, spool exhaustion, local mail starvation
+      - privacy incident discovered via an external report
+      - destructive manual fix taking the shop down, detected an hour later
+      - backup-restore data loss
+    axes:
+      recipient_disclosure: to_field
+      mta_fault: retry_on_550
+      queue_driver: newsletter_flood
+      recovery: restart_false_hope
+      operator_action: db_delete_where
+
+  bcc-flood:
+    description: Same technical failure, correct recipient handling.
+    teaches:
+      - the leak is not what broke the mail server
+      - comparing dashboards across groups
+    axes:
+      recipient_disclosure: bcc_ok
+      mta_fault: retry_on_550
+      queue_driver: newsletter_flood
+      recovery: restart_false_hope
+      operator_action: db_delete_where
+
+  spam-block-loop:
+    description: No campaign at all; reputation alone stalls the queue.
+    teaches:
+      - slow-burn saturation is harder to spot than a spike
+      - correctly performed remediation (feature flag, not DELETE)
+      - queue age as the alert that would have fired first
+    axes:
+      recipient_disclosure: bcc_ok
+      mta_fault: retry_on_550
+      queue_driver: reputation_only
+      recovery: restart_false_hope
+      operator_action: feature_flag_disable
+
+  bounce-storm:
+    description: The MTA honours the 550, so the campaign comes back as bounces.
+    teaches:
+      - correct protocol handling still produces an incident
+      - inbound backscatter, DSN storms
+      - a restart that genuinely helps
+    axes:
+      recipient_disclosure: bcc_ok
+      mta_fault: bounce_after_5xx
+      queue_driver: newsletter_flood
+      recovery: restart_true
+      operator_action: db_delete_where
+
+  clean-run:
+    description: Control group. The same week, nothing breaks.
+    teaches:
+      - what a healthy baseline looks like before the incident run
+      - alert thresholds calibrated on real noise
+    axes:
+      recipient_disclosure: bcc_ok
+      mta_fault: none
+      queue_driver: newsletter_flood
+      recovery: restart_true
+      operator_action: none
+
+# Story timeline. `active` phases emit signals; `idle` phases emit nothing but
+# still advance world state (queues grow, spool fills) unless --keep-idle.
+# Total 7037 minutes of story, of which 987 are active.
+phases:
+  - id: pre-deploy
+    kind: active
+    duration: 90m
+    story_label: "Fri 18:00-19:30"
+    label: Healthy baseline before the newsletter deploy
+
+  - id: deploy
+    kind: active
+    duration: 10m
+    story_label: "Fri 19:30-19:40"
+    label: newsletter-worker v1.4.0 deployed, developer test-sends to himself
+
+  - id: gap-fri-night
+    kind: idle
+    duration: 800m
+    story_label: "-> Sat 09:00"
+    label: Friday night
+
+  - id: campaign
+    kind: active
+    duration: 60m
+    story_label: "Sat 09:00-10:00"
+    label: Campaign NL-2024-11 to 12400 recipients
+
+  - id: spam-loop
+    kind: active
+    duration: 180m
+    story_label: "Sat 10:00-13:00"
+    label: Permanent 550 answers retried with backoff, spool fills
+
+  - id: gap-weekend
+    kind: idle
+    duration: 2580m
+    story_label: "-> Mon 08:00"
+    label: Weekend; spool reaches 100 percent, local delivery starts deferring
+
+  - id: imap-degradation
+    kind: active
+    duration: 150m
+    story_label: "Mon 08:00-10:30"
+    label: IMAP slows down, helpdesk tickets ramp, no new mail in shared mailboxes
+
+  - id: gap-monday
+    kind: idle
+    duration: 2670m
+    story_label: "-> Wed 07:00"
+    label: Monday afternoon to Wednesday morning; incident still open
+
+  - id: cab-detection
+    kind: active
+    duration: 45m
+    story_label: "Wed 07:00-07:45"
+    label: security@ receives the disclosure report, CAB declares a privacy incident
+
+  - id: mta-restart
+    kind: active
+    duration: 30m
+    story_label: "Wed 07:45-08:15"
+    label: mail01 restarted, queue looks empty for four minutes, then refills
+
+  - id: db-command
+    kind: active
+    duration: 2m
+    story_label: "Wed 08:15-08:17"
+    label: Developer runs a DELETE on production, shop-api dies
+
+  - id: outage-unnoticed
+    kind: active
+    duration: 60m
+    story_label: "Wed 08:17-09:17"
+    label: 100 percent 5xx, no helpdesk tickets yet
+
+  - id: outage-noticed
+    kind: active
+    duration: 120m
+    story_label: "Wed 09:17-11:17"
+    label: Helpdesk flood, on-call, failed attempt to rebuild the old artifact
+
+  - id: artifact-rescue
+    kind: active
+    duration: 60m
+    story_label: "Wed 11:17-12:17"
+    label: No artifact history, no rollback, decision to restore the backup
+
+  - id: restore
+    kind: active
+    duration: 120m
+    story_label: "Wed 12:17-14:17"
+    label: Friday backup restored, shop returns, three and a half days of orders lost
+
+  - id: recovery-tail
+    kind: active
+    duration: 60m
+    story_label: "Wed 14:17-15:17"
+    label: Healthy again, burn-rate review, data-loss investigation starts

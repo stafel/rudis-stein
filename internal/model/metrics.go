@@ -1,0 +1,249 @@
+// Package model holds the fixed vocabulary of the simulated shop: service
+// names, metric names and bucket boundaries.
+//
+// Metric names are deliberately split in two worlds. The shop speaks OTel
+// semantic conventions; the mail server speaks Postfix and Dovecot style dotted
+// names with no trace correlation. Bridging the two vocabularies is part of the
+// exercise, so the asymmetry is defined here rather than in the emitters.
+package model
+
+// Service names used as service.name.
+const (
+	ServiceShopWeb    = "shop-web"
+	ServiceShopAPI    = "shop-api"
+	ServiceCatalog    = "catalog"
+	ServiceCart       = "cart"
+	ServiceCheckout   = "checkout"
+	ServiceCustomer   = "customer"
+	ServiceNewsletter = "newsletter-worker"
+	ServiceMailRelay  = "mail-relay"
+	ServiceMail01     = "mail01"
+	ServicePostgres   = "postgres"
+	ServiceDelivery   = "delivery"
+	ServiceTicketing  = "ticketing"
+)
+
+// Services lists every service that emits telemetry, in emission order.
+func Services() []string {
+	return []string{
+		ServiceShopWeb, ServiceShopAPI, ServiceCatalog, ServiceCart,
+		ServiceCheckout, ServiceCustomer, ServiceNewsletter,
+		ServiceMailRelay, ServiceMail01, ServicePostgres, ServiceDelivery,
+		ServiceTicketing,
+	}
+}
+
+// UntracedServices never emit spans. mail01 is a legacy mail server: its
+// absence from trace data is a deliberate correlation gap, not an omission.
+func UntracedServices() []string {
+	return []string{ServiceMail01, ServiceTicketing}
+}
+
+// Instrument is the OTLP instrument kind.
+type Instrument string
+
+const (
+	Counter   Instrument = "counter"
+	Gauge     Instrument = "gauge"
+	Histogram Instrument = "histogram"
+)
+
+// Family is one metric family.
+type Family struct {
+	// Name is the metric name as it appears in the backend.
+	Name string
+	// Service is the owning service.name.
+	Service string
+	// Instrument is the OTLP instrument kind.
+	Instrument Instrument
+	// Unit follows the OTel UCUM recommendations where possible.
+	Unit string
+	// Buckets are the explicit histogram boundaries; nil for sums and gauges.
+	Buckets []float64
+	// Cardinality is the number of series the family produces across a full
+	// story, used for the volume estimate and asserted by tests.
+	Cardinality int
+	// Doc is a one-line description for `plan` output.
+	Doc string
+}
+
+// PointsPerScrape expands a family into the samples it produces per scrape.
+// Histograms are counted with classic bucket expansion (buckets+2), which is
+// what the collector's default Prometheus exporter does.
+func (f Family) PointsPerScrape() int {
+	if f.Instrument == Histogram {
+		return f.Cardinality * (len(f.Buckets) + 2)
+	}
+	return f.Cardinality
+}
+
+const (
+	// HTTPLatencyBuckets is the semconv-recommended set for
+	// http.server.request.duration, in seconds.
+	HTTPLatencyBuckets = "[0.005,0.01,0.025,0.05,0.075,0.1,0.25,0.5,0.75,1,2.5,5,10]"
+	// DBLatencyBuckets covers query latency in seconds.
+	DBLatencyBuckets = "[0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5]"
+	// SMTPLatencyBuckets covers one SMTP transaction (a 3.1 MB DATA takes seconds).
+	SMTPLatencyBuckets = "[0.1,0.25,0.5,1,2,3,5,8,13,21,34,60]"
+	// IMAPLatencyBuckets covers one IMAP command.
+	IMAPLatencyBuckets = "[0.01,0.05,0.1,0.25,0.5,1,2.5,5,10,30]"
+)
+
+func httpBuckets() []float64 {
+	return []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 10}
+}
+func dbBuckets() []float64 {
+	return []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+}
+func smtpBuckets() []float64 { return []float64{0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 13, 21, 34, 60} }
+func imapBuckets() []float64 { return []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30} }
+
+// Families returns every metric family of the simulation.
+func Families() []Family {
+	return []Family{
+		{
+			Name: "http.server.request.duration", Service: ServiceShopWeb, Instrument: Histogram,
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 32,
+			Doc: "OTel semconv; the 5xx cliff lives here",
+		},
+		{
+			Name: "http.server.request.count", Service: ServiceShopWeb, Instrument: Counter,
+			Unit: "{request}", Cardinality: 32,
+			Doc: "request counter, status label makes the outage obvious",
+		},
+		{
+			Name: "http.client.request.duration", Service: ServiceShopAPI, Instrument: Histogram,
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 9,
+			Doc: "shop-api to catalog/cart/postgres",
+		},
+		{
+			Name: "db.client.query.duration", Service: ServicePostgres, Instrument: Histogram,
+			Unit: "s", Buckets: dbBuckets(), Cardinality: 12,
+			Doc: "query latency per operation",
+		},
+		{
+			Name: "db.client.connections.usage", Service: ServicePostgres, Instrument: Gauge,
+			Unit: "{connection}", Cardinality: 8,
+			Doc: "pool usage; saturation during the outage is derived, not scripted",
+		},
+		{
+			Name: "shop.orders.completed", Service: ServiceCheckout, Instrument: Counter,
+			Unit: "{order}", Cardinality: 4,
+			Doc: "business KPI, drops to zero at the outage",
+		},
+		{
+			Name: "shop.revenue.total", Service: ServiceCheckout, Instrument: Counter,
+			Unit: "CHF", Cardinality: 2,
+			Doc: "business KPI in CHF",
+		},
+		{
+			Name: "shop.cart.abandoned", Service: ServiceCart, Instrument: Counter,
+			Unit: "{cart}", Cardinality: 3,
+			Doc: "rises with latency",
+		},
+		{
+			Name: "newsletter.recipients", Service: ServiceNewsletter, Instrument: Counter,
+			Unit: "{recipient}", Cardinality: 6,
+			Doc: "campaign fan-out by outcome",
+		},
+		{
+			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,
+			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
+			Doc: "one SMTP transaction per recipient",
+		},
+		{
+			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{message}", Cardinality: 4,
+			Doc: "active queue size, Postfix style naming",
+		},
+		{
+			Name: "postfix.qmgr.messages_deferred", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{message}", Cardinality: 4,
+			Doc: "deferred queue, grows and never drains with retry_on_550",
+		},
+		{
+			Name: "postfix.qmgr.queue_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 2,
+			Doc: "bytes queued",
+		},
+		{
+			Name: "postfix.qmgr.spool_used_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 2,
+			Doc: "spool usage against spool_max_bytes",
+		},
+		{
+			Name: "smtp.delivery.attempts_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{attempt}", Cardinality: 24,
+			Doc: "attempts by remote domain, class and reply code",
+		},
+		{
+			Name: "smtp.delivery.result_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{message}", Cardinality: 18,
+			Doc: "outcome: delivered, deferred, bounced",
+		},
+		{
+			Name: "dovecot.imap.command.duration", Service: ServiceMail01, Instrument: Histogram,
+			Unit: "s", Buckets: imapBuckets(), Cardinality: 4,
+			Doc: "IMAP latency; FETCH p95 x20 on Monday",
+		},
+		{
+			Name: "dovecot.imap.login.failures", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{failure}", Cardinality: 2,
+			Doc: "login failures on Monday morning",
+		},
+		{
+			Name: "node_filesystem_avail_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 3,
+			Doc: "the disk filling up, at OS level",
+		},
+		{
+			Name: "node_cpu_seconds_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "s", Cardinality: 4,
+			Doc: "CPU saturation while the spool is rewritten",
+		},
+		{
+			Name: "process_open_fds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{file_descriptor}", Cardinality: 5,
+			Doc: "descriptor exhaustion during the loop",
+		},
+	}
+}
+
+// SeriesPerScrape is the number of distinct series the simulation can produce,
+// and therefore the upper bound of OTLP data points in one scrape.
+func SeriesPerScrape() int {
+	total := 0
+	for _, f := range Families() {
+		total += f.Cardinality
+	}
+	return total
+}
+
+// SamplesPerScrape is the Prometheus sample count of one scrape, with each
+// histogram expanded into its classic per-bucket series. This is the number that
+// decides how much a small VM has to store.
+func SamplesPerScrape() int {
+	total := 0
+	for _, f := range Families() {
+		total += f.PointsPerScrape()
+	}
+	return total
+}
+
+// Routes are the shop routes used as http.route.
+func Routes() []string {
+	return []string{
+		"/", "/products", "/products/{id}", "/cart", "/checkout",
+		"/account", "/search", "/api/v1/orders",
+	}
+}
+
+// StatusClasses are the four http.response.status_code values in use.
+func StatusClasses() []string { return []string{"200", "301", "404", "500"} }
+
+// MailDomains returns the recipient domains.
+func MailDomains(own string, external []string) []string {
+	out := make([]string, 0, len(external)+1)
+	out = append(out, external...)
+	return append(out, own)
+}

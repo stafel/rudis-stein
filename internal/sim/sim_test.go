@@ -1,0 +1,557 @@
+package sim
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rudisstein/shop-sim/internal/clock"
+	"github.com/rudisstein/shop-sim/internal/emit"
+	"github.com/rudisstein/shop-sim/internal/model"
+	"github.com/rudisstein/shop-sim/internal/scenario"
+	"github.com/rudisstein/shop-sim/internal/timeline"
+)
+
+// recorder keeps everything a run produced.
+type recorder struct {
+	metrics []emit.Metric
+	logs    []emit.Log
+	spans   []emit.Span
+}
+
+func (r *recorder) Metrics(_ context.Context, b []emit.Metric) error {
+	r.metrics = append(r.metrics, b...)
+	return nil
+}
+func (r *recorder) Logs(_ context.Context, b []emit.Log) error {
+	r.logs = append(r.logs, b...)
+	return nil
+}
+func (r *recorder) Spans(_ context.Context, b []emit.Span) error {
+	r.spans = append(r.spans, b...)
+	return nil
+}
+func (r *recorder) Close(context.Context) error { return nil }
+
+type runConfig struct {
+	variant string
+	set     []string
+	window  time.Duration
+	volume  float64
+	seed    uint64
+	nasty   map[string]bool
+}
+
+// runScenario executes a run in instant mode with a fixed wall clock, so the
+// produced data is comparable across runs.
+func runScenario(t *testing.T, cfg runConfig) (*recorder, Stats) {
+	t.Helper()
+	sc, err := scenario.Load("newsletter-leak")
+	if err != nil {
+		t.Fatalf("load scenario: %v", err)
+	}
+	seed := cfg.seed
+	if seed == 0 {
+		seed = sc.Metadata.Seed
+	}
+	res, err := sc.Resolve(scenario.ResolveOptions{Variant: cfg.variant, Set: cfg.set, Seed: seed})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	tl, err := timeline.Build(sc)
+	if err != nil {
+		t.Fatalf("timeline: %v", err)
+	}
+	window := cfg.window
+	if window == 0 {
+		window = 45 * time.Minute
+	}
+	scale, err := timeline.WindowScale(tl, window)
+	if err != nil {
+		t.Fatalf("scale: %v", err)
+	}
+	mapping, err := timeline.NewMapping(tl, scale, false)
+	if err != nil {
+		t.Fatalf("mapping: %v", err)
+	}
+	fixed := time.Date(2024, 12, 4, 16, 0, 0, 0, time.UTC)
+	clk, err := clock.New(clock.Options{
+		Mapping: mapping,
+		Mode:    clock.ModeInstant,
+		Now:     func() time.Time { return fixed },
+	})
+	if err != nil {
+		t.Fatalf("clock: %v", err)
+	}
+	volume := cfg.volume
+	if volume == 0 {
+		volume = 0.2
+	}
+	in := Input{
+		Scenario: sc, Resolution: res, Timeline: tl, Mapping: mapping,
+		Clock: clk, Interval: sc.Volume.MetricInterval.Duration,
+		Volume: volume, Seed: seed, Nasty: cfg.nasty,
+	}
+	rec := &recorder{}
+	stats, err := Run(context.Background(), in, rec)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	return rec, stats
+}
+
+func metricDigest(ms []emit.Metric) string {
+	var b strings.Builder
+	for _, m := range ms {
+		fmt.Fprintf(&b, "%s|%s|%s|%d|%.6f", m.Service, m.Name, attrString(m.Attrs), m.Time.UnixNano(), m.Value)
+		if m.Histogram != nil {
+			fmt.Fprintf(&b, "|%d|%.6f|%v", m.Histogram.Count, m.Histogram.Sum, m.Histogram.Counts)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func logDigest(ls []emit.Log) string {
+	var b strings.Builder
+	for _, l := range ls {
+		fmt.Fprintf(&b, "%s|%d|%s|%s|%s|%s\n", l.Service, l.Time.UnixNano(), l.Severity, l.Body,
+			hex.EncodeToString(l.TraceID), attrListString(l.Attrs))
+	}
+	return b.String()
+}
+
+func spanDigest(ss []emit.Span) string {
+	var b strings.Builder
+	for _, s := range ss {
+		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%d|%d\n", s.Service, s.Name,
+			hex.EncodeToString(s.TraceID), hex.EncodeToString(s.SpanID),
+			hex.EncodeToString(s.ParentSpanID), s.Start.UnixNano(), s.End.UnixNano())
+	}
+	return b.String()
+}
+
+// contentDigest compares the multiset of log records without their timestamps:
+// the timestamps necessarily move when the story is compressed differently, but
+// every event must still exist exactly once.
+func contentDigest(ls []emit.Log) string {
+	lines := make([]string, 0, len(ls))
+	for _, l := range ls {
+		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s", l.Service, l.Severity, l.Body, attrListString(l.Attrs)))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+// contentSpanDigest compares spans without their timestamps. Trace and span
+// ids must match: they are part of the identity of the incident, not of the
+// compression.
+func contentSpanDigest(ss []emit.Span) string {
+	lines := make([]string, 0, len(ss))
+	for _, s := range ss {
+		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s|%s|%d",
+			s.Service, s.Name, hex.EncodeToString(s.TraceID),
+			hex.EncodeToString(s.SpanID), hex.EncodeToString(s.ParentSpanID), s.Status))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+func attrString(m map[string]string) string {
+	keys := sortedKeys(m)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(m[k])
+		b.WriteByte(',')
+	}
+	return b.String()
+}
+
+func attrListString(as []emit.Attr) string {
+	var b strings.Builder
+	for _, a := range as {
+		fmt.Fprintf(&b, "%s=%v,", a.Key, a.Val)
+	}
+	return b.String()
+}
+
+// TestDeterministic is the non-negotiable property: the same seed and the same
+// variant produce the same data, including ordering, on every run.
+func TestDeterministic(t *testing.T) {
+	first, statsA := runScenario(t, runConfig{})
+	second, statsB := runScenario(t, runConfig{})
+
+	if statsA.Ticks != statsB.Ticks {
+		t.Fatalf("tick count differs: %d vs %d", statsA.Ticks, statsB.Ticks)
+	}
+	if got, want := metricDigest(second.metrics), metricDigest(first.metrics); got != want {
+		t.Fatalf("metric stream differs between identical runs (%d vs %d points)", len(first.metrics), len(second.metrics))
+	}
+	if got, want := logDigest(second.logs), logDigest(first.logs); got != want {
+		t.Fatalf("log stream differs between identical runs (%d vs %d lines)", len(first.logs), len(second.logs))
+	}
+	if got, want := spanDigest(second.spans), spanDigest(first.spans); got != want {
+		t.Fatalf("span stream differs between identical runs (%d vs %d spans)", len(first.spans), len(second.spans))
+	}
+	if len(first.metrics) == 0 || len(first.logs) == 0 || len(first.spans) == 0 {
+		t.Fatalf("empty run: %d metrics, %d logs, %d spans", len(first.metrics), len(first.logs), len(first.spans))
+	}
+}
+
+// TestEventsIndependentOfWindow is the weaker but still important guarantee:
+// changing how the story is compressed (tick spacing) must not change which
+// events happen, only how they are grouped into samples.
+func TestEventsIndependentOfWindow(t *testing.T) {
+	a, _ := runScenario(t, runConfig{window: 45 * time.Minute})
+	b, _ := runScenario(t, runConfig{window: 90 * time.Minute})
+
+	if got, want := contentDigest(b.logs), contentDigest(a.logs); got != want {
+		t.Fatalf("log stream depends on the compression window (%d vs %d lines)", len(a.logs), len(b.logs))
+	}
+	if got, want := contentSpanDigest(b.spans), contentSpanDigest(a.spans); got != want {
+		t.Fatalf("span stream depends on the compression window (%d vs %d spans)", len(a.spans), len(b.spans))
+	}
+
+	// Metric series must exist with the same labels, and cumulative counters must
+	// reach the same final value.
+	if got, want := seriesKeySet(b.metrics), seriesKeySet(a.metrics); got != want {
+		t.Fatalf("metric series set differs with a 90m window:\n got %d series\nwant %d", seriesCount(got), seriesCount(want))
+	}
+	if got, want := finalCounters(b.metrics), finalCounters(a.metrics); got != want {
+		t.Fatalf("cumulative counters depend on the compression window:\n got %s\nwant %s", got, want)
+	}
+}
+
+func seriesKeySet(ms []emit.Metric) string {
+	set := map[string]bool{}
+	for _, m := range ms {
+		set[m.Name+"|"+attrString(m.Attrs)] = true
+	}
+	keys := sortedKeys(set)
+	return strings.Join(keys, "\n")
+}
+
+func seriesCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+func finalCounters(ms []emit.Metric) string {
+	last := map[string]float64{}
+	for _, m := range ms {
+		if m.Instrument != "counter" {
+			continue
+		}
+		last[m.Name+"|"+attrString(m.Attrs)] = m.Value
+	}
+	keys := sortedKeys(last)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%.3f\n", k, last[k])
+	}
+	return b.String()
+}
+
+func findSeries(rec *recorder, name string, attrs map[string]string) []emit.Metric {
+	var out []emit.Metric
+	for _, m := range rec.metrics {
+		if m.Name != name {
+			continue
+		}
+		match := true
+		for k, v := range attrs {
+			if m.Attrs[k] != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func lastValue(rec *recorder, name string, attrs map[string]string) (float64, bool) {
+	s := findSeries(rec, name, attrs)
+	if len(s) == 0 {
+		return 0, false
+	}
+	return s[len(s)-1].Value, true
+}
+
+// TestSpoolExhaustionStopsLocalMail is the causal core of the incident: permanent
+// 550s that are retried keep the spool full, and a full spool is why the local
+// mailboxes receive nothing from Saturday on.
+func TestSpoolExhaustionStopsLocalMail(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
+	if len(spool) == 0 {
+		t.Fatal("no spool series")
+	}
+	maxSpool := spool[0].Value
+	for _, m := range spool {
+		if m.Value > maxSpool {
+			maxSpool = m.Value
+		}
+	}
+	if maxSpool < 20*1024*1024*1024 {
+		t.Fatalf("spool never filled: peak %.0f bytes", maxSpool)
+	}
+
+	// Deferred queue never drains in this variant.
+	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	if len(deferred) == 0 || deferred[len(deferred)-1].Value == 0 {
+		t.Fatal("deferred queue drained, but retry_on_550 should keep it non-empty")
+	}
+
+	// The two blocking domains never see a delivery.
+	for _, domain := range []string{"gmx.ch", "bluewin.ch"} {
+		if v, ok := lastValue(rec, "smtp.delivery.result_total", map[string]string{"outcome": "delivered", "remote.domain": domain}); ok && v > 0 {
+			t.Fatalf("domain %s got deliveries although it answers 550", domain)
+		}
+	}
+	// ... while permanent 550 attempts grow.
+	if v, ok := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"class": "permanent", "code": "550", "remote.domain": "gmx.ch"}); !ok || v < 100 {
+		t.Fatalf("expected many permanent 550 attempts, got %v (present=%v)", v, ok)
+	}
+
+	// The local mailboxes saw nothing while the spool was full.
+	var quiet, errored bool
+	for _, l := range rec.logs {
+		if strings.Contains(l.Body, "No space left on device") && strings.Contains(l.Body, "jobs@rudisauto.ch") {
+			quiet = true
+		}
+		if strings.Contains(l.Body, "fatal:") && strings.Contains(l.Body, "No space left on device") {
+			errored = true
+		}
+	}
+	if !quiet || !errored {
+		t.Fatalf("local delivery starvation not visible in logs (quiet=%v errored=%v)", quiet, errored)
+	}
+}
+
+// TestOutageIsSilentForAnHour checks the detection gap: the shop is down, 5xx is
+// at 100 percent, and no helpdesk ticket exists yet.
+func TestOutageIsSilentForAnHour(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	// Orders stop moving at some point and never recover within the run.
+	orders := findSeries(rec, "shop.orders.completed", nil)
+	if len(orders) < 10 {
+		t.Fatal("not enough order samples")
+	}
+	plateau := 0
+	for i := 1; i < len(orders); i++ {
+		if orders[i].Value == orders[i-1].Value {
+			plateau++
+		}
+	}
+	if plateau < 30 {
+		t.Fatalf("orders did not plateau during the outage (%d flat steps)", plateau)
+	}
+
+	// There is a window of exactly one hour of story time where the shop answers
+	// 5xx and no ticket is created. At the 45m window one wall minute is about 22
+	// story minutes, so the silent window is roughly 2.75 wall minutes long.
+	var outage500 bool
+	for _, m := range rec.metrics {
+		if m.Name == "http.server.request.count" && m.Attrs["http.response.status_code"] == "500" && m.Value > 500 {
+			outage500 = true
+			break
+		}
+	}
+	if !outage500 {
+		t.Fatal("no sustained 5xx series found for the outage")
+	}
+
+	// Reconstruct the outage start from the audit log line.
+	var outageStart time.Time
+	for _, l := range rec.logs {
+		if strings.Contains(l.Body, "AUDIT statement executed") {
+			outageStart = l.Time
+		}
+	}
+	if outageStart.IsZero() {
+		t.Fatal("no audit line for the destructive statement")
+	}
+	quietUntil := outageStart.Add(2 * time.Minute) // ~44 story minutes
+	for _, l := range rec.logs {
+		if !strings.Contains(l.Body, "Ticket #") {
+			continue
+		}
+		if !l.Time.Before(outageStart) && l.Time.Before(quietUntil) {
+			t.Fatalf("ticket at %s is inside the undetected window starting %s", l.Time, outageStart)
+		}
+	}
+	// And tickets do start once the hour is over.
+	var late bool
+	for _, l := range rec.logs {
+		if strings.Contains(l.Body, "Onlineshop nicht erreichbar") && l.Time.After(quietUntil) {
+			late = true
+		}
+	}
+	if !late {
+		t.Fatal("the outage was never noticed by the helpdesk")
+	}
+}
+
+// TestRestoreResetsCounters: the backup predates the deploy, so the order
+// counter drops when the restore completes. Students must recognise a reset.
+func TestRestoreResetsCounters(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	orders := findSeries(rec, "shop.orders.completed", nil)
+	if len(orders) < 5 {
+		t.Fatal("not enough order samples")
+	}
+	resets := 0
+	for i := 1; i < len(orders); i++ {
+		if orders[i].Value < orders[i-1].Value {
+			resets++
+		}
+	}
+	if resets == 0 {
+		t.Fatal("the restored backup did not reset the order counter")
+	}
+	if resets > 1 {
+		t.Fatalf("%d counter resets, expected exactly 1", resets)
+	}
+}
+
+// TestVariantBounceStorm: honouring the 550 drains the queue and produces
+// backscatter instead of a stuck spool.
+func TestVariantBounceStorm(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "bounce-storm"})
+
+	bounced, ok := lastValue(rec, "smtp.delivery.result_total", map[string]string{"outcome": "bounced"})
+	if !ok || bounced < 100 {
+		t.Fatalf("bounce-storm produced %v bounces (present=%v)", bounced, ok)
+	}
+	spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
+	if len(spool) == 0 {
+		t.Fatal("no spool series")
+	}
+	if end := spool[len(spool)-1].Value; end > 2*1024*1024*1024 {
+		t.Fatalf("spool never recovered in bounce-storm: %.0f bytes at the end", end)
+	}
+	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	if len(deferred) == 0 {
+		t.Fatal("no deferred queue series")
+	}
+	if end := deferred[len(deferred)-1].Value; end != 0 {
+		t.Fatalf("deferred queue still holds %.0f messages at the end of bounce-storm", end)
+	}
+}
+
+// TestVariantCleanRun: the control group has no 550 at all and the shop never
+// goes down.
+func TestVariantCleanRun(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "clean-run"})
+
+	if v, ok := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": "550"}); ok && v > 0 {
+		t.Fatalf("clean-run has 550 attempts: %v", v)
+	}
+	orders := findSeries(rec, "shop.orders.completed", nil)
+	if len(orders) < 2 {
+		t.Fatal("no order samples")
+	}
+	if orders[len(orders)-1].Value <= orders[0].Value {
+		t.Fatal("orders did not grow in the clean run")
+	}
+	for _, l := range rec.logs {
+		if strings.Contains(l.Body, "AUDIT statement executed") {
+			t.Fatal("clean-run executed a destructive statement")
+		}
+	}
+}
+
+// TestFeatureFlagVariantKeepsShopUp: doing the remediation correctly removes the
+// shop outage but not the mail incident.
+func TestFeatureFlagVariantKeepsShopUp(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "spam-block-loop"})
+
+	orders := findSeries(rec, "shop.orders.completed", nil)
+	if len(orders) < 2 {
+		t.Fatal("no order samples")
+	}
+	if orders[len(orders)-1].Value <= orders[0].Value {
+		t.Fatal("orders stalled although the feature was disabled with a flag")
+	}
+	if v, ok := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": "550"}); !ok || v == 0 {
+		t.Fatalf("spam-block-loop should still produce 550 attempts, got %v", v)
+	}
+	// Local mail is still starved, because the spool still fills.
+	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	if len(deferred) == 0 || maxValue(deferred) == 0 {
+		t.Fatal("expected a deferred queue in spam-block-loop")
+	}
+}
+
+// TestTrapsAreOptIn: the trap signals must be absent by default and measurably
+// present when enabled.
+func TestTrapsAreOptIn(t *testing.T) {
+	clean, _ := runScenario(t, runConfig{})
+
+	for _, m := range clean.metrics {
+		if m.Name == "shop.request.info" {
+			t.Fatal("the cardinality trap is on by default")
+		}
+	}
+	for _, l := range clean.logs {
+		if l.Severity == "DEBUG" && l.Service == model.ServiceShopWeb {
+			t.Fatal("the log spam trap is on by default")
+		}
+	}
+
+	noisy, _ := runScenario(t, runConfig{nasty: map[string]bool{"cardinality": true, "spam": true}})
+	if len(noisy.metrics) <= len(clean.metrics) {
+		t.Fatalf("cardinality trap did not increase the series count (%d vs %d)", len(noisy.metrics), len(clean.metrics))
+	}
+	if len(noisy.logs) <= len(clean.logs) {
+		t.Fatalf("spam trap did not increase the log volume (%d vs %d)", len(noisy.logs), len(clean.logs))
+	}
+
+	// noisy-events removes the markers a student would otherwise find for free.
+	muted, _ := runScenario(t, runConfig{nasty: map[string]bool{"noisy-events": true}})
+	for _, l := range muted.logs {
+		if strings.Contains(l.Body, "AUDIT statement executed") || strings.Contains(l.Body, "Campaign NL-2024-11 started") {
+			t.Fatalf("noisy-events still emitted a marker line: %q", l.Body)
+		}
+	}
+
+	// uncorrelated strips the trace id from the application error logs.
+	plain, _ := runScenario(t, runConfig{nasty: map[string]bool{"uncorrelated": true}})
+	var correlated, stripped int
+	for _, l := range plain.logs {
+		if l.Service != model.ServiceShopAPI || l.Severity != "ERROR" {
+			continue
+		}
+		if len(l.TraceID) == 0 {
+			stripped++
+		} else {
+			correlated++
+		}
+	}
+	if correlated != 0 || stripped == 0 {
+		t.Fatalf("uncorrelated trap: %d correlated, %d stripped", correlated, stripped)
+	}
+}
+
+func maxValue(ms []emit.Metric) float64 {
+	best := 0.0
+	for _, m := range ms {
+		if m.Value > best {
+			best = m.Value
+		}
+	}
+	return best
+}
