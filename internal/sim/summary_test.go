@@ -49,9 +49,9 @@ func summary(t *testing.T, variant string) string {
 	for _, outcome := range []string{"delivered", "bounced", "deferred"} {
 		out += fmt.Sprintf("result %s = %.0f\n", outcome, sumLast(rec, "smtp.delivery.result_total", "outcome", outcome))
 	}
-	for _, dom := range []string{"gmx.ch", "bluewin.ch"} {
-		v, _ := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": "550", "remote.domain": dom})
-		out += fmt.Sprintf("550 attempts %s = %.0f\n", dom, v)
+	for _, code := range []string{"250", "450", "550"} {
+		v, _ := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": code})
+		out += fmt.Sprintf("attempts %s = %.0f\n", code, v)
 	}
 	if v, ok := lastValue(rec, "shop.orders.completed", nil); ok {
 		out += fmt.Sprintf("orders = %.0f\n", v)

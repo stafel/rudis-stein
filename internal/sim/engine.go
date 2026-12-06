@@ -1195,61 +1195,27 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost, "spool": "/var/spool/postfix"}},
 	)
 
-	// attempts and results, cumulative per domain
-	domainNames := [numDomains]string{
-		domainOther:  "other",
-		domainBlockA: e.world.DomainName(domainBlockA),
-		domainBlockB: e.world.DomainName(domainBlockB),
-		domainOwn:    e.world.DomainName(domainOwn),
-	}
-	classNames := [numClasses]string{classPermanent: "permanent", classTransient: "transient"}
-	codeNames := [numClasses][numCodes]string{
-		classPermanent: {"250", "550"},
-		classTransient: {"250", "450"},
-	}
-	for d := 0; d < numDomains; d++ {
-		for c := 0; c < numClasses; c++ {
-			for k := 0; k < numCodes; k++ {
-				v := cur.Attempts[d][c][k]
-				if v == 0 {
-					continue
-				}
-				out = append(out, emit.Metric{
-					Service: model.ServiceMail01, Name: "smtp.delivery.attempts_total", Unit: "{attempt}",
-					Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-					Attrs: map[string]string{
-						"remote.domain": domainNames[d],
-						"class":         classNames[c],
-						"code":          codeNames[c][k],
-						"host.name":     e.sc.Cast.MailHost,
-					},
-				})
-			}
-		}
-	}
-	for d := 0; d < numDomains; d++ {
-		if v := cur.Delivered[d]; v > 0 {
+	// One counter per reply code, and one per message fate. Both label sets are
+	// mutually exclusive, so they sum to a meaningful denominator: an operator can
+	// put 250 next to 450 and 550 and divide, which is the whole point of the
+	// metric. A per-domain label is deliberately absent - an MTA cannot report it
+	// without unbounded cardinality, and which domains refused the mail is a
+	// question for the log.
+	for i, code := range ReplyCodes {
+		if v := cur.Replies[i]; v > 0 {
 			out = append(out, emit.Metric{
-				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
+				Service: model.ServiceMail01, Name: "smtp.delivery.attempts_total", Unit: "{attempt}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "delivered", "remote.domain": domainNames[d],
-					"host.name": e.sc.Cast.MailHost},
+				Attrs: map[string]string{"code": code, "host.name": e.sc.Cast.MailHost},
 			})
 		}
-		if v := cur.Deferred[d]; v > 0 {
+	}
+	for i, outcome := range DeliveryOutcomes {
+		if v := cur.Outcomes[i]; v > 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "deferred", "remote.domain": domainNames[d],
-					"host.name": e.sc.Cast.MailHost},
-			})
-		}
-		if v := cur.Bounced[d]; v > 0 {
-			out = append(out, emit.Metric{
-				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
-				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "bounced", "remote.domain": domainNames[d],
-					"host.name": e.sc.Cast.MailHost},
+				Attrs: map[string]string{"outcome": outcome, "host.name": e.sc.Cast.MailHost},
 			})
 		}
 	}

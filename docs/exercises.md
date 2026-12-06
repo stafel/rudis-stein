@@ -34,8 +34,10 @@ the mechanism and prove it with two metrics and one log line.
 
 ## 3. What did the receiving side say, and what did the mail server do with it?
 
-Name the reply code and the two remote domains involved. Then decide: was the
-mail server's reaction to that reply correct? Quantify the consequence.
+Name the reply code and the two remote domains involved — the metric tells you
+*how many* rejections there were, the log tells you *which* domains and *why*.
+Then decide: was the mail server's reaction to that reply correct? Quantify the
+consequence, and compare the number of attempts with the number of messages.
 
 ## 4. Was the Wednesday morning restart a fix?
 

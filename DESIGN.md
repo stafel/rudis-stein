@@ -302,7 +302,7 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | Business | `shop.orders.completed`, `shop.revenue.total`, `shop.cart.abandoned` | go to zero at the outage; data-loss window visible after restore |
 | DB | `db.client.connections.usage{state}`, query duration histogram | pool exhaustion is *derived* from error+retry rate, not scripted |
 | Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes` | Postfix-style names, no OTel semconv |
-| Mail delivery | `smtp.delivery.attempts_total{class,code,remote_domain}`, `smtp.delivery.result_total` | `class="permanent"` climbing with `delivered` flat is the smoking gun |
+| Mail delivery | `smtp.delivery.attempts_total{code="250\|450\|550"}`, `smtp.delivery.result_total{outcome}` | one counter per reply code (mutually exclusive, so they add up), one per message fate; the 550 share climbing is the smoking gun |
 | Newsletter | `newsletter.recipients`, `newsletter.campaign.duration` | the campaign fan-out; the only burst traffic in the dataset |
 | Ordinary mail (relay) | `messaging.client.messages.sent{email.kind, smtp.outcome}`, `messaging.client.send.duration{email.kind}` | order confirmations, resets and ticket acknowledgements give the relay a flat baseline; `outcome="rejected"` appears only when the spool is full |
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `imap.login.failures` | latency cliff Monday |
@@ -360,6 +360,38 @@ timestamp as its start. Two consequences worth knowing:
   lands as `shop_revenue_total{currency="CHF"}` rather than
   `shop_revenue_CHF_total`.
 
+### 7.2 What a mail metric may and may not label
+
+The delivery counters are the part of the dataset that most easily turns into a
+fake-looking metric, and the rules they follow are the ones a real MTA exporter
+follows:
+
+- **One counter per reply code, and the values are disjoint.**
+  `smtp.delivery.attempts_total{code="250|450|550"}` — every SMTP transaction
+  ends in exactly one of them, so the three add up to the transaction count, and
+  a failure ratio is `sum(rate(…{code=~"4..|5.."})) / sum(rate(…))`. An earlier
+  version put a `class="permanent|transient"` label next to `code`, which made a
+  `250` appear under *both* classes: the counter then double counted and could
+  not be added up at all.
+- **No derivable labels.** The `4xx`/`5xx` class is the first digit of the code;
+  repeating it invites the two labels to disagree.
+- **No remote domain.** An MTA cannot report a counter per recipient domain
+  without unbounded cardinality (a real mail server sees thousands of domains),
+  and no Postfix exporter does it. Which domains refused the mail is a question
+  for the log, which is exactly the correlation gap the lab teaches: metrics say
+  *how bad*, logs say *who*.
+- **Absent, not zero.** A code or outcome that never occurred has no series, as
+  with any real counter. A fabricated zero for every combination would triple the
+  series count and imply the exporter knows about events that never happened.
+- **Derived totals are not split.** `result_total` reports the integrator's own
+  delivered/deferred/bounced totals. The previous version multiplied a total by
+  invented proportions (0.82/0.18, 0.6/0.4) to produce per-domain series, which
+  no longer reconciled with the logs — the one property the exercise depends on.
+
+Two counters, two questions: `attempts_total` counts **transactions** (a retried
+message counts again), `result_total` counts **messages** (once per fate). Their
+ratio is the retry factor, visible without reading a single log line.
+
 
 Why the mail server is untraced, and what is traced instead: Postfix and Dovecot
 have no OpenTelemetry instrumentation, and inventing spans for them would remove
@@ -413,7 +445,7 @@ the first decides how long the load takes:
 
 | Signal | Approx | Dominated by |
 |---|---|---|
-| OTLP metric data points (upper bound) | 35 k (instant 45 m) … 758 k (live 1x) | 1 032 Prometheus samples per scrape, 180 vs 3 948 scrapes |
+| OTLP metric data points (upper bound) | 28 k (instant 45 m) … 616 k (live 1x) | 996 Prometheus samples per scrape, 180 vs 3 948 scrapes |
 | log lines | 290 k | MTA retry lines (~180/min of active story), access logs, and the `452` rejects once the spool is full |
 | spans | 205 k | background traffic, campaign fan-out, ordinary mail |
 

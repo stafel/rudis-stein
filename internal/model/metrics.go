@@ -212,14 +212,19 @@ func Families() []Family {
 			Doc: "spool usage against spool_max_bytes",
 		},
 		{
+			// One series per reply code, and nothing else: the three values are
+			// mutually exclusive, so they add up to the transaction count and an
+			// error ratio is a division rather than a reconstruction. The DSN class
+			// (4xx/5xx) follows from the code, so it is not a second label, and the
+			// remote domain is not a label at all - see DESIGN §7.2.
 			Name: "smtp.delivery.attempts_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{attempt}", Cardinality: 24,
-			Doc: "attempts by remote domain, class and reply code",
+			Unit: "{attempt}", Cardinality: 3,
+			Doc: "SMTP transactions by reply code: 250 accepted, 450 retry later, 550 rejected",
 		},
 		{
 			Name: "smtp.delivery.result_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 18,
-			Doc: "outcome: delivered, deferred, bounced",
+			Unit: "{message}", Cardinality: 3,
+			Doc: "message fate: delivered, deferred, bounced",
 		},
 		{
 			Name: "dovecot.imap.command.duration", Service: ServiceMail01, Instrument: Histogram,

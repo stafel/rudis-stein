@@ -30,17 +30,18 @@ appear. The very first signal is neither: it is the queue metric
 Queries:
 
 ```promql
-sum by (code, class) (rate(smtp_delivery_attempts_total[5m]))
+sum by (code) (rate(smtp_delivery_attempts_total[5m]))
 sum(postfix_qmgr_messages_deferred)
 ```
 
 **Note on empty results.** The MTA emits eleven metric families, but the two
-`smtp_delivery_*` counters are only sent once they have a non-zero value, and the
-label combinations are only sent while they occur — so in the first minutes of a
-live run, or before the first delivery in a window, `smtp_delivery_attempts_total`
-is legitimately absent. `postfix_qmgr_*`, `dovecot_*` and the node metrics are
-always there. The MTA has **no spans at all** (it is not instrumented); its logs
-and metrics are the whole story.
+`smtp_delivery_*` counters only appear for a reply code or outcome that has
+actually occurred — so in the first minutes of a live run, or before the first
+rejection in a window, `smtp_delivery_attempts_total{code="550"}` is legitimately
+absent (a counter that never incremented has no series, which is how real
+exporters behave). `postfix_qmgr_*`, `dovecot_*` and the node metrics are always
+there. The MTA has **no spans at all** (it is not instrumented); its logs and
+metrics are the whole story.
 
 ```promql
 {job="mail01"}                     # every series the mail server owns
@@ -104,22 +105,40 @@ recovers; ~6 600 messages stay deferred forever. The first
 `gmx.ch` and `bluewin.ch`. A 5xx is **permanent**: the message must leave the
 queue (bounce or drop). This MTA retries it forever, which is the actual defect.
 
+The metric model is deliberately small: one counter per reply code, one per
+message fate, and no other dimensions. The three codes are mutually exclusive, so
+they add up and can be compared — which is what an alert needs:
+
 ```promql
-smtp_delivery_attempts_total{class="permanent", code="550"}
-smtp_delivery_result_total{outcome="delivered", remote_domain="gmx.ch"}  # empty
+sum by (code) (rate(smtp_delivery_attempts_total[5m]))          # 250 vs 450 vs 550
+sum(rate(smtp_delivery_attempts_total{code=~"4..|5.."}[5m]))
+  / sum(rate(smtp_delivery_attempts_total[5m]))                 # failure ratio
+sum by (outcome) (rate(smtp_delivery_result_total[5m]))         # fate of the messages
 ```
+
+The `4xx`/`5xx` class is *not* a second label: it follows from the first digit of
+the code, and a `class` label that puts a `250` under either value is how a
+counter stops adding up. Neither counter is labelled by remote domain — an MTA
+cannot report that without unbounded cardinality, and "which domains" is a log
+question (below). That gap is one of the exercises.
 
 ```logql
 {service_name="mail01"} |= "status=deferred" |= "550"
 ```
 
-**Expected numbers.** `result_total{outcome="delivered",remote_domain="gmx.ch"}`
-never appears; `attempts_total{code="550"}` climbs monotonically.
-`deferred 272` (greylisting) vs `delivered 5 626`.
+**Expected numbers.** `attempts_total{code="550"}` climbs monotonically to ~45 000
+(retries count as attempts, one message can produce seven of them) while
+`code="250"` grows slowly and `code="450"` stays a trickle from greylisting —
+in the incident variant the 550s become the large majority of all transactions.
+`result_total{outcome="deferred"}` counts ~6 700 **messages**, which is why the
+attempt counter is ~7x larger than the message counter: the ratio between them is
+the retry factor, and it is visible without a single log line.
 
 **Compare with `--variant bounce-storm`:** same 550s, but `outcome="bounced"`
 rises, the deferred queue ends at 0 and `inbound` volume spikes — the MTA does
 the right thing and *still* causes an incident, which is the more subtle lesson.
+There the 550 attempts and the bounced messages are in a 1:1 ratio, because each
+message is refused once and given up on.
 
 ---
 
@@ -298,9 +317,11 @@ can?
 
 Good answers cluster around:
 
-1. **Permanent rejection ratio** — catches the actual defect.
+1. **Permanent rejection ratio** — catches the actual defect. Because the reply
+   codes are disjoint label values of one counter, the expression is a plain
+   division and no `class` label is needed (`5..` *is* permanent):
    ```promql
-   sum(rate(smtp_delivery_attempts_total{class="permanent"}[15m]))
+   sum(rate(smtp_delivery_attempts_total{code=~"5.."}[15m]))
      /
    sum(rate(smtp_delivery_attempts_total[15m])) > 0.2
    ```
@@ -454,7 +475,7 @@ as `delay=`). Suggest deriving it from log timestamps, or asking for a
 
 **C. Fastest distinguishing metric.** `smtp_delivery_attempts_total{code="550"}`
 exists in every rejecting variant and is absent in `clean-run`; then check
-`deferred` growth (present in `bounce-storm` but draining) and finally
+`outcome="bounced"` growing (present in `bounce-storm` but draining) and finally
 `http_server_request_count_total{http_response_status_code="500"}` (only in
 `db_delete_where` variants).
 

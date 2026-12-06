@@ -46,7 +46,10 @@ var retryLadder = []time.Duration{
 	4 * time.Hour, 8 * time.Hour, 16 * time.Hour,
 }
 
-// Domain coordinates for the cumulative counters.
+// Domain coordinates. They are used to pick a plausible remote domain for a log
+// line; they are deliberately *not* a dimension of any metric, because an MTA
+// counter broken down by remote domain would have unbounded cardinality in
+// production and is not something an exporter can report.
 const (
 	domainOther  = 0 // any external domain that accepts
 	domainBlockA = 1 // the first blocking domain
@@ -55,12 +58,31 @@ const (
 	numDomains   = 4
 )
 
+// Reply codes. Every SMTP transaction ends in exactly one of them, so the three
+// counters are mutually exclusive and add up to the total: that is what makes an
+// error ratio possible. The index is the label value; the enhanced DSN class
+// (2.x.x/4.x.x/5.x.x) follows from the first digit and is not repeated as a
+// second label.
 const (
-	classPermanent = 0
-	classTransient = 1
-	numClasses     = 2
-	numCodes       = 2
+	replyOK       = 0 // 250, accepted
+	replyTempFail = 1 // 450, try again later
+	replyPermFail = 2 // 550, rejected for good
+	numReplies    = 3
 )
+
+// ReplyCodes are the label values, indexed like the counters above.
+var ReplyCodes = [numReplies]string{"250", "450", "550"}
+
+// Delivery outcomes, the message's fate as Postfix logs it.
+const (
+	outcomeDelivered = 0
+	outcomeDeferred  = 1
+	outcomeBounced   = 2
+	numOutcomes      = 3
+)
+
+// DeliveryOutcomes are the label values for smtp.delivery.result_total.
+var DeliveryOutcomes = [numOutcomes]string{"delivered", "deferred", "bounced"}
 
 // Recipient outcome indexes.
 const (
@@ -112,11 +134,10 @@ type Snapshot struct {
 	TicketRate float64 // per minute at this instant
 	Tickets    float64 // cumulative
 
-	// Cumulative per-domain counters.
-	Attempts   [numDomains][numClasses][numCodes]float64
-	Delivered  [numDomains]float64
-	Deferred   [numDomains]float64
-	Bounced    [numDomains]float64
+	// Cumulative counters. One reply code per SMTP transaction, so the three add
+	// up to the number of transactions; one outcome per message.
+	Replies    [numReplies]float64
+	Outcomes   [numOutcomes]float64
 	Recipients [numRecipients]float64
 }
 
@@ -474,32 +495,17 @@ func (w *World) integrate() {
 		s.Revenue = revenue
 		s.CartsAbandoned = carts
 
-		// Outcome split over domains. The two blocking domains accept nothing, which
-		// is exactly what a permanent 550 means.
-		s.Delivered[domainOther] = delivered * 0.82
-		s.Delivered[domainOwn] = delivered * 0.18
-		s.Bounced[domainBlockA] = bounced * 0.6
-		s.Bounced[domainBlockB] = bounced * 0.4
-		s.Deferred[domainOther] = deferred * 0.7
-		s.Deferred[domainOwn] = deferred * 0.3
+		// One SMTP transaction ends in one reply code, and one message ends in one
+		// fate. Both are direct totals of the integrator's own state: a metric that
+		// is derived by splitting a total over invented proportions cannot be
+		// reconciled with the logs, and reconciling the two is the exercise.
+		s.Replies[replyOK] = delivered
+		s.Replies[replyTempFail] = deferred
+		s.Replies[replyPermFail] = perm550
 
-		// Attempt counters: accepted, permanently rejected, temporarily deferred.
-		s.Attempts[domainOther][classPermanent][0] = s.Delivered[domainOther]
-		s.Attempts[domainOwn][classPermanent][0] = s.Delivered[domainOwn]
-		s.Attempts[domainBlockA][classPermanent][0] = s.Bounced[domainBlockA] * 0.098
-		s.Attempts[domainBlockB][classPermanent][0] = s.Bounced[domainBlockB] * 0.065
-		code := 0
-		if fault == scenario.MTAFaultNone {
-			// No rejections at all: only the 250 counter moves.
-			code = 0
-		} else {
-			code = 1 // 550
-		}
-		s.Attempts[domainBlockA][classPermanent][code] = perm550*0.6 + s.Bounced[domainBlockA]
-		s.Attempts[domainBlockB][classPermanent][code] = perm550*0.4 + s.Bounced[domainBlockB]
-		s.Attempts[domainOther][classTransient][0] = s.Delivered[domainOther]
-		s.Attempts[domainOther][classTransient][1] = s.Deferred[domainOther]
-		s.Attempts[domainOwn][classTransient][0] = s.Delivered[domainOwn]
+		s.Outcomes[outcomeDelivered] = delivered
+		s.Outcomes[outcomeDeferred] = deferred
+		s.Outcomes[outcomeBounced] = bounced
 
 		s.Recipients[recipSent] = float64(f.Subscribers) - campaignLeft
 		s.Recipients[recipBlocked] = blockedQueued

@@ -398,15 +398,19 @@ func TestSpoolExhaustionStopsLocalMail(t *testing.T) {
 		t.Fatal("deferred queue drained, but retry_on_550 should keep it non-empty")
 	}
 
-	// The two blocking domains never see a delivery.
-	for _, domain := range []string{"gmx.ch", "bluewin.ch"} {
-		if v, ok := lastValue(rec, "smtp.delivery.result_total", map[string]string{"outcome": "delivered", "remote.domain": domain}); ok && v > 0 {
-			t.Fatalf("domain %s got deliveries although it answers 550", domain)
-		}
+	// The reply-code counters add up to the transaction count, and the 550s
+	// dominate: that is the error ratio an operator would alert on. Which domains
+	// refused is a log question, not a metric one.
+	ok250, present250 := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": "250"})
+	ok550, present550 := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"code": "550"})
+	if !present550 || ok550 < 100 {
+		t.Fatalf("expected many 550 attempts, got %v (present=%v)", ok550, present550)
 	}
-	// ... while permanent 550 attempts grow.
-	if v, ok := lastValue(rec, "smtp.delivery.attempts_total", map[string]string{"class": "permanent", "code": "550", "remote.domain": "gmx.ch"}); !ok || v < 100 {
-		t.Fatalf("expected many permanent 550 attempts, got %v (present=%v)", v, ok)
+	if !present250 || ok250 == 0 {
+		t.Fatalf("expected accepted transactions too, got %v (present=%v)", ok250, present250)
+	}
+	if ratio := ok550 / (ok250 + ok550); ratio < 0.5 {
+		t.Fatalf("550 share of transactions = %.2f, want the failures to dominate", ratio)
 	}
 
 	// The local mailboxes saw nothing while the spool was full.
