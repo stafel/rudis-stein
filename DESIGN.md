@@ -322,8 +322,18 @@ Log text is written as the system would write it, not as the postmortem would:
 
 Answer-revealing metadata is not emitted at all: no `data.loss.window` attribute
 and no build stamp of the simulator in the resource. The identity attributes
-(`shop_sim.synthetic`, scenario, variant, seed) stay, because telling synthetic
-data from real data is a lab requirement rather than a hint.
+(`shop_sim.synthetic`, scenario, variant, seed, `service.instance.id`) stay,
+because telling synthetic data from real data is a lab requirement rather than a
+hint.
+
+`service.instance.id` is not decoration: the collector's Prometheus exporter maps
+it onto the `instance` label and owns that name, so a *datapoint* attribute
+called `instance` is silently dropped. The mail server's node-exporter-style
+series (`node_filesystem_avail_bytes`, `node_cpu_seconds_total`,
+`process_open_fds`) share their names with the cluster's real node_exporter, and
+without the resource attribute they would be indistinguishable inside a `sum()`.
+The id is the mail host for `mail01` and `<service>-<hash>` for the pods, derived
+from the seed so it stays reproducible.
 
 Intentional asymmetries, each one an exercise: MTA logs have no `trace_id` and
 no OTel resource attributes (so a trace-based jump to logs fails); MTA metric

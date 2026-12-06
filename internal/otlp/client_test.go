@@ -141,6 +141,12 @@ func TestMetricsCarryResourceAndOrder(t *testing.T) {
 	if _, ok := attrs["shop_sim.build"]; ok {
 		t.Fatalf("resource carries the simulator build: %v", attrs)
 	}
+	// service.instance.id becomes the `instance` label in Prometheus, and the
+	// collector owns that label: it is the only way to keep the mail server's
+	// node_exporter-style series apart from the cluster's real node_exporter.
+	if attrs["service.instance.id"] == "" {
+		t.Fatalf("resource has no service.instance.id: %v", attrs)
+	}
 
 	m := rm.ScopeMetrics[0].Metrics[0]
 	sum := m.GetSum()
@@ -221,6 +227,70 @@ func TestHistogramAndGaugeShape(t *testing.T) {
 	}
 	if !hist || !gauge {
 		t.Fatalf("histogram=%v gauge=%v", hist, gauge)
+	}
+}
+
+// TestInstanceIDsAreStableAndPerService pins the identity that ends up in the
+// Prometheus `instance` label: one id per service, the same id on every run of
+// the same seed, and the mail host for mail01 (it is a host, not a pod).
+func TestInstanceIDsAreStableAndPerService(t *testing.T) {
+	rec, addr := startCollector(t)
+	c := newClient(t, addr)
+
+	now := time.Date(2024, 12, 4, 15, 0, 0, 0, time.UTC)
+	var batch []emit.Metric
+	for _, svc := range model.Services() {
+		batch = append(batch, emit.Metric{
+			Service: svc, Name: "probe", Instrument: model.Gauge, Time: now, Value: 1,
+		})
+	}
+	if err := c.Metrics(context.Background(), batch); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	ids := map[string]string{}
+	for _, rm := range rec.metrics[0].ResourceMetrics {
+		var svc, id string
+		for _, a := range rm.Resource.Attributes {
+			switch a.Key {
+			case "service.name":
+				svc = a.Value.GetStringValue()
+			case "service.instance.id":
+				id = a.Value.GetStringValue()
+			}
+		}
+		if svc == "" || id == "" {
+			t.Fatalf("resource %q has service.name=%q instance=%q", svc, svc, id)
+		}
+		ids[svc] = id
+	}
+	if len(ids) != len(model.Services()) {
+		t.Fatalf("%d resources, want %d", len(ids), len(model.Services()))
+	}
+	if got := ids[model.ServiceMail01]; got != "mail01.rudisauto.ch" {
+		t.Fatalf("mail01 instance = %q, want the mail host", got)
+	}
+
+	// A second client with the same seed must produce the same ids: the label is
+	// part of the reproducibility the answer key relies on.
+	other, addr2 := startCollector(t)
+	c2 := newClient(t, addr2)
+	if err := c2.Metrics(context.Background(), batch); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	for _, rm := range other.metrics[0].ResourceMetrics {
+		var svc, id string
+		for _, a := range rm.Resource.Attributes {
+			switch a.Key {
+			case "service.name":
+				svc = a.Value.GetStringValue()
+			case "service.instance.id":
+				id = a.Value.GetStringValue()
+			}
+		}
+		if ids[svc] != id {
+			t.Fatalf("%s: instance id changed between runs (%q vs %q)", svc, ids[svc], id)
+		}
 	}
 }
 

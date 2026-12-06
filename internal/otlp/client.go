@@ -12,7 +12,9 @@ package otlp
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -258,6 +260,13 @@ func (c *Client) notify(format string, args ...any) {
 // Only the identity of the run is attached. The simulator's own build stamp
 // used to be here as well; it answers nothing about the incident and is exactly
 // the kind of hint that shortcuts the analysis, so it is not emitted.
+//
+// service.instance.id matters more than it looks: the collector's Prometheus
+// exporter maps it onto the `instance` label and *owns* that label, so a
+// datapoint attribute called "instance" is silently dropped. Without it the
+// mail server's node_exporter-style series (node_filesystem_avail_bytes,
+// node_cpu_seconds_total, process_open_fds) would be indistinguishable from the
+// lab cluster's own node_exporter inside a sum() or a Grafana panel.
 func buildResources(cfg Config) map[string]*resourcepb.Resource {
 	env := cfg.Environment
 	if env == "" {
@@ -273,10 +282,29 @@ func buildResources(cfg Config) map[string]*resourcepb.Resource {
 
 	resources := make(map[string]*resourcepb.Resource, len(model.Services()))
 	for _, svc := range model.Services() {
-		attrs := append(append([]*commonpb.KeyValue{}, base...), kv("service.name", svc))
+		attrs := append(append([]*commonpb.KeyValue{}, base...),
+			kv("service.name", svc),
+			kv("service.instance.id", instanceID(cfg.Seed, svc)),
+		)
 		resources[svc] = &resourcepb.Resource{Attributes: attrs}
 	}
 	return resources
+}
+
+// instanceID is a stable per-service instance identifier: the mail server is a
+// host, everything else is a pod, so the id looks like the pod name a
+// Kubernetes deployment produces. Deriving it from the seed keeps a run
+// reproducible.
+func instanceID(seed uint64, service string) string {
+	if service == model.ServiceMail01 {
+		return "mail01.rudisauto.ch"
+	}
+	h := fnv.New32a()
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], seed)
+	_, _ = h.Write(b[:])
+	_, _ = h.Write([]byte(service))
+	return fmt.Sprintf("%s-%x", service, h.Sum32())
 }
 
 func resourceOf(resources map[string]*resourcepb.Resource, service string) *resourcepb.Resource {

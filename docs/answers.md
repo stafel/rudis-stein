@@ -34,6 +34,28 @@ sum by (code, class) (rate(smtp_delivery_attempts_total[5m]))
 sum(postfix_qmgr_messages_deferred)
 ```
 
+**Note on empty results.** The MTA emits eleven metric families, but the two
+`smtp_delivery_*` counters are only sent once they have a non-zero value, and the
+label combinations are only sent while they occur — so in the first minutes of a
+live run, or before the first delivery in a window, `smtp_delivery_attempts_total`
+is legitimately absent. `postfix_qmgr_*`, `dovecot_*` and the node metrics are
+always there. The MTA has **no spans at all** (it is not instrumented); its logs
+and metrics are the whole story.
+
+```promql
+{job="mail01"}                     # every series the mail server owns
+count by (__name__) ({job="mail01"})
+```
+
+`job` comes from `service.name` and `instance` from `service.instance.id`, so the
+mail server is `{job="mail01", instance="mail01.rudisauto.ch"}`. That matters for
+the node-level families, which share their names with the lab cluster's real
+node_exporter:
+
+```promql
+node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool"}
+```
+
 ```logql
 {service_name="mail01"} |= "550"
 {service_name="mail01"} |= "queued as"
@@ -58,7 +80,7 @@ inbound or local — can be written. Local delivery is refused with
 
 ```promql
 postfix_qmgr_spool_used_bytes / 21474836480          # 1.0 = full
-node_filesystem_avail_bytes{mountpoint="/var/spool"} # approaches 0
+node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool"} # approaches 0
 postfix_qmgr_messages_deferred{queue="deferred"}
 ```
 
@@ -290,8 +312,12 @@ Good answers cluster around:
    (no queue-age metric exists — that is the missing signal, see stretch B)
 3. **Spool fullness** — predicts the local-mail outage before it happens.
    ```promql
-   postfix_qmgr_spool_used_bytes / 2147483648 > 0.9
+   postfix_qmgr_spool_used_bytes / 21474836480 > 0.9   # 20 GiB spool, see cast
+   node_filesystem_avail_bytes{mountpoint="/var/spool"} < 1e9
    ```
+   The denominator is the scenario's `spool_max_bytes` (21 474 836 480), not a
+   round 2 GiB: with the wrong divisor the ratio crosses 1 on the first sample
+   and the alert fires from day one.
 4. **5xx ratio** — the one that would have saved six hours.
    ```promql
    sum(rate(http_server_request_count_total{http_response_status_code=~"5.."}[5m]))

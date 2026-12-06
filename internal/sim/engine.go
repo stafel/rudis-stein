@@ -1221,6 +1221,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 						"remote.domain": domainNames[d],
 						"class":         classNames[c],
 						"code":          codeNames[c][k],
+						"host.name":     e.sc.Cast.MailHost,
 					},
 				})
 			}
@@ -1231,21 +1232,24 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "delivered", "remote.domain": domainNames[d]},
+				Attrs: map[string]string{"outcome": "delivered", "remote.domain": domainNames[d],
+					"host.name": e.sc.Cast.MailHost},
 			})
 		}
 		if v := cur.Deferred[d]; v > 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "deferred", "remote.domain": domainNames[d]},
+				Attrs: map[string]string{"outcome": "deferred", "remote.domain": domainNames[d],
+					"host.name": e.sc.Cast.MailHost},
 			})
 		}
 		if v := cur.Bounced[d]; v > 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"outcome": "bounced", "remote.domain": domainNames[d]},
+				Attrs: map[string]string{"outcome": "bounced", "remote.domain": domainNames[d],
+					"host.name": e.sc.Cast.MailHost},
 			})
 		}
 	}
@@ -1271,17 +1275,23 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	})
 
 	// --- node -----------------------------------------------------------------
+	// node_exporter metric names, and the lab cluster runs a real node_exporter.
+	// What keeps the two apart is the `instance` label, which the collector
+	// derives from the resource's service.instance.id - a datapoint attribute
+	// called "instance" is dropped, so it is not set here. fstype and device are
+	// what a real exporter reports.
 	out = append(out,
 		emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_avail_bytes", Unit: "By",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.FilesystemAvail),
-			Attrs: map[string]string{"mountpoint": "/var/spool", "device": "/dev/vdb1"}},
+			Attrs: map[string]string{"mountpoint": "/var/spool", "device": "/dev/vdb1", "fstype": "ext4",
+				"host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "process_open_fds", Unit: "{file_descriptor}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.FDLimit),
-			Attrs: map[string]string{"process": "postfix/qmgr"}},
+			Attrs: map[string]string{"process": "postfix/qmgr", "host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "node_cpu_seconds_total", Unit: "s",
 			Instrument: model.Counter, Time: ts, Start: e.runStart,
 			Value: cur.CPULoad * story.Seconds(), // story time, so the counter is mode independent
-			Attrs: map[string]string{"mode": "user"}},
+			Attrs: map[string]string{"mode": "user", "host.name": e.sc.Cast.MailHost}},
 	)
 
 	return out
