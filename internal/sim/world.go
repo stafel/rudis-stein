@@ -396,6 +396,17 @@ func (w *World) integrate() {
 		if spoolFull && spoolUsed < f.SpoolMax-(f.MessageBytes*20) {
 			spoolFull = false
 		}
+		if graceRestart(story, w.restartAt, w.res.Axes.Recovery) {
+			// The false hope. A restart makes Postfix rewrite the queue, so the
+			// filesystem reports room for a few minutes - while every message is
+			// still there, which is why messages_deferred never drops. Without
+			// this the spool would stay pinned at 100 % and the restart would be
+			// invisible in node_filesystem_avail_bytes and in the smtpd log.
+			if compacted := int64(0.6 * float64(f.SpoolMax)); spoolUsed > compacted {
+				spoolUsed = compacted
+			}
+			spoolFull = false
+		}
 		// Local delivery needs real room: at 95 percent the mailbox write fails, and it
 		// only recovers once a quarter of the spool is free again.
 		fullness := float64(spoolUsed) / float64(f.SpoolMax)

@@ -138,20 +138,47 @@ the retry factor, and it is visible without a single log line.
 rises, the deferred queue ends at 0 and `inbound` volume spikes — the MTA does
 the right thing and *still* causes an incident, which is the more subtle lesson.
 There the 550 attempts and the bounced messages are in a 1:1 ratio, because each
-message is refused once and given up on.
+message is refused once and given up on, and the log shows the consequence of a
+correct reaction: one DSN per bounce, enqueued with an empty sender.
+
+```logql
+{service_name="mail01"} |= "status=bounced"
+{service_name="mail01"} |= "sender non-delivery notification"
+{service_name="mail01"} |= "from=<>"
+```
+
+**Two codes that are easy to confuse.** `550` is the *remote* domain refusing the
+message; `452 4.3.1 Insufficient system storage` is *mail01 itself* saying it
+cannot write a queue file because the spool is full. The 452 therefore appears
+only in the variants whose spool fills (`leak-to-field`, `spam-block-loop` — in
+the latter it starts much later, because a trickle takes days to fill 20 GiB) and
+never in `bounce-storm` or `clean-run`. A student who confuses the two will
+conclude that the receiving side rejected the mail for lack of storage, which is
+the wrong system.
+
+```logql
+{service_name="mail01"} |= "452 4.3.1"        # our own disk, not their policy
+{service_name="mail01"} |= "550 5.7.1"        # their policy, not our disk
+```
 
 ---
 
 ## 4. Was the restart a fix?
 
 **Expectation.** No. `mta-restart` gives roughly four minutes of relief:
-`dovecot.imap.command.duration` returns to baseline and local mail flows. Then
-the same deferred queue re-blocks the spool. The deferred counter never dropped.
+`dovecot.imap.command.duration` returns to baseline, `node_filesystem_avail_bytes`
+leaves zero and local mail flows again — then everything re-blocks. The deferred
+counter never dropped, because the messages never left.
 
 ```logql
 {service_name="mail01"} |= "restart requested by operator"
 {service_name="mail01"} |= "queue re-read"
 ```
+
+The four minutes are the tell: the spool gauge drops (the queue is rewritten,
+which frees space) while `postfix_qmgr_messages_deferred` does not move at all.
+Two signals, one action, opposite conclusions — and only the deferred gauge is
+right.
 
 ```promql
 postfix_qmgr_messages_deferred           # unchanged across the restart

@@ -498,7 +498,8 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 		}
 	}
 
-	// Permanent rejections, on the retry ladder.
+	// Permanent rejections, on the retry ladder - or, in the variant that honours
+	// a 5xx, the bounce that Postfix generates instead of retrying.
 	if d := cur.PermanentErrors - prev.PermanentErrors; d >= 1 {
 		// --volume also thins the MTA log storm, otherwise the "small" profile
 		// would still ship a few hundred thousand retry lines.
@@ -517,18 +518,26 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 			case scenario.MTAFaultRetryOn550:
 				outcome = "deferred"
 			}
+			when := e.eventTime(at, worldStep, e.rng, "550", int64(at/time.Minute), strconv.Itoa(i))
+			attrs := emit.Attrs(
+				"smtp.status", outcome,
+				"remote.domain", domain,
+				"host.name", e.sc.Cast.MailHost,
+			)
+			if outcome != "bounced" {
+				// A bounced message has left the queue; only a retried one is
+				// still in it.
+				attrs = append(attrs, emit.Attr{Key: "queue", Val: "deferred"})
+			}
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, worldStep, e.rng, "550", int64(at/time.Minute), strconv.Itoa(i)),
-				Severity: sev,
+				Service: m, Time: when, Severity: sev,
 				Body: fmt.Sprintf("smtp[4F2A1B]: to=<kunde@%s>, relay=%s[%s]:25, delay=%s, status=%s (host %s[%s] said: 550 5.7.1 SPAM filter has blocked this source IP (in reply to MAIL FROM command))",
 					domain, domain, mxIP(e.rng, domain), ladderDelay(e.rng, at), outcome, domain, mxIP(e.rng, domain)),
-				Attrs: emit.Attrs(
-					"queue", "deferred",
-					"smtp.status", outcome,
-					"remote.domain", domain,
-					"host.name", e.sc.Cast.MailHost,
-				),
+				Attrs: attrs,
 			})
+			if outcome == "bounced" {
+				e.bounceLines(at, when, i, ev)
+			}
 		}
 	}
 
@@ -547,6 +556,37 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 			})
 		}
 	}
+}
+
+// bounceLines writes what Postfix does after honouring a 5xx: the cleanup daemon
+// hands the message to bounce(8), which generates a delivery status notification
+// and enqueues it with an empty envelope sender. That DSN is the backscatter the
+// bounce-storm variant is about: it comes back as new inbound mail, and it is
+// why a correct reaction to a 550 still costs a queue.
+func (e *engine) bounceLines(at time.Duration, when time.Time, idx int, ev *tickEvents) {
+	m := model.ServiceMail01
+	minute := int64(at / time.Minute)
+	key := func(parts ...string) []string {
+		return append([]string{"bounce", strconv.FormatInt(minute, 10), strconv.Itoa(idx)}, parts...)
+	}
+	original := e.queueID(at, int(minute)*23+idx)
+	dsn := e.queueID(at, int(minute)*29+idx)
+	// A DSN carries the original headers plus a short report: a few KB, not 3.1 MB.
+	size := 2048 + e.rng.Intn(6144, key("size")...)
+
+	ev.logs = append(ev.logs, emit.Log{
+		Service: m, Time: e.atMost(when, e.stepSpan(at)/10), Severity: "INFO",
+		Body: fmt.Sprintf("postfix/bounce[3%03d]: %s: sender non-delivery notification: %s",
+			e.rng.Intn(900, key("pid")...), original, dsn),
+		Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "dsn.from", original, "dsn.id", dsn),
+	})
+	ev.logs = append(ev.logs, emit.Log{
+		Service: m, Time: e.atMost(when, e.stepSpan(at)/5), Severity: "INFO",
+		Body: fmt.Sprintf("postfix/qmgr[2211]: %s: from=<>, size=%d, nrcpt=1 (queue active)",
+			dsn, size),
+		Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "active",
+			"dsn.id", dsn, "message.size_bytes", size),
+	})
 }
 
 // mailTraffic writes the lines a quiet mail server produces all day: accepted
@@ -579,6 +619,24 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 		// precedes the delivery line even when the window is compressed.
 		span := e.stepSpan(at)
 		after := func(frac float64) time.Duration { return time.Duration(frac * float64(span)) }
+
+		// A full spool refuses the message at RCPT time, before anything is
+		// written. Emitting an accept line and then a delivery for the same
+		// message would be a contradiction: with no room on disk there is no
+		// queue file, so there is nothing to deliver and nothing to log after it.
+		if cur.SpoolFull {
+			sender := fmt.Sprintf("kunde.%05d@%s", e.rng.Intn(12000, key("cust")...),
+				e.rng.Pick([]string{"sunrise.ch", "hispeed.ch", "outlook.com", "gmail.com"}, key("sdom")...))
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: when, Severity: "WARN",
+				Body: fmt.Sprintf("postfix/smtpd[2%03d]: NOQUEUE: reject: RCPT from %s[%s]: %s; from=<%s> to=<%s> proto=ESMTP helo=<%s>",
+					e.rng.Intn(900, key("pid")...), peer, peerIP, insufficientStorage,
+					sender, box, peer),
+				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "rejected",
+					"mailbox", box, "smtp.status_code", "452", "remote.domain", peer),
+			})
+			continue
+		}
 
 		ev.logs = append(ev.logs, emit.Log{
 			Service: m, Time: when, Severity: "INFO",

@@ -314,7 +314,7 @@ Log text is written as the system would write it, not as the postmortem would:
 
 | Service | What it says | What it never says |
 |---|---|---|
-| `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries, the `452` rejects and `ENOSPC` in the same terse vendor style | why the queue is stuck |
+| `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries (or, when the 550 is honoured, `status=bounced` plus one `postfix/bounce` DSN per message), the `452` rejects once the spool is full, and `ENOSPC` — all in the same terse vendor style | why the queue is stuck |
 | `ticketing` | `New ticket #8123 created: <subject>`, assignments and closes, one subject per customer complaint | that the subject is a symptom of something |
 | `checkout` | an hourly `Stundenbericht` (orders, revenue, abandoned carts) and an `order-sync` line comparing its sequence with the ERP | that data was lost |
 | `mail-relay` | `send order_confirmation to <…> failed: 452 4.3.1 Insufficient system storage (will retry)` and nothing on success | that the spool is the reason, or that the MTA is at fault |
@@ -391,6 +391,16 @@ follows:
 Two counters, two questions: `attempts_total` counts **transactions** (a retried
 message counts again), `result_total` counts **messages** (once per fate). Their
 ratio is the retry factor, visible without reading a single log line.
+
+Two reply codes are easy to confuse, and the distinction is the point of the
+`leak-to-field` versus `bounce-storm` comparison:
+
+- **`550 5.7.1`** comes from the *remote* domain: a policy rejection of this
+  message. It is permanent, so the message must leave the queue.
+- **`452 4.3.1 Insufficient system storage`** comes from *mail01 itself*: the
+  queue filesystem is below `queue_minfree`, so no queue file can be written. It
+  is transient by definition, which is why the relay retries instead of failing —
+  and why it appears only in the variants whose spool actually fills.
 
 
 Why the mail server is untraced, and what is traced instead: Postfix and Dovecot
