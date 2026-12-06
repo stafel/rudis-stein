@@ -299,6 +299,20 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | Traces | HTTP server span → client span (SMTP) → internal; batch job span for the campaign | one trace carries `newsletter.recipients=12400`, `newsletter.mode=to` |
 | Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output | logs explain what metrics only hint at |
 
+Log text is written as the system would write it, not as the postmortem would:
+
+| Service | What it says | What it never says |
+|---|---|---|
+| `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries and `ENOSPC` in the same terse vendor style | why the queue is stuck |
+| `ticketing` | `New ticket #8123 created: <subject>`, assignments and closes, one subject per customer complaint | that the subject is a symptom of something |
+| `checkout` | an hourly `Stundenbericht` (orders, revenue, abandoned carts) and an `order-sync` line comparing its sequence with the ERP | that data was lost |
+| `delivery` | pipeline stages with real tooling output (`[job:build]`, `[job:deploy]`, `MANIFEST_UNKNOWN`, `exit status 128`) | that the artifact is gone, or that rollback is impossible |
+
+Answer-revealing metadata is not emitted at all: no `data.loss.window` attribute
+and no build stamp of the simulator in the resource. The identity attributes
+(`shop_sim.synthetic`, scenario, variant, seed) stay, because telling synthetic
+data from real data is a lab requirement rather than a hint.
+
 Intentional asymmetries, each one an exercise: MTA logs have no `trace_id` and
 no OTel resource attributes (so a trace-based jump to logs fails); MTA metric
 names use dots where Postfix uses underscores; mailbox delivery spans do not
@@ -438,7 +452,8 @@ Containerfile
 | Data too large for a student VM | `--volume`, `--profile small`, `plan` volume estimate |
 | Students treat generated data as real | `synthetic: "true"` resource attributes + annotation, and a `deployment.environment.name: otel-lab` everywhere |
 | Variant drift making the answer key wrong | variants are restricted to fault axes, validated against the schema |
-| Story leaks its own answers (e.g. a log saying "queue is full because of retries") | MTA logs stay terse and vendor-like; no explanatory lines |
+| Story leaks its own answers (e.g. a log saying "queue is full because of retries") | MTA logs stay terse and vendor-like; no explanatory lines, no `data.loss.window`, no simulator build stamp; the shop reports numbers, the pipeline reports failed jobs |
+| A log stream that starts at the first fault | the MTA emits everyday traffic (`smtpd`, `local`, `dovecot`) in every active phase, so the incident has a baseline; the campaign only leaves the worker once the `campaign` phase starts |
 
 ---
 

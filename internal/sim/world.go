@@ -241,8 +241,14 @@ func (w *World) integrate() {
 		s := Snapshot{Story: story, Phase: phase.ID, ShopUp: true}
 
 		// ---- what feeds the queue ------------------------------------------------------
+		// The campaign leaves the newsletter worker only once the story reaches
+		// it: before that the MTA carries its everyday mail and nothing else.
+		// A clipped timeline that no longer contains the phase keeps the old
+		// behaviour, because there the flood is already in flight when the clip
+		// starts and the queue must look full from the first sample.
+		campaignLive := w.campaignStart < 0 || story >= w.campaignStart
 		var sendsThisStep float64
-		if !spoolFull && campaignLeft > 0 {
+		if campaignLive && !spoolFull && campaignLeft > 0 {
 			rate := sendRate
 			if !isFlood {
 				rate = 0.05 // a normal trickle of legitimate mail
@@ -364,7 +370,7 @@ func (w *World) integrate() {
 		if deployStart >= 0 && story == deployStart {
 			backupOrders, backupRevenue = orders, revenue
 		}
-		if w.restoreAt >= 0 && story == w.restoreAt {
+		if w.restoreAt >= 0 && story == w.restoreAt && w.restoreNeeded() {
 			orders, revenue = backupOrders, backupRevenue
 		}
 		s.ShopUp = w.shopUp(story)
@@ -486,6 +492,14 @@ func (w *World) phaseStart(id string) time.Duration {
 	return -1
 }
 
+// restoreNeeded reports whether the story ends with a backup restore. Only the
+// destructive operator action takes the shop down, so only there is a restore
+// needed: the other variants keep their order history, and a counter reset in a
+// run where nothing broke would be a contradiction.
+func (w *World) restoreNeeded() bool {
+	return w.dbCommandAt >= 0 && w.res.Axes.OperatorAction == scenario.OperatorDBDelete
+}
+
 // shopUp reports whether the shop serves requests at the story instant.
 func (w *World) shopUp(story time.Duration) bool {
 	switch w.res.Axes.OperatorAction {
@@ -507,43 +521,50 @@ func (w *World) shopUp(story time.Duration) bool {
 //
 // The most important value in this function is the one that is missing: during
 // outage-unnoticed the shop is down and nobody files a ticket for an hour.
+//
+// The numbers stay inside what a small shop's helpdesk can absorb: a trickle of
+// everyday requests, a visible bump when the mailboxes go quiet, and a burst
+// when the shop is down. A four-digit ticket flood would be an incident of its
+// own and would make the silent hour implausible.
 func (w *World) ticketRate(story time.Duration) float64 {
 	phase := w.tl.PhaseAt(story)
 	switch phase.ID {
+	case "pre-deploy", "campaign", "spam-loop":
+		return 0.12
 	case "imap-degradation":
 		start := w.phaseStart("imap-degradation")
 		elapsed := (story - start).Minutes()
 		switch {
 		case elapsed < 0:
-			return 0
+			return 0.12
 		case elapsed > 60:
-			return 4
+			return 0.9
 		default:
-			return 4 * elapsed / 60
+			return 0.12 + 0.78*elapsed/60
 		}
 	case "cab-detection":
-		return 3
-	case "mta-restart":
-		return 5
-	case "db-command":
 		return 0.5
+	case "mta-restart":
+		return 0.7
+	case "db-command":
+		return 0.2
 	case "outage-unnoticed":
 		return 0
 	case "outage-noticed":
 		elapsed := (story - w.phaseStart("outage-noticed")).Minutes()
 		if elapsed < 20 {
-			return 28
+			return 3.0
 		}
-		return 9
+		return 1.0
 	case "artifact-rescue":
-		return 6
+		return 0.8
 	case "restore":
 		if story < w.phaseStart("restore")+40*time.Minute {
-			return 5
+			return 0.6
 		}
-		return 1.2
+		return 0.3
 	case "recovery-tail":
-		return 0.8
+		return 0.2
 	default:
 		return 0
 	}

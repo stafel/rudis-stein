@@ -29,6 +29,7 @@ sum(postfix_qmgr_messages_deferred)
 ```logql
 {service_name="mail01"} |= "550"
 {service_name="mail01"} |= "queued as"
+{service_name="mail01"} |= "status=sent"        # the healthy baseline, hours earlier
 ```
 
 **Expected numbers.** ~6 700 recipients are on the blocking domains. Attempts
@@ -139,13 +140,18 @@ shop_orders_completed_total
 `shop_orders_completed_total` flat.
 
 **The expensive number.** ~60 story minutes with 100 % 5xx and **zero** helpdesk
-tickets, followed by a 28 tickets/minute flood. On a 45 m window that is about
-2 m 45 s of wall time between the audit line and the first outage ticket — the
-students can measure it directly in Loki:
+tickets, followed by ~3 tickets/minute for twenty minutes and ~1/minute after
+that. On a 45 m window that is about 2 m 45 s of wall time between the audit line
+and the first outage ticket — the students can measure it directly in Loki:
 
 ```logql
 {service_name="ticketing"} |= "Onlineshop nicht erreichbar"
 ```
+
+Note the shape of the line while you are there: `New ticket #8123 created:
+<subject>`, `INFO`, one subject per customer complaint. The helpdesk log is
+ordinary traffic interrupted by the incident, not a stream of errors — a ticket
+is a customer telling a story, so it never contains the diagnosis.
 
 **Why it matters.** Monitoring knew; nobody was looking because no alert was
 attached to the 5xx rate.
@@ -191,7 +197,8 @@ shop_revenue_total{currency="CHF"}
 
 ```logql
 {service_name="postgres"} |= "Restore from backup"
-{service_name="checkout"} |= "Datenverlust"
+{service_name="checkout"} |= "order-sync"          # divergence > 0 after the restore
+{service_name="checkout"} |= "Stundenbericht"      # 0 orders per hour while down
 ```
 
 **Expected numbers.** ~7 400 orders at the end, but ~3.5 days of order flow
@@ -275,6 +282,21 @@ Expected answers:
   `|= "error"` filter misses half of them.
 - With `--nasty=spam` the log volume makes Loki queries slow; that is the point
   of that flag.
+
+---
+
+## Note: nothing in the data states the diagnosis
+
+`data.loss.window` and the simulator's build stamp are deliberately not emitted.
+The pipeline log shows a job that fails on its own terms, and the shop shows
+numbers, not conclusions, so the chain has to be read rather than grepped:
+`delivery` (no image for `v1.3.9`) → `checkout` (`order-sync` divergence) →
+`postgres` (the restore).
+
+```logql
+{service_name="delivery"} |= "MANIFEST_UNKNOWN"
+{service_name="delivery"} |= "job failed"
+```
 
 ---
 

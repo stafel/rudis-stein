@@ -64,7 +64,6 @@ type Config struct {
 	Scenario    string
 	Variant     string
 	Seed        uint64
-	Build       string
 	Environment string
 }
 
@@ -250,6 +249,10 @@ func (c *Client) notify(format string, args ...any) {
 
 // buildResources attaches the identity attributes to every service so that a
 // student can tell synthetic data from anything else in the cluster.
+//
+// Only the identity of the run is attached. The simulator's own build stamp
+// used to be here as well; it answers nothing about the incident and is exactly
+// the kind of hint that shortcuts the analysis, so it is not emitted.
 func buildResources(cfg Config) map[string]*resourcepb.Resource {
 	env := cfg.Environment
 	if env == "" {
@@ -261,9 +264,6 @@ func buildResources(cfg Config) map[string]*resourcepb.Resource {
 		kv("shop_sim.scenario", cfg.Scenario),
 		kv("shop_sim.variant", cfg.Variant),
 		kv("shop_sim.seed", int64(cfg.Seed)),
-	}
-	if cfg.Build != "" {
-		base = append(base, kv("shop_sim.build", cfg.Build))
 	}
 
 	resources := make(map[string]*resourcepb.Resource, len(model.Services()))

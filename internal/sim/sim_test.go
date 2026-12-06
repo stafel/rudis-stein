@@ -386,7 +386,7 @@ func TestOutageIsSilentForAnHour(t *testing.T) {
 	}
 	quietUntil := outageStart.Add(2 * time.Minute) // ~44 story minutes
 	for _, l := range rec.logs {
-		if !strings.Contains(l.Body, "Ticket #") {
+		if !strings.Contains(l.Body, "New ticket #") {
 			continue
 		}
 		if !l.Time.Before(outageStart) && l.Time.Before(quietUntil) {
@@ -467,9 +467,18 @@ func TestVariantCleanRun(t *testing.T) {
 	if orders[len(orders)-1].Value <= orders[0].Value {
 		t.Fatal("orders did not grow in the clean run")
 	}
+	// Nothing broke, so nothing is restored and the order counter never resets.
+	for i := 1; i < len(orders); i++ {
+		if orders[i].Value < orders[i-1].Value {
+			t.Fatalf("order counter reset at %s although the shop never went down", orders[i].Time)
+		}
+	}
 	for _, l := range rec.logs {
 		if strings.Contains(l.Body, "AUDIT statement executed") {
 			t.Fatal("clean-run executed a destructive statement")
+		}
+		if strings.Contains(l.Body, "Restore from backup") {
+			t.Fatalf("clean-run restored a backup: %q", l.Body)
 		}
 	}
 }
@@ -493,6 +502,13 @@ func TestFeatureFlagVariantKeepsShopUp(t *testing.T) {
 	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
 	if len(deferred) == 0 || maxValue(deferred) == 0 {
 		t.Fatal("expected a deferred queue in spam-block-loop")
+	}
+	// The shop never went down, so the ERP never sees a divergence: the
+	// order-sync line must not invent one.
+	for _, l := range logsOf(rec, model.ServiceCheckout) {
+		if strings.HasPrefix(l.Body, "order-sync:") && l.Severity != "INFO" {
+			t.Fatalf("divergence without a data loss: %q", l.Body)
+		}
 	}
 }
 
@@ -546,6 +562,48 @@ func TestTrapsAreOptIn(t *testing.T) {
 	}
 }
 
+// TestTicketRateStaysPlausible guards the helpdesk model itself: a rate high
+// enough to look like a second incident would make the silent hour and the
+// human reaction times implausible.
+func TestTicketRateStaysPlausible(t *testing.T) {
+	sc, err := scenario.Load("newsletter-leak")
+	if err != nil {
+		t.Fatalf("load scenario: %v", err)
+	}
+	res, err := sc.Resolve(scenario.ResolveOptions{Variant: "leak-to-field", Seed: sc.Metadata.Seed})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	tl, err := timeline.Build(sc)
+	if err != nil {
+		t.Fatalf("timeline: %v", err)
+	}
+	w := NewWorld(sc, res, tl)
+
+	var quiet time.Duration
+	for at := time.Duration(0); at < tl.Story; at += worldStep {
+		rate := w.At(at).TicketRate
+		if rate > 3.5 {
+			t.Fatalf("%.1f tickets/minute at %s: a helpdesk would escalate on volume alone", rate, at)
+		}
+		if rate > 0 && at > quiet {
+			quiet = at
+		}
+	}
+	if quiet == 0 {
+		t.Fatal("no ticket was ever filed")
+	}
+	if total := w.At(tl.Story).Tickets; total < 20 || total > 800 {
+		t.Fatalf("%.0f tickets over the whole story", total)
+	}
+	// The silent hour must exist: the shop is down and nobody writes a ticket.
+	for at := w.phaseStart("outage-unnoticed"); at < w.phaseStart("outage-noticed"); at += worldStep {
+		if r := w.At(at).TicketRate; r != 0 {
+			t.Fatalf("%.1f tickets/minute during the silent hour at %s", r, at)
+		}
+	}
+}
+
 func maxValue(ms []emit.Metric) float64 {
 	best := 0.0
 	for _, m := range ms {
@@ -554,4 +612,222 @@ func maxValue(ms []emit.Metric) float64 {
 		}
 	}
 	return best
+}
+
+// logsOf returns the lines one service emitted, in emission order.
+func logsOf(rec *recorder, service string) []emit.Log {
+	var out []emit.Log
+	for _, l := range rec.logs {
+		if l.Service == service {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func attrOf(l emit.Log, key string) (any, bool) {
+	for _, a := range l.Attrs {
+		if a.Key == key {
+			return a.Val, true
+		}
+	}
+	return nil, false
+}
+
+// TestMailLogsStartWithEverydayTraffic is about the reader's first minute with
+// the data: mail01 must show ordinary mail before the first rejected one, so
+// the incident can be told apart from normal operation.
+func TestMailLogsStartWithEverydayTraffic(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	lines := logsOf(rec, model.ServiceMail01)
+	if len(lines) == 0 {
+		t.Fatal("mail01 emitted nothing")
+	}
+
+	firstRejection := -1
+	firstCampaign := -1
+	for i, l := range lines {
+		if firstRejection < 0 && strings.Contains(l.Body, " 550 ") {
+			firstRejection = i
+		}
+		if firstCampaign < 0 && strings.Contains(l.Body, "size=3250586") {
+			firstCampaign = i
+		}
+	}
+	if firstRejection < 0 || firstCampaign < 0 {
+		t.Fatal("expected both a rejection and the campaign flood")
+	}
+
+	var baseline int
+	for _, l := range lines[:firstCampaign] {
+		if strings.Contains(l.Body, "postfix/smtpd") || strings.Contains(l.Body, "postfix/local") {
+			baseline++
+		}
+	}
+	if baseline < 20 {
+		t.Fatalf("only %d everyday mail lines before the campaign, want a real baseline", baseline)
+	}
+	if firstRejection < firstCampaign {
+		t.Fatal("a 550 appears before the campaign even started")
+	}
+
+	// Baseline must contain a delivery, not only accept lines, and one IMAP
+	// session at least: that is what "normal" looks like.
+	var sent, imap bool
+	for _, l := range lines[:firstCampaign] {
+		if strings.Contains(l.Body, "status=sent") {
+			sent = true
+		}
+		if strings.Contains(l.Body, "dovecot") {
+			imap = true
+		}
+	}
+	if !sent || !imap {
+		t.Fatalf("baseline incomplete (sent=%v imap=%v)", sent, imap)
+	}
+}
+
+// TestTicketLogsLookLikeATicketSystem pins the shape and the volume of the
+// helpdesk log: creation records named as such, varied subjects, and a rate a
+// real helpdesk could work through.
+func TestTicketLogsLookLikeATicketSystem(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	lines := logsOf(rec, model.ServiceTicketing)
+	if len(lines) < 20 {
+		t.Fatalf("only %d ticketing lines", len(lines))
+	}
+
+	subjects := map[string]bool{}
+	creations := 0
+	for _, l := range lines {
+		switch {
+		case strings.HasPrefix(l.Body, "New ticket #"):
+			creations++
+			if l.Severity != "INFO" {
+				t.Fatalf("ticket creation logged as %s: %q", l.Severity, l.Body)
+			}
+			parts := strings.SplitN(l.Body, ": ", 2)
+			if len(parts) != 2 || !strings.HasPrefix(parts[0], "New ticket #") {
+				t.Fatalf("ticket body not in 'New ticket #N created: <subject>' form: %q", l.Body)
+			}
+			subjects[parts[1]] = true
+			if err := ticketIDMatches(parts[0]); err != nil {
+				t.Fatalf("%v in %q", err, l.Body)
+			}
+			if _, ok := attrOf(l, "ticket.priority"); !ok {
+				t.Fatalf("ticket without priority: %q", l.Body)
+			}
+		case strings.Contains(l.Body, "Datenverlust"):
+			t.Fatalf("editorial line in the ticket log: %q", l.Body)
+		}
+	}
+	if creations < 15 {
+		t.Fatalf("only %d tickets created", creations)
+	}
+	// A four-digit ticket flood would be an incident of its own.
+	if creations > 600 {
+		t.Fatalf("%d tickets created, that is a storm the shop would notice", creations)
+	}
+	if len(subjects) < 5 {
+		t.Fatalf("only %d distinct subjects, the helpdesk needs variety: %v", len(subjects), subjects)
+	}
+}
+
+// ticketIDMatches checks the "New ticket #<number> created" prefix has a number.
+func ticketIDMatches(prefix string) error {
+	rest := strings.TrimPrefix(prefix, "New ticket #")
+	rest = strings.TrimSuffix(rest, " created")
+	if rest == "" {
+		return fmt.Errorf("empty ticket number")
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return fmt.Errorf("ticket number %q is not numeric", rest)
+		}
+	}
+	return nil
+}
+
+// TestCheckoutReportsBusinessNumbers replaces the old plaintext confession: the
+// data loss has to be visible in numbers a shop really logs, and nothing may
+// spell out the diagnosis.
+func TestCheckoutReportsBusinessNumbers(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	lines := logsOf(rec, model.ServiceCheckout)
+	if len(lines) == 0 {
+		t.Fatal("checkout emitted nothing")
+	}
+
+	var reports, syncs, diverged int
+	var zeroReport bool
+	for _, l := range lines {
+		if strings.Contains(l.Body, "Datenverlust") || strings.Contains(l.Body, "data.loss") {
+			t.Fatalf("answer-revealing line: %q", l.Body)
+		}
+		if _, ok := attrOf(l, "data.loss.window"); ok {
+			t.Fatalf("answer-revealing attribute on %q", l.Body)
+		}
+		switch {
+		case strings.HasPrefix(l.Body, "Stundenbericht:"):
+			reports++
+			if strings.Contains(l.Body, "Stundenbericht: 0 Bestellungen") {
+				zeroReport = true
+			}
+		case strings.HasPrefix(l.Body, "order-sync:"):
+			syncs++
+			if l.Severity == "WARN" {
+				diverged++
+			}
+		}
+	}
+	if reports < 3 || !zeroReport {
+		t.Fatalf("%d hourly reports, zero-order hour present=%v", reports, zeroReport)
+	}
+	if syncs == 0 || diverged == 0 {
+		t.Fatalf("%d order-sync lines, %d with a divergence", syncs, diverged)
+	}
+	// Before the restore the sequence must agree with the ERP, otherwise the
+	// divergence is not an event but noise.
+	var healthy int
+	for _, l := range lines {
+		if strings.HasPrefix(l.Body, "order-sync:") && l.Severity == "INFO" &&
+			strings.HasSuffix(l.Body, "divergence=0") {
+			healthy++
+		}
+	}
+	if healthy == 0 {
+		t.Fatal("no healthy order-sync line to compare against")
+	}
+}
+
+// TestDeliveryLogsArePipelineOutput keeps the CI/CD log plausible: stages with
+// real tooling output, and no sentence that hands the student the conclusion.
+func TestDeliveryLogsArePipelineOutput(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	lines := logsOf(rec, model.ServiceDelivery)
+	if len(lines) < 8 {
+		t.Fatalf("only %d delivery lines", len(lines))
+	}
+	var build, deploy, rebuild, rollback bool
+	for _, l := range lines {
+		if len(l.Body) < 15 {
+			t.Fatalf("suspiciously short pipeline line %q", l.Body)
+		}
+		switch {
+		case strings.Contains(l.Body, "artifact kept"):
+			t.Fatalf("answer-revealing deploy line: %q", l.Body)
+		case strings.Contains(l.Body, "[job:build]"):
+			build = true
+		case strings.Contains(l.Body, "[job:deploy]") || strings.Contains(l.Body, "rolled out"):
+			deploy = true
+		case strings.Contains(l.Body, "[job:rebuild]"):
+			rebuild = true
+		case strings.Contains(l.Body, "[job:rollback]"):
+			rollback = true
+		}
+	}
+	if !build || !deploy || !rebuild || !rollback {
+		t.Fatalf("pipeline stages missing (build=%v deploy=%v rebuild=%v rollback=%v)",
+			build, deploy, rebuild, rollback)
+	}
 }

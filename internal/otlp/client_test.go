@@ -85,7 +85,7 @@ func newClient(t *testing.T, endpoint string) *Client {
 	t.Helper()
 	c, err := New(context.Background(), Config{
 		Endpoint: endpoint, Scenario: "newsletter-leak", Variant: "leak-to-field",
-		Seed: 20241201, Build: "test",
+		Seed: 20241201,
 	})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -135,6 +135,11 @@ func TestMetricsCarryResourceAndOrder(t *testing.T) {
 	}
 	if attrs["shop_sim.scenario"] != "newsletter-leak" || attrs["shop_sim.variant"] != "leak-to-field" {
 		t.Fatalf("identity attributes missing: %v", attrs)
+	}
+	// The simulator's own build stamp is not part of the data: it answers
+	// nothing about the incident and shortcuts the analysis.
+	if _, ok := attrs["shop_sim.build"]; ok {
+		t.Fatalf("resource carries the simulator build: %v", attrs)
 	}
 
 	m := rm.ScopeMetrics[0].Metrics[0]

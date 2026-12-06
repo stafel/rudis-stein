@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rudisstein/shop-sim/internal/clock"
@@ -80,6 +81,22 @@ type engine struct {
 	// cumulative counters for metrics that are derived from events
 	cumHTTP map[string]float64
 	cumIMAP map[string]float64
+
+	// checkout reporting: the hourly report accumulates over every story
+	// minute, including collapsed idle ones, and restarts after each report.
+	lastOrders  float64
+	lastRevenue float64
+	lastCarts   float64
+	hourOrders  float64
+	hourRevenue float64
+	hourCarts   float64
+	// orderPeak is the highest order counter seen so far: the last number the
+	// ERP was told about, which a restore cannot take back.
+	orderPeak float64
+
+	// emittedTickets is how many ticket creation records have been written; the
+	// world counts them as a fraction, the log needs whole records.
+	emittedTickets int
 
 	// story-time cursors, so that every second and every minute is processed
 	// exactly once regardless of how ticks are spaced
@@ -178,17 +195,20 @@ func (e *engine) expandMinutes(storyEnd time.Duration, ev *tickEvents) {
 		m := e.nextMinute
 		e.nextMinute++
 		at := time.Duration(m) * worldStep
+		cur := e.world.At(at)
+		prev := e.world.At(at - worldStep)
+		e.accountCheckout(cur)
+		report, hasReport := e.closeReportingHour(at)
 		if !e.active(at) {
 			// Collapsed idle phases advance world state but emit nothing. Walking
 			// them here would turn the weekend into 2580 minutes of retry lines.
 			continue
 		}
-		cur := e.world.At(at)
-		prev := e.world.At(at - worldStep)
 		ts := e.clock.Timestamp(at)
 
 		e.mailLogs(at, ts, cur, prev, ev)
 		e.ticketLogs(at, ts, cur, prev, ev)
+		e.checkoutLogs(at, ts, cur, report, hasReport, ev)
 		e.lifecycleLogs(at, ts, cur, ev)
 	}
 }
@@ -272,17 +292,22 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		ev.httpCount[seriesKey]++
 		ev.httpLat[seriesKey] += latency
 
-		// access log: one line per request, ERROR on 5xx
+		// Access log in the combined format a reverse proxy writes: client,
+		// quoted request, status, latency, referer and user agent. The 5xx lines
+		// are the only ones at ERROR.
 		sev := "INFO"
 		if status == "500" {
 			sev = "ERROR"
 		}
+		client := fmt.Sprintf("10.%d.%d.%d",
+			e.rng.Intn(60, append(key(idx), "ca")...), e.rng.Intn(250, append(key(idx), "cb")...),
+			e.rng.Intn(250, append(key(idx), "cc")...))
 		ev.logs = append(ev.logs, emit.Log{
 			Service:  model.ServiceShopWeb,
-			Time:     e.eventTime(at, e.rng, "req", sec, idx),
+			Time:     e.eventTime(at, time.Second, e.rng, "req", sec, idx),
 			Severity: sev,
-			Body: fmt.Sprintf("%s %s HTTP/1.1\" %s %dms ua=%q",
-				method, route, status, int(latency*1000), userAgent(e.rng, sec, idx)),
+			Body: fmt.Sprintf(`%s - - "%s %s HTTP/1.1" %s %dms "-" %q`,
+				client, method, route, status, int(latency*1000), userAgent(e.rng, sec, idx)),
 			Attrs: emit.Attrs(
 				"http.request.method", method,
 				"http.route", route,
@@ -290,12 +315,13 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				"url.path", route,
 				"duration_ms", int(latency*1000),
 				"server.address", e.sc.Cast.ShopFQDN,
+				"client.address", client,
 			),
 		})
 
 		if e.nasty["spam"] && e.rng.Chance(0.5, append(key(idx), "spam")...) {
 			ev.logs = append(ev.logs, emit.Log{
-				Service: model.ServiceShopWeb, Time: e.eventTime(at, e.rng, "spam", sec, idx),
+				Service: model.ServiceShopWeb, Time: e.eventTime(at, time.Second, e.rng, "spam", sec, idx),
 				Severity: "DEBUG",
 				Body: fmt.Sprintf("middleware: request pipeline stage=%s cache=%s session=%s pool_wait_us=%d route=%s",
 					stageName(e.rng, sec, idx), cacheState(e.rng, sec, idx), sessionState(e.rng, sec, idx),
@@ -309,7 +335,7 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		if !e.rng.Chance(e.sc.Volume.SpanSampling, append(key(idx), "sampled")...) {
 			continue
 		}
-		start := e.eventTime(at, e.rng, "span", sec, idx)
+		start := e.eventTime(at, time.Second, e.rng, "span", sec, idx)
 		end := start.Add(time.Duration(latency * float64(time.Second)))
 		rootID := e.rng.Bytes(8, "span", strconv.FormatInt(sec, 10), idx, "root")
 
@@ -399,6 +425,8 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev *tickEvents) {
 	m := model.ServiceMail01
 
+	e.mailTraffic(at, ts, cur, ev)
+
 	// Messages handed to the MTA: one "queued as" line per new message. The
 	// recipient address is here (and only here) - a student who greps for it
 	// finds the disclosure in the default variant.
@@ -406,12 +434,11 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 		for i := 0; i < int(d) && i < int(400*e.logScale()); i++ {
 			seq := int(prev.Sends) + i
 			addr, domain := e.recipient(seq)
-			id := e.messageID(at, seq)
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, e.rng, "queue", int64(at/time.Minute), strconv.Itoa(i)),
+				Service: m, Time: e.eventTime(at, worldStep, e.rng, "queue", int64(at/time.Minute), strconv.Itoa(i)),
 				Severity: "INFO",
-				Body: fmt.Sprintf("postfix/qmgr[2211]: %03X%04X: from=<%s> to=<%s> size=%d nrcpt=1 (queue active)",
-					e.sc.Cast.NewsletterID, seq, "newsletter@"+e.sc.Cast.ShopFQDN, addr, e.sc.Cast.MessageBytes),
+				Body: fmt.Sprintf("postfix/qmgr[2211]: %s: from=<%s> to=<%s> size=%d nrcpt=1 (queue active)",
+					e.queueID(at, seq), "newsletter@"+e.sc.Cast.ShopFQDN, addr, e.sc.Cast.MessageBytes),
 				Attrs: emit.Attrs(
 					"queue", "active",
 					"mail.message_id", e.sc.Cast.NewsletterID,
@@ -433,7 +460,6 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 				ev.campaignDur[outcome] = ch
 			}
 			ch.Observe(dur)
-			_ = id
 		}
 	}
 
@@ -457,7 +483,7 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 				outcome = "deferred"
 			}
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, e.rng, "550", int64(at/time.Minute), strconv.Itoa(i)),
+				Service: m, Time: e.eventTime(at, worldStep, e.rng, "550", int64(at/time.Minute), strconv.Itoa(i)),
 				Severity: sev,
 				Body: fmt.Sprintf("smtp[4F2A1B]: to=<kunde@%s>, relay=%s[%s]:25, delay=%s, status=%s (host %s[%s] said: 550 5.7.1 SPAM filter has blocked this source IP (in reply to MAIL FROM command))",
 					domain, domain, mxIP(e.rng, domain), ladderDelay(e.rng, at), outcome, domain, mxIP(e.rng, domain)),
@@ -488,33 +514,233 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 	}
 }
 
-func (e *engine) ticketLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev *tickEvents) {
-	d := cur.Tickets - prev.Tickets
-	if d < 1 {
-		return
+// mailTraffic writes the lines a quiet mail server produces all day: accepted
+// messages, local and outbound deliveries, IMAP sessions. They are the baseline
+// the incident is read against: without them the mail01 log begins at the first
+// 550 and a student has nothing to compare it with.
+func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
+	minute := int64(at / time.Minute)
+	stamp := strconv.FormatInt(minute, 10)
+	m := model.ServiceMail01
+
+	// At least one everyday transaction per story minute: a mail server with a
+	// handful of shared mailboxes is never completely silent, and a baseline
+	// that only appears every few minutes is not a baseline.
+	n := 1 + poisson(0.8*e.logScale(), e.rng, "traffic", stamp, "n")
+	if n > 6 {
+		n = 6
 	}
-	n := int(math.Min(d, 40))
+	boxes := e.sc.Cast.LocalMailboxes
 	for i := 0; i < n; i++ {
-		id := 4400 + int(cur.Tickets) - i
-		body, sev, attrs := ticketBody(e.rng, cur, at, id)
+		idx := strconv.Itoa(i)
+		key := func(parts ...string) []string {
+			return append([]string{"traffic", stamp, idx}, parts...)
+		}
+		queueID := e.queueID(at, int(minute)*11+i)
+		peer, peerIP := mailPeer(e.rng, key("peer"))
+		box := boxes[e.rng.Intn(len(boxes), key("box")...)]
+		when := e.eventTime(at, worldStep, e.rng, "traffic", minute, idx)
+		// Sub-second spacing inside the same minute, so the accept line always
+		// precedes the delivery line even when the window is compressed.
+		span := e.stepSpan(at)
+		after := func(frac float64) time.Duration { return time.Duration(frac * float64(span)) }
+
 		ev.logs = append(ev.logs, emit.Log{
-			Service: model.ServiceTicketing, Time: ts, Severity: sev, Body: body, Attrs: attrs,
+			Service: m, Time: when, Severity: "INFO",
+			Body: fmt.Sprintf("postfix/smtpd[2%03d]: %s: client=%s[%s], sasl_method=PLAIN, sasl_username=helpdesk",
+				e.rng.Intn(900, key("pid")...), queueID, peer, peerIP),
+			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "incoming"),
 		})
+
+		// A customer reply leaves the shop; it is a normal outbound message and
+		// the only outbound traffic that exists outside the campaign.
+		if e.rng.Chance(0.45, key("out")...) {
+			addr := fmt.Sprintf("kunde.%05d@%s", e.rng.Intn(12000, key("cust")...),
+				e.rng.Pick([]string{"sunrise.ch", "hispeed.ch", "outlook.com", "gmail.com"}, key("domain")...))
+			domain := addr[strings.Index(addr, "@")+1:]
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: when.Add(after(0.35)),
+				Severity: "INFO",
+				Body: fmt.Sprintf("postfix/smtp[2%03d]: %s: to=<%s>, relay=%s[%s]:25, delay=%.1f, delays=0.4/0.02/%.1f/0.5, dsn=2.0.0, status=sent (250 2.0.0 Ok: queued as %s)",
+					e.rng.Intn(900, key("spid")...), queueID, addr, domain, mxIP(e.rng, domain),
+					1+e.rng.Float(key("delay")...)*3, e.rng.Float(key("relay")...)*2,
+					e.queueID(at, int(minute)*13+i)),
+				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "active",
+					"mail.recipient.address", addr, "smtp.status", "sent"),
+			})
+			continue
+		}
+
+		if cur.LocalBlocked {
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: when.Add(after(0.3)), Severity: "WARN",
+				Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=4.3.0, status=deferred (writing message: No space left on device)",
+					e.rng.Intn(900, key("lpid")...), queueID, box),
+				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "deferred", "mailbox", box),
+			})
+			continue
+		}
+		ev.logs = append(ev.logs, emit.Log{
+			Service: m, Time: when.Add(after(0.3)), Severity: "INFO",
+			Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=2.0.0, status=sent (delivered to maildir)",
+				e.rng.Intn(900, key("lpid")...), queueID, box),
+			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "local", "mailbox", box),
+		})
+
+		// A mailbox client logging in and out, frequent enough to be boring.
+		if e.rng.Chance(0.25, key("imap")...) {
+			user := box[:strings.Index(box, "@")]
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: when.Add(after(0.5)),
+				Severity: "INFO",
+				Body: fmt.Sprintf("dovecot[3312]: imap(%s)<2%03d><%s>: Disconnected: Logged out in=%d out=%d",
+					user, e.rng.Intn(900, key("ipid")...), e.queueID(at, int(minute)*17+i),
+					200+e.rng.Intn(4000, key("in")...), 3000+e.rng.Intn(90000, key("outb")...)),
+				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "mailbox", box, "imap.command", "LOGOUT"),
+			})
+		}
 	}
 }
 
-func ticketBody(r *rng.Source, snap Snapshot, at time.Duration, id int) (string, string, []emit.Attr) {
+// mailPeer returns a plausible SMTP peer and its address, so the accept lines do
+// not all come from the same host.
+func mailPeer(r *rng.Source, parts []string) (string, string) {
+	hosts := []string{
+		"relay.mailchannels.net", "mx1.hispeed.ch", "smtp.gmail.com",
+		"mail.rudisauto.ch", "outbound.sunrise.ch", "mx02.bluewin.ch",
+	}
+	host := hosts[r.Intn(len(hosts), parts...)]
+	ip := fmt.Sprintf("14.%d.%d.%d",
+		r.Intn(250, append(parts, "a")...), r.Intn(250, append(parts, "b")...), r.Intn(250, append(parts, "c")...))
+	return host, ip
+}
+
+func (e *engine) ticketLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev *tickEvents) {
+	// Tickets are drawn at a fractional rate, so the counter has to be consumed
+	// as a sequence of integers: waiting for a whole ticket inside one minute
+	// would drop the everyday trickle entirely.
+	const perMinute = 4
+	span := e.stepSpan(at)
+	emitted := 0
+	for float64(e.emittedTickets) < cur.Tickets && emitted < perMinute {
+		e.emittedTickets++
+		emitted++
+		id := ticketBase + e.emittedTickets
+
+		// Spread the creations over the story minute they belong to.
+		when := ts.Add(time.Duration(float64(span) * (float64(emitted) - 0.5) / perMinute))
+		line := ticketOpened(e.rng, cur, at, id)
+		ev.logs = append(ev.logs, emit.Log{
+			Service: model.ServiceTicketing, Time: when, Severity: line.severity, Body: line.body, Attrs: line.attrs,
+		})
+		// Agents and the auto-responder write their own lines, which is what a
+		// real ticket system's log looks like after the creation record.
+		if follow, ok := ticketFollowUp(e.rng, at, id, emitted); ok {
+			ev.logs = append(ev.logs, emit.Log{
+				Service: model.ServiceTicketing, Time: when.Add(span / 8), Severity: follow.severity,
+				Body: follow.body, Attrs: follow.attrs,
+			})
+		}
+	}
+	// A backlog above the cap is a helpdesk problem, not a log problem: keep the
+	// counter in step with the world and let the metric carry the volume.
+	if e.emittedTickets < int(cur.Tickets) {
+		e.emittedTickets = int(cur.Tickets)
+	}
+}
+
+// ticketBase keeps ticket numbers in the range a long-lived helpdesk would have.
+const ticketBase = 8100
+
+type ticketLine struct {
+	body     string
+	severity string
+	attrs    []emit.Attr
+}
+
+// ticketOpened renders the creation record. The subject line is what the
+// customer typed, so it is German and never explains the cause: a helpdesk
+// ticket says what the customer sees, not what the system did.
+func ticketOpened(r *rng.Source, snap Snapshot, at time.Duration, id int) ticketLine {
+	channel := []string{"email", "email", "phone", "web", "chat"}[r.Intn(5, "tk", "chan", strconv.Itoa(id))]
+	subject, priority, group := ticketSubject(r, snap, at, id)
+	return ticketLine{
+		body:     fmt.Sprintf("New ticket #%d created: %s", id, subject),
+		severity: "INFO",
+		attrs: emit.Attrs(
+			"ticket.id", id,
+			"ticket.channel", channel,
+			"ticket.priority", priority,
+			"ticket.group", group,
+		),
+	}
+}
+
+// ticketSubject picks a subject that fits the current state of the shop. The
+// everyday subjects matter as much as the incident ones: without them the
+// helpdesk log has no baseline to compare against.
+func ticketSubject(r *rng.Source, snap Snapshot, at time.Duration, id int) (subject, priority, group string) {
+	pick := func(options [][3]string, kind string) (string, string, string) {
+		o := options[r.Intn(len(options), "tk", kind, strconv.Itoa(id))]
+		return o[0], o[1], o[2]
+	}
 	switch {
 	case !snap.ShopUp:
-		return fmt.Sprintf("Ticket #%d: Onlineshop nicht erreichbar, Kunde kann Bestellung nicht abschliessen", id),
-			"ERROR", emit.Attrs("ticket.id", id, "ticket.channel", "email", "ticket.priority", "critical")
+		return pick([][3]string{
+			{"Onlineshop nicht erreichbar", "critical", "2nd-level"},
+			{"Bestellung kann nicht abgeschlossen werden (Fehlermeldung 500)", "high", "2nd-level"},
+			{"Website lädt nicht, Kunde braucht Bestellbestätigung", "high", "1st-level"},
+			{"Login im Kundenkonto nicht möglich", "normal", "1st-level"},
+			{"Doppelte Abbuchung nach Bestellversuch", "high", "2nd-level"},
+		}, "shop")
 	case snap.LocalBlocked:
-		return fmt.Sprintf("Ticket #%d: E-Mail-Client reagiert nicht, Postfach seit Samstag ohne neue Mails", id),
-			"ERROR", emit.Attrs("ticket.id", id, "ticket.channel", "phone", "ticket.priority", "high")
+		return pick([][3]string{
+			{"E-Mail-Client reagiert nicht", "high", "2nd-level"},
+			{"Postfach empfängt seit Samstag keine neuen Mails", "normal", "2nd-level"},
+			{"Newsletter-Mail nicht erhalten", "low", "1st-level"},
+			{"Anmeldung im Webmail schlägt fehl", "normal", "1st-level"},
+			{"Abwesenheitsnotiz wird nicht versendet", "low", "1st-level"},
+		}, "mail")
 	default:
-		return fmt.Sprintf("Ticket #%d: Frage zu Bestellung", id),
-			"INFO", emit.Attrs("ticket.id", id, "ticket.channel", "email", "ticket.priority", "low")
+		// Everyday traffic. A ticket subject never mentions the newsletter:
+		// customers who complain about it are a different, later signal.
+		return pick([][3]string{
+			{"Frage zur Bestellung", "low", "1st-level"},
+			{"Liefertermin unklar", "low", "1st-level"},
+			{"Rechnung doppelt erhalten", "normal", "1st-level"},
+			{"Passwort-Reset funktioniert nicht", "normal", "1st-level"},
+			{"Retoure: falscher Artikel geliefert", "normal", "1st-level"},
+			{"Gutscheincode wird nicht akzeptiert", "low", "1st-level"},
+			{"Warenkorb lässt sich nicht speichern", "normal", "1st-level"},
+			{"Ersatzteil nicht im Onlinekatalog", "low", "2nd-level"},
+		}, "everyday")
 	}
+}
+
+// ticketFollowUp returns the occasional second line: assignment, a customer
+// reply bumping priority, or a close. It is drawn from the same deterministic
+// source, so the log stays reproducible.
+func ticketFollowUp(r *rng.Source, at time.Duration, id int, idx int) (ticketLine, bool) {
+	key := func(kind string) []string {
+		return []string{"tk", kind, strconv.Itoa(id), strconv.Itoa(idx)}
+	}
+	roll := r.Float(key("follow")...)
+	switch {
+	case roll < 0.30:
+		agent := []string{"m.bruni", "s.koch", "a.weber", "d.frei"}[r.Intn(4, key("agent")...)]
+		return ticketLine{
+			body:     fmt.Sprintf("Ticket #%d assigned to %s", id, agent),
+			severity: "INFO",
+			attrs:    emit.Attrs("ticket.id", id, "ticket.assignee", agent),
+		}, true
+	case roll < 0.38:
+		return ticketLine{
+			body:     fmt.Sprintf("Ticket #%d closed: resolved by 1st-level support", id),
+			severity: "INFO",
+			attrs:    emit.Attrs("ticket.id", id, "ticket.state", "closed"),
+		}, true
+	}
+	return ticketLine{}, false
 }
 
 // lifecycleLogs writes the handful of lines that mark turning points: deploy,
@@ -525,16 +751,44 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 		return
 	}
 	phase := cur.Phase
+	// Lines of one event are seconds apart inside the story minute they belong
+	// to; stamping them all at the tick boundary would look like a batch import.
+	span := e.stepSpan(at)
+	seq := 0
 	add := func(svc, sev, body string, attrs []emit.Attr) {
-		ev.logs = append(ev.logs, emit.Log{Service: svc, Time: ts, Severity: sev, Body: body, Attrs: attrs})
+		seq++
+		offset := time.Duration(float64(span) * float64(seq) / 12)
+		ev.logs = append(ev.logs, emit.Log{Service: svc, Time: ts.Add(offset), Severity: sev, Body: body, Attrs: attrs})
 	}
 
 	switch phase {
 	case "deploy":
 		if at == e.world.phaseStart("deploy") {
+			// The pipeline's own trace: what a CI/CD system writes while it
+			// builds and rolls out a release. It names the artifact retention,
+			// because that setting is what nobody looked at until Wednesday.
 			add(model.ServiceDelivery, "INFO",
-				fmt.Sprintf("Deployed newsletter-worker %s to production (commit 9f1c2ab, artifact kept: no)", e.sc.Cast.DeployVersion),
-				emit.Attrs("deployment.version", e.sc.Cast.DeployVersion, "deployment.environment", "production"))
+				fmt.Sprintf("[job:build] pipeline #1184 started for shop/newsletter-worker (ref: main, sha: 9f1c2ab, trigger: push)"),
+				emit.Attrs("delivery.pipeline", 1184, "delivery.stage", "build", "delivery.commit", "9f1c2ab"))
+			add(model.ServiceDelivery, "INFO",
+				fmt.Sprintf("[job:build] $ docker build -t registry.rudisauto.ch/shop/newsletter-worker:%s .", e.sc.Cast.DeployVersion),
+				emit.Attrs("delivery.stage", "build", "delivery.version", e.sc.Cast.DeployVersion))
+			add(model.ServiceDelivery, "INFO",
+				"job:build succeeded in 74s (layers cached: 8/11, image 84.2 MB)",
+				emit.Attrs("delivery.stage", "build", "delivery.duration_s", 74))
+			add(model.ServiceDelivery, "INFO",
+				"job:push pushed manifest sha256:6f2a91c4d0e18a37 (9 layers, compressed 84.2 MB)",
+				emit.Attrs("delivery.stage", "push", "delivery.version", e.sc.Cast.DeployVersion))
+			add(model.ServiceDelivery, "INFO",
+				fmt.Sprintf("[job:deploy] $ kubectl -n shop set image deploy/newsletter-worker worker=registry.rudisauto.ch/shop/newsletter-worker:%s", e.sc.Cast.DeployVersion),
+				emit.Attrs("delivery.stage", "deploy", "deployment.environment", "production",
+					"deployment.version", e.sc.Cast.DeployVersion))
+			add(model.ServiceDelivery, "INFO",
+				`deployment "newsletter-worker" successfully rolled out (3/3 pods ready in 41s)`,
+				emit.Attrs("delivery.stage", "deploy", "deployment.version", e.sc.Cast.DeployVersion))
+			add(model.ServiceDelivery, "INFO",
+				"job:cleanup artifacts expire_in=1 week, registry retention=30d (gc schedule: daily 03:00)",
+				emit.Attrs("delivery.stage", "cleanup", "artifact.retention", "30d"))
 			add(model.ServiceNewsletter, "INFO",
 				fmt.Sprintf("Test send to self: OK (1 recipient in 4.2s, %d bytes)", e.sc.Cast.MessageBytes),
 				emit.Attrs("newsletter.test", true, "newsletter.recipients", 1))
@@ -593,11 +847,37 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 		}
 	case "outage-noticed":
 		if at == e.world.phaseStart("outage-noticed") {
-			add(model.ServiceDelivery, "ERROR",
-				fmt.Sprintf("build failed: no artifact for %s, artifact retention expired, rollback not possible", e.sc.Cast.PreviousVersion),
+			// The attempted rollback: a pipeline that fails on its own terms.
+			// Nothing here says "rollback is impossible"; the job just fails.
+			add(model.ServiceDelivery, "INFO",
+				fmt.Sprintf("[job:rebuild] $ git log --oneline -1 %s", e.sc.Cast.PreviousVersion),
 				emit.Attrs("delivery.stage", "build", "delivery.version", e.sc.Cast.PreviousVersion))
+			add(model.ServiceDelivery, "ERROR",
+				fmt.Sprintf("fatal: ambiguous argument '%s': unknown revision or path not in the working tree", e.sc.Cast.PreviousVersion),
+				emit.Attrs("delivery.stage", "build", "delivery.version", e.sc.Cast.PreviousVersion))
+			add(model.ServiceDelivery, "ERROR",
+				"ERROR: job failed: exit status 128 (job:rebuild, pipeline #1189)",
+				emit.Attrs("delivery.stage", "build", "delivery.pipeline", 1189, "error.type", "BuildFailed"))
+		}
+	case "artifact-rescue":
+		if at == e.world.phaseStart("artifact-rescue") {
+			add(model.ServiceDelivery, "INFO",
+				fmt.Sprintf("[job:rollback] $ crane manifest registry.rudisauto.ch/shop/newsletter-worker:%s", e.sc.Cast.PreviousVersion),
+				emit.Attrs("delivery.stage", "deploy", "delivery.version", e.sc.Cast.PreviousVersion))
+			add(model.ServiceDelivery, "ERROR",
+				"job:rollback MANIFEST_UNKNOWN: manifest unknown (tag not found, last gc: 2024-11-08)",
+				emit.Attrs("delivery.stage", "deploy", "delivery.version", e.sc.Cast.PreviousVersion,
+					"error.type", "ImageNotFound"))
+			add(model.ServiceDelivery, "ERROR",
+				"ERROR: job failed: exit status 1 (job:rollback, pipeline #1190)",
+				emit.Attrs("delivery.stage", "deploy", "delivery.pipeline", 1190, "error.type", "DeployFailed"))
 		}
 	case "restore":
+		if !e.world.restoreNeeded() {
+			// The shop never went down in this variant, so there is nothing to
+			// restore and nothing to report.
+			break
+		}
 		start := e.world.phaseStart("restore")
 		switch at {
 		case start:
@@ -607,8 +887,6 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 		case start + 40*time.Minute:
 			add(model.ServiceShopWeb, "INFO", "Onlineshop wieder erreichbar, Datenstand Freitagabend",
 				emit.Attrs("deployment.version", e.sc.Cast.PreviousVersion))
-			add(model.ServiceCheckout, "WARN", "Bestellungen seit Freitag 19:40 nicht vorhanden (Datenverlust möglich)",
-				emit.Attrs("data.loss.window", "2024-11-29T19:40..2024-12-04T12:17"))
 		}
 	}
 
@@ -616,6 +894,88 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 	if !cur.ShopUp && (at%time.Minute)%5 == 0 {
 		add(model.ServiceShopAPI, "ERROR", panicText(e.rng, at), emit.Attrs("error.type", "PanicError"))
 	}
+}
+
+// orderSeqBase puts order numbers in the range a shop that has been running for
+// years would use, so a rewound sequence looks like a real regression.
+const orderSeqBase = 210000
+
+// orderSyncEvery is how often the checkout connector compares its order
+// sequence with the ERP.
+const orderSyncEvery = 30 * time.Minute
+
+// accountCheckout folds one minute of shop activity into the hourly report
+// accumulators. It runs for collapsed idle minutes too, because the shop keeps
+// selling at night and the next morning's report must include it.
+func (e *engine) accountCheckout(cur Snapshot) {
+	// A restore rewinds the counters, so only positive movement is somebody's
+	// order; a rewind is not a negative hour.
+	if d := cur.Orders - e.lastOrders; d > 0 {
+		e.hourOrders += d
+	}
+	if d := cur.Revenue - e.lastRevenue; d > 0 {
+		e.hourRevenue += d
+	}
+	if d := cur.CartsAbandoned - e.lastCarts; d > 0 {
+		e.hourCarts += d
+	}
+	if cur.Orders > e.orderPeak {
+		e.orderPeak = cur.Orders
+	}
+	e.lastOrders, e.lastRevenue, e.lastCarts = cur.Orders, cur.Revenue, cur.CartsAbandoned
+}
+
+// closeReportingHour closes the current sales hour at a wall-of-story hour
+// boundary and returns the report line. It runs on every boundary, active or
+// collapsed, so a night that emits nothing never inflates the next morning's
+// numbers. The second return value is false when the boundary does not apply.
+func (e *engine) closeReportingHour(at time.Duration) (ticketLine, bool) {
+	if at <= 0 || at%time.Hour != 0 {
+		return ticketLine{}, false
+	}
+	line := ticketLine{
+		// The body carries no wall-clock label: the record's own timestamp is
+		// the window, and the content must not depend on how the story was
+		// compressed.
+		body: fmt.Sprintf("Stundenbericht: %d Bestellungen, %.2f CHF Umsatz, %d abgebrochene Warenkörbe",
+			int(math.Round(e.hourOrders)), e.hourRevenue, int(math.Round(e.hourCarts))),
+		severity: "INFO",
+		attrs: emit.Attrs("orders.count", int(math.Round(e.hourOrders)),
+			"revenue.chf", math.Round(e.hourRevenue*100)/100,
+			"carts.abandoned", int(math.Round(e.hourCarts))),
+	}
+	e.hourOrders, e.hourRevenue, e.hourCarts = 0, 0, 0
+	return line, true
+}
+
+// checkoutLogs writes the shop's business-facing lines: the hourly sales report
+// and the order-sequence check against the ERP. Both are output a real shop
+// emits, and neither says that anything was lost — the numbers do.
+func (e *engine) checkoutLogs(at time.Duration, ts time.Time, cur Snapshot, report ticketLine, hasReport bool, ev *tickEvents) {
+	if hasReport {
+		ev.logs = append(ev.logs, emit.Log{
+			Service: model.ServiceCheckout, Time: ts, Severity: report.severity, Body: report.body, Attrs: report.attrs,
+		})
+	}
+
+	if at <= 0 || at%orderSyncEvery != 0 {
+		return
+	}
+	// The ERP knows the highest order number the shop ever reported. A restore
+	// rewinds the shop's own sequence below that peak, and only new orders close
+	// the gap; a healthy variant never diverges.
+	local := orderSeqBase + int(cur.Orders)
+	erp := orderSeqBase + int(e.orderPeak)
+	severity := "INFO"
+	if local < erp {
+		severity = "WARN"
+	}
+	ev.logs = append(ev.logs, emit.Log{
+		Service: model.ServiceCheckout, Time: ts, Severity: severity,
+		Body: fmt.Sprintf("order-sync: local_seq=%d erp_seq=%d divergence=%d", local, erp, erp-local),
+		Attrs: emit.Attrs("orders.local_seq", local, "orders.erp_seq", erp,
+			"orders.divergence", erp-local),
+	})
 }
 
 func (e *engine) imapEvents(at time.Duration, ev *tickEvents) {
@@ -873,9 +1233,18 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 // helpers
 // ---------------------------------------------------------------------------
 
-func (e *engine) eventTime(at time.Duration, r *rng.Source, kind string, sec int64, idx string) time.Time {
+// eventTime spreads an event over the wall interval its story granularity maps
+// to, so a log line stays inside the minute (or second) it belongs to. A fixed
+// wall jitter would be wrong in both extremes: in a 45-minute instant window a
+// story minute is a few dozen milliseconds, and at 1x a story second is one
+// wall second, so the whole stream would be shuffled by up to a minute.
+func (e *engine) eventTime(at, gran time.Duration, r *rng.Source, kind string, sec int64, idx string) time.Time {
 	base := e.clock.Timestamp(at)
-	offset := time.Duration(r.Float("offset", kind, strconv.FormatInt(sec, 10), idx) * float64(worldStep-time.Second))
+	span := e.in.Mapping.Offset(at+gran) - e.in.Mapping.Offset(at)
+	if span <= 0 {
+		return base
+	}
+	offset := time.Duration(r.Float("offset", kind, strconv.FormatInt(sec, 10), idx) * float64(span))
 	return base.Add(offset)
 }
 
@@ -888,8 +1257,20 @@ func (e *engine) active(at time.Duration) bool {
 // logScale keeps the per-minute caps meaningful when --volume is low.
 func (e *engine) logScale() float64 { return math.Max(0.05, e.volume) }
 
-func (e *engine) messageID(at time.Duration, seq int) string {
-	return fmt.Sprintf("%06X%04X", int64(at/time.Minute)%0xFFFFFF, seq%0xFFFF)
+// stepSpan is the wall duration of one story minute. Log lines are spread
+// inside it so their order stays readable without leaving the minute they were
+// produced in, whatever the compression.
+func (e *engine) stepSpan(at time.Duration) time.Duration {
+	return e.in.Mapping.Offset(at+worldStep) - e.in.Mapping.Offset(at)
+}
+
+// queueID renders a Postfix-style queue id: ten uppercase hex characters that
+// look arbitrary but are derived from the story instant, so they stay
+// reproducible. Encoded names ("NL-2024-11" spelled in hex) would give the
+// simulation away at first glance.
+func (e *engine) queueID(at time.Duration, seq int) string {
+	b := e.rng.Bytes(5, "queueid", strconv.FormatInt(int64(at/time.Minute), 10), strconv.Itoa(seq))
+	return strings.ToUpper(hexID(b))
 }
 
 // recipient derives a stable identity for the n-th newsletter recipient. The

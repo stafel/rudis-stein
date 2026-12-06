@@ -68,7 +68,7 @@ func summary(t *testing.T, variant string) string {
 		switch {
 		case audit.IsZero() && len(l.Body) > 10 && contains(l.Body, "AUDIT"):
 			audit = l.Time
-		case firstTicket.IsZero() && contains(l.Body, "Ticket #"):
+		case firstTicket.IsZero() && contains(l.Body, "New ticket #"):
 			firstTicket = l.Time
 		case ticketAfter.IsZero() && !audit.IsZero() && l.Time.After(audit) && contains(l.Body, "Onlineshop nicht erreichbar"):
 			ticketAfter = l.Time

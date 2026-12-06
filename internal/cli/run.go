@@ -79,7 +79,6 @@ func RunCommand(name string, args []string, out io.Writer) error {
 			Scenario:           rt.Scenario.Metadata.Name,
 			Variant:            rt.Resolution.Name(),
 			Seed:               rt.Seed,
-			Build:              Version,
 			Notify:             func(msg string) { fmt.Fprintf(out, "  %s\n", msg) },
 		})
 		if err != nil {
