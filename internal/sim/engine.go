@@ -52,17 +52,18 @@ func (s Stats) String() string {
 // signal, because backdated samples must reach the backend in order.
 func Run(ctx context.Context, in Input, sink emit.Sink) (Stats, error) {
 	e := &engine{
-		in:      in,
-		sc:      in.Scenario,
-		res:     in.Resolution,
-		rng:     rng.New(in.Seed),
-		world:   NewWorld(in.Scenario, in.Resolution, in.Timeline),
-		clock:   in.Clock,
-		volume:  in.Volume,
-		nasty:   in.Nasty,
-		cumHTTP: map[string]float64{},
-		cumIMAP: map[string]float64{},
-		workers: 1,
+		in:       in,
+		sc:       in.Scenario,
+		res:      in.Resolution,
+		rng:      rng.New(in.Seed),
+		world:    NewWorld(in.Scenario, in.Resolution, in.Timeline),
+		clock:    in.Clock,
+		volume:   in.Volume,
+		nasty:    in.Nasty,
+		cumHTTP:  map[string]float64{},
+		cumIMAP:  map[string]float64{},
+		cumRelay: map[string]float64{},
+		workers:  1,
 	}
 	return e.run(ctx, sink)
 }
@@ -100,6 +101,13 @@ type engine struct {
 	// world counts them as a fraction, the log needs whole records.
 	emittedTickets int
 
+	// ordinary mail: the counters stay fractional in the world, whole messages
+	// are what leaves the shop, and relay traffic is cumulative per label set.
+	pendingConfirmations float64
+	pendingNotifications float64
+	txSent               int
+	cumRelay             map[string]float64
+
 	// story-time cursors, so that every second and every minute is processed
 	// exactly once regardless of how ticks are spaced
 	nextSecond int
@@ -119,6 +127,8 @@ type tickEvents struct {
 	dbDur       map[string]*emit.Histogram
 	imapDur     map[string]*emit.Histogram
 	smtpDur     map[string]*emit.Histogram
+	relayCount  map[string]float64         // email kind|outcome
+	relayDur    map[string]*emit.Histogram // email kind
 	logs        []emit.Log
 	spans       []emit.Span
 }
@@ -133,6 +143,8 @@ func newTickEvents() *tickEvents {
 		dbDur:       map[string]*emit.Histogram{},
 		imapDur:     map[string]*emit.Histogram{},
 		smtpDur:     map[string]*emit.Histogram{},
+		relayCount:  map[string]float64{},
+		relayDur:    map[string]*emit.Histogram{},
 	}
 }
 
@@ -210,6 +222,7 @@ func (e *engine) expandMinutes(storyEnd time.Duration, ev *tickEvents) {
 
 		e.traceEvents(at, ts, cur, ev)
 		e.mailLogs(at, ts, cur, prev, ev)
+		e.transactionalMail(at, ts, cur, prev, ev)
 		e.ticketLogs(at, ts, cur, prev, ev)
 		e.checkoutLogs(at, ts, cur, report, hasReport, ev)
 		e.lifecycleLogs(at, ts, cur, ev)
@@ -1129,6 +1142,29 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Service: model.ServiceNewsletter, Name: "newsletter.recipients", Unit: "{recipient}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: o.value,
 			Attrs: map[string]string{"outcome": o.name, "newsletter.id": e.sc.Cast.NewsletterID},
+		})
+	}
+
+	// --- relay: the shop's ordinary mail --------------------------------------
+	for _, key := range sortedKeys(ev.relayCount) {
+		kind, outcome, _ := cut3(key)
+		e.cumRelay[key] += ev.relayCount[key]
+		out = append(out, emit.Metric{
+			Service: model.ServiceMailRelay, Name: "messaging.client.messages.sent", Unit: "{message}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumRelay[key],
+			Attrs: map[string]string{
+				"messaging.email.kind": kind,
+				"smtp.outcome":         outcome,
+				"server.address":       e.sc.Cast.MailHost,
+			},
+		})
+	}
+	for _, kind := range sortedKeys(ev.relayDur) {
+		out = append(out, emit.Metric{
+			Service: model.ServiceMailRelay, Name: "messaging.client.send.duration", Unit: "s",
+			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
+			Attrs:     map[string]string{"messaging.email.kind": kind, "server.address": e.sc.Cast.MailHost},
+			Histogram: ev.relayDur[kind],
 		})
 	}
 

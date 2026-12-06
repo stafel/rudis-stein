@@ -118,9 +118,15 @@ func (e *engine) testSendTrace(at time.Duration, ts time.Time, ev *tickEvents) {
 			"service.version", e.sc.Cast.DeployVersion,
 		),
 	})
-	ev.spans = append(ev.spans, e.submissionSpan(ts.Add(span/4), span/2,
-		traceID, jobID, submitID, "",
-		fmt.Sprintf("kunde.%05d@%s", 0, e.ownDomain())))
+	ev.spans = append(ev.spans, e.submissionSpan(submission{
+		start:     ts.Add(span / 4),
+		dur:       span / 2,
+		traceID:   traceID,
+		parentID:  jobID,
+		spanID:    submitID,
+		recipient: fmt.Sprintf("kunde.%05d@%s", 0, e.ownDomain()),
+		sizeBytes: e.sc.Cast.MessageBytes,
+	}))
 }
 
 // submissionTrace emits the relay's client span for one submitted message, at
@@ -140,8 +146,16 @@ func (e *engine) submissionTrace(at time.Duration, when time.Time, story time.Du
 		parentID = e.campaign.spanID
 	}
 	spanID := e.rng.Bytes(8, "span", "submit", strconv.Itoa(seq))
-	span := e.submissionSpan(when, e.storySpan(at, story),
-		traceID, parentID, spanID, queueID, recipient)
+	span := e.submissionSpan(submission{
+		start:     when,
+		dur:       e.storySpan(at, story),
+		traceID:   traceID,
+		parentID:  parentID,
+		spanID:    spanID,
+		queueID:   queueID,
+		recipient: recipient,
+		sizeBytes: e.sc.Cast.MessageBytes,
+	})
 	if parentID != nil && span.End.After(e.campaign.end) {
 		span.End = e.campaign.end
 	}
@@ -152,29 +166,59 @@ func (e *engine) submissionTrace(at time.Duration, when time.Time, story time.Du
 }
 
 // submissionSpan is the relay's client span for one message handed to the MTA.
-// It reports success, because the MTA accepted the message with a 250 - the
-// failure happens later, inside a server that has no spans at all. The queue id
-// ties the span to the matching `queued as` line in the MTA log.
-func (e *engine) submissionSpan(start time.Time, dur time.Duration,
-	traceID, parentID, spanID []byte, queueID, recipient string) emit.Span {
+//
+// It is the shop's side of the transaction, so it reports what the MTA answered:
+// OK after a 250, an error carrying the reply after a 4xx. The queue id ties the
+// span to the matching log line in the MTA log, which is the only link between
+// the two worlds - the MTA itself is untraced.
+func (e *engine) submissionSpan(sub submission) emit.Span {
 	attrs := emit.Attrs(
 		"messaging.system", "smtp",
 		"server.address", e.sc.Cast.MailHost,
 		"server.port", 587,
-		"mail.recipient.address", recipient,
-		"messaging.message.body.size", e.sc.Cast.MessageBytes,
+		"mail.recipient.address", sub.recipient,
+		"messaging.message.body.size", sub.sizeBytes,
 	)
-	if queueID != "" {
-		// The id comes from the MTA's 250 reply, so a span that carries one must
-		// have a matching log line; nothing else gets the attribute.
-		attrs = append(attrs, emit.Attr{Key: "email.queue_id", Val: queueID})
+	if sub.kind != "" {
+		attrs = append(attrs, emit.Attr{Key: "messaging.email.kind", Val: sub.kind})
 	}
-	return emit.Span{
+	if sub.queueID != "" && sub.reject == "" {
+		// The id comes from the MTA's 250 reply, so a span that carries one must
+		// have a matching log line; a refused message never gets an id.
+		attrs = append(attrs, emit.Attr{Key: "email.queue_id", Val: sub.queueID})
+	}
+
+	out := emit.Span{
 		Service: model.ServiceMailRelay, Name: "SMTP submit",
-		TraceID: traceID, SpanID: spanID, ParentSpanID: parentID, Kind: emit.KindClient,
-		Start: start, End: start.Add(dur), Status: emit.StatusOK,
+		TraceID: sub.traceID, SpanID: sub.spanID, ParentSpanID: sub.parentID, Kind: emit.KindClient,
+		Start: sub.start, End: sub.start.Add(sub.dur), Status: emit.StatusOK,
 		Attrs: attrs,
 	}
+	if sub.reject != "" {
+		out.Status = emit.StatusError
+		out.StatusMsg = sub.reject
+		out.Attrs = append(out.Attrs,
+			emit.Attr{Key: "smtp.status_code", Val: 452},
+			emit.Attr{Key: "error.type", Val: "SMTPServerError"},
+		)
+	}
+	return out
+}
+
+// submission is everything one hand-over to the MTA needs.
+type submission struct {
+	start     time.Time
+	dur       time.Duration
+	traceID   []byte
+	parentID  []byte
+	spanID    []byte
+	queueID   string
+	recipient string
+	sizeBytes int64
+	// kind is the ordinary-mail kind; empty for the newsletter campaign.
+	kind string
+	// reject is the SMTP reply when the MTA refused the message.
+	reject string
 }
 
 // pipelineStep is one job inside a pipeline trace.

@@ -201,6 +201,10 @@ log to the connection/session, and a `trace_id` in the MTA log format — which
 would mean instrumenting the MTA, or at least propagating the submission's trace
 context through the queue.
 
+The same gap bites the ordinary mail: `mail-relay` reports the `452` on its own
+spans and logs, and `mail01` reports the reject in its log, but nothing links the
+two beyond the timestamp and the recipient address. Question 11 walks through it.
+
 ---
 
 ## 7. What data was lost, and how do you prove it?
@@ -310,6 +314,78 @@ Expected answers:
   `|= "error"` filter misses half of them.
 - With `--nasty=spam` the log volume makes Loki queries slow; that is the point
   of that flag.
+
+---
+
+## 11. The shop kept selling — did the customers hear about it?
+
+**Expectation.** No. This is the second correlation signal, and it is the one a
+team that only looks at the shop will miss entirely.
+
+`mail-relay` is the shop's own SMTP client, not the MTA. It carries **all**
+outgoing mail, and the newsletter is only the loudest part of it:
+
+| Kind | Sent by | Rate |
+|---|---|---|
+| `order_confirmation` | `checkout`, one per completed order | ~1/min while the shop is up |
+| `ticket_notification` | `shop-api`, after posting a ticket | follows the helpdesk |
+| `password_reset` | `customer` | a few per hour |
+
+```promql
+sum by (messaging_email_kind, smtp_outcome) (rate(messaging_client_messages_sent_total[5m]))
+histogram_quantile(0.9, sum by (le) (rate(messaging_client_send_duration_bucket[5m])))
+```
+
+Healthy traffic is flat: `order_confirmation{outcome="accepted"}` ≈ 1/min from the
+first minute, `send.duration` p90 well under a second.
+
+**The interesting part.** From the moment the spool reaches 100 % the accepted
+series flatlines and `outcome="rejected"` takes over — while
+`shop_orders_completed_total` is still climbing, because the shop is fine:
+
+```promql
+sum(rate(messaging_client_messages_sent_total{smtp_outcome="rejected"}[5m]))
+  / sum(rate(messaging_client_messages_sent_total[5m]))
+```
+
+The MTA answers **`452 4.3.1 Insufficient system storage`**. That is a *transient*
+(4xx) reply, and it is correct: Postfix must refuse a message it cannot write to
+disk, and telling the client to retry is the specified behaviour. The MTA is not
+broken here; the spool is full, for the reasons in questions 1–3.
+
+```logql
+{service_name="mail-relay"} |= "452"
+{service_name="mail01"} |= "NOQUEUE: reject" |= "452"
+{service_name="mail-relay"} |= "order_confirmation" |= "failed"
+```
+
+Both sides carry the same reply: the relay logs the failed attempt and schedules a
+retry, the MTA logs the reject with the client and envelope. The trace agrees —
+`SMTP submit` spans under `POST /checkout`, `POST /api/v1/support` and `send
+password reset` turn `Error` and carry `smtp.status_code=452`, while the caller's
+own span stays `OK`:
+
+```traceql
+{ resource.service.name = "mail-relay" && status = error }
+```
+
+**Why nobody noticed.** The confirmation failure is invisible to every
+shop-centric dashboard: the order completed, the request returned 200, the
+revenue counter moved. Only the relay's own error ratio (or a customer calling)
+shows it. That gap — "the business metric is green, the side effect is failing" —
+is the lesson, and it is exactly the class of failure that email, webhooks and
+queue publications produce in real systems.
+
+**Expected numbers.** In the incident variant the accepted confirmations stop
+partway through `campaign` and never recover (the spool is never drained, in
+`leak-to-field` the mail problem is never fixed): a few hundred accepted, then
+rejects for the rest of the story. In `clean-run` there is no reject at all. In
+`spam-block-loop` the trickle fills the spool far more slowly, so the rejects
+start much later — the signal follows the spool, not the newsletter.
+
+**Common wrong turn.** Blaming the MTA for the 452, or reading the relay's error
+ratio as "the shop is down". Check `shop_orders_completed_total` next to it: the
+shop is selling, the mail is not leaving.
 
 ---
 

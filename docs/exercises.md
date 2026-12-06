@@ -71,6 +71,14 @@ noise level you measured on the healthy parts of the story.
 Find at least two places where the telemetry made your life harder rather than
 easier, and say what you would change upstream.
 
+## 11. The shop kept selling — did the customers hear about it?
+
+`mail-relay` is the shop's own SMTP client, and it is not only used for the
+newsletter. Describe its normal traffic, then decide whether it stayed healthy.
+If order confirmations failed, when did that start, what did the mail server
+answer, and why is that answer *not* a bug in the MTA? Which of your dashboards
+would have shown it?
+
 ---
 
 ## Stretch

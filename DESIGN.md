@@ -293,19 +293,21 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | DB | `db.client.connections.usage{state}`, query duration histogram | pool exhaustion is *derived* from error+retry rate, not scripted |
 | Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes` | Postfix-style names, no OTel semconv |
 | Mail delivery | `smtp.delivery.attempts_total{class,code,remote_domain}`, `smtp.delivery.result_total` | `class="permanent"` climbing with `delivered` flat is the smoking gun |
-| Spool | `postfix.qmgr.spool_used_bytes`, `spool_max_bytes` | crosses 100% ⇒ `ENOSPC` logs |
+| Newsletter | `newsletter.recipients`, `newsletter.campaign.duration` | the campaign fan-out; the only burst traffic in the dataset |
+| Ordinary mail (relay) | `messaging.client.messages.sent{email.kind, smtp.outcome}`, `messaging.client.send.duration{email.kind}` | order confirmations, resets and ticket acknowledgements give the relay a flat baseline; `outcome="rejected"` appears only when the spool is full |
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `imap.login.failures` | latency cliff Monday |
 | Host | `node_filesystem_avail_bytes`, `node_cpu`, `process_open_fds` | the disk-full story at the OS level |
 | Traces | HTTP server span → client span → DB span; `newsletter-worker` batch job span with `mail-relay` SMTP client spans under it; `delivery` pipeline traces (successful deploy, failed rebuild, failed rollback) | one trace carries `newsletter.recipients=12400` and `newsletter.mode`; every submission is `OK` because the MTA answered 250, so the trace proves the messages left and never arrived |
-| Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output | logs explain what metrics only hint at |
+| Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output, relay send failures | logs explain what metrics only hint at |
 
 Log text is written as the system would write it, not as the postmortem would:
 
 | Service | What it says | What it never says |
 |---|---|---|
-| `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries and `ENOSPC` in the same terse vendor style | why the queue is stuck |
+| `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries, the `452` rejects and `ENOSPC` in the same terse vendor style | why the queue is stuck |
 | `ticketing` | `New ticket #8123 created: <subject>`, assignments and closes, one subject per customer complaint | that the subject is a symptom of something |
 | `checkout` | an hourly `Stundenbericht` (orders, revenue, abandoned carts) and an `order-sync` line comparing its sequence with the ERP | that data was lost |
+| `mail-relay` | `send order_confirmation to <…> failed: 452 4.3.1 Insufficient system storage (will retry)` and nothing on success | that the spool is the reason, or that the MTA is at fault |
 | `delivery` | pipeline stages with real tooling output (`[job:build]`, `[job:deploy]`, `MANIFEST_UNKNOWN`, `exit status 128`) | that the artifact is gone, or that rollback is impossible |
 
 Answer-revealing metadata is not emitted at all: no `data.loss.window` attribute
@@ -330,13 +332,22 @@ call:
 |---|---|---|
 | `newsletter campaign` (producer) | `newsletter-worker` | the batch job, `newsletter.recipients=12400`, `newsletter.mode`, message size; it stays open as long as the worker is handing messages over |
 | `SMTP submit` (client) | `mail-relay` | one submission per message (sampled at `span_sampling`), parented to the job, **status OK** — the MTA answered 250; `email.queue_id` matches the `queued as` line in the MTA log |
+| `POST /checkout`, `POST /api/v1/support`, `send password reset` | `checkout`, `shop-api`, `customer` | the ordinary request that sends a confirmation, ticket acknowledgement or reset; the request itself is `OK` |
+| `SMTP submit` under those | `mail-relay` | the same submission span, but **`Error` with `smtp.status_code=452`** once the spool is full: the second correlation signal |
 | `newsletter test send` | `newsletter-worker` | the developer's own test message, one recipient |
 | `pipeline #1184` + stage jobs | `delivery` | build, push, roll out — all green |
 | `pipeline #1189`, `#1190` | `delivery` | the failed rebuild from the old tag and the failed rollback, both `Error` with the tool's message |
 
-The lesson is the gap between the two: traces say the shop submitted everything
-successfully, metrics say the queue never drains, and only the MTA log — with no
-trace id — says why.
+`mail-relay` is a shared service, not a newsletter component: order
+confirmations (~1/min), ticket acknowledgements and password resets flow through
+it all week from three different callers. Without that baseline the campaign
+spike would be the only mail in the dataset and a student could not tell whether
+12 400 messages was a lot.
+
+The lesson is the gap between the two sides: traces say the shop submitted the
+campaign successfully, metrics say the queue never drains, and only the MTA log —
+with no trace id — says why. The relay's own error ratio is what reveals the
+*second* victim: the shop keeps selling, and the confirmations stop leaving.
 
 ---
 
@@ -363,9 +374,9 @@ the first decides how long the load takes:
 
 | Signal | Approx | Dominated by |
 |---|---|---|
-| OTLP metric data points | 16 k (instant 45 m) … 720 k (live 1x) | 984 Prometheus samples per scrape, 180 vs 3 948 scrapes |
-| log lines | 280 k | MTA retry lines (~180/min of active story), access logs |
-| spans | 200 k | background traffic, campaign fan-out |
+| OTLP metric data points (upper bound) | 35 k (instant 45 m) … 758 k (live 1x) | 1 032 Prometheus samples per scrape, 180 vs 3 948 scrapes |
+| log lines | 290 k | MTA retry lines (~180/min of active story), access logs, and the `452` rejects once the spool is full |
+| spans | 205 k | background traffic, campaign fan-out, ordinary mail |
 
 `--volume f` scales traffic rates and per-recipient fan-out (not the story, not
 the timings). `--volume 0.1` is the setting for a laptop; the default profiles
@@ -473,7 +484,8 @@ Containerfile
 | Variant drift making the answer key wrong | variants are restricted to fault axes, validated against the schema |
 | Story leaks its own answers (e.g. a log saying "queue is full because of retries") | MTA logs stay terse and vendor-like; no explanatory lines, no `data.loss.window`, no simulator build stamp; the shop reports numbers, the pipeline reports failed jobs |
 | A log stream that starts at the first fault | the MTA emits everyday traffic (`smtpd`, `local`, `dovecot`) in every active phase, so the incident has a baseline; the campaign only leaves the worker once the `campaign` phase starts |
-| Traces that look healthy while everything is broken | the campaign job and every submission span are green by design; the answer key points at the contradiction instead of hiding it |
+| Traces that look healthy while everything is broken | the campaign job and its submissions are green by design; the answer key points at the contradiction instead of hiding it |
+| A shop that looks healthy while its side effects fail | `mail-relay` carries the ordinary mail and reports its own failures (`452` refuses, `outcome="rejected"`), so "orders are fine" and "confirmations stopped" can be seen side by side |
 
 ---
 

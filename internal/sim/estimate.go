@@ -79,6 +79,10 @@ func (e Estimate) String() string {
 //   - the campaign produces one queue line per recipient and at most 300 retry
 //     lines per active story minute (the MTA log storm, capped and scaled by
 //     --volume);
+//   - the relay submits ~1.3 ordinary messages per active story minute (order
+//     confirmations follow the order rate, tickets and password resets are
+//     background), each producing one MTA log line, a second line when the MTA
+//     refuses it, and two spans at the sampling rate;
 //   - metrics are emitted once per wall tick, so an instant run (short wall
 //     span, backdated) produces far fewer samples than a live 1x run.
 func EstimateRun(sc *scenario.Scenario, tl *timeline.Timeline, volume float64, ticks int, interval time.Duration) Estimate {
@@ -104,12 +108,17 @@ func EstimateRun(sc *scenario.Scenario, tl *timeline.Timeline, volume float64, t
 	retryMinutes := activeMinutesBetween(tl, winFrom, winTo)
 	retryLines := int64(180 * clamp(volume, 0.05, 1) * retryMinutes)
 
+	// Ordinary mail through the relay: ~1.3 messages per active minute, each
+	// with one MTA line and a second one when the spool refuses it.
+	ordinary := int64(minutes * 1.3)
+
 	e.Requests = requests
-	e.Spans = int64(float64(requests)*sampled*3) + recipients/3
+	e.Spans = int64(float64(requests)*sampled*3) + recipients/3 + int64(float64(ordinary)*sampled*2)
 	e.LogLines = requests +
 		int64(float64(requests)*0.35) +
 		recipients + // one queue line per recipient
 		retryLines +
+		ordinary*3/2 + // MTA line per message, plus the relay warning on rejects
 		int64(400) + // helpdesk, CAB, deploy, CI output
 		int64(minutes*0.5)
 	return e

@@ -39,6 +39,30 @@ func UntracedServices() []string {
 	return []string{ServiceMail01, ServiceTicketing}
 }
 
+// The shop's ordinary mail, the traffic that flows through the relay outside the
+// newsletter campaign. A shop sells ~66 orders an hour; every one of them sends
+// a confirmation through the same relay, which is what gives the campaign spike
+// a baseline to be measured against.
+const (
+	MailOrderConfirmation  = "order_confirmation"
+	MailPasswordReset      = "password_reset"
+	MailTicketNotification = "ticket_notification"
+)
+
+// TransactionalEmails lists the ordinary mail kinds in emission order.
+func TransactionalEmails() []string {
+	return []string{MailOrderConfirmation, MailPasswordReset, MailTicketNotification}
+}
+
+// SMTPOutcomes are the two answers the relay can get from the MTA.
+const (
+	SMTPAccepted = "accepted"
+	SMTPRejected = "rejected"
+)
+
+// SMTPOutcomes lists them for cardinality accounting.
+func SMTPOutcomes() []string { return []string{SMTPAccepted, SMTPRejected} }
+
 // Instrument is the OTLP instrument kind.
 type Instrument string
 
@@ -150,6 +174,19 @@ func Families() []Family {
 			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,
 			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
 			Doc: "one SMTP transaction per recipient",
+		},
+		{
+			// The relay is a service in its own right, so it carries its own
+			// golden signals; without them the ordinary mail it sends is
+			// invisible and the campaign looks like all the mail there is.
+			Name: "messaging.client.messages.sent", Service: ServiceMailRelay, Instrument: Counter,
+			Unit: "{message}", Cardinality: 6,
+			Doc: "ordinary shop mail by kind and SMTP outcome; rejects turn into 452 from Saturday",
+		},
+		{
+			Name: "messaging.client.send.duration", Service: ServiceMailRelay, Instrument: Histogram,
+			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
+			Doc: "SMTP submission latency, accepted mail only",
 		},
 		{
 			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
