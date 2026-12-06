@@ -56,9 +56,18 @@ signals exist.
                                                    └── datasources pre-wired
 ```
 
-- Transport: **OTLP over gRPC** (`:4317`). OTLP/HTTP is not implemented; every
-  standard collector deployment has gRPC on by default, and gRPC keeps the
-  instant-load path fast.
+- Transport: **OTLP/gRPC** (`:4317`, or `:443` behind a TLS proxy), with
+  **OTLP/HTTP** (`:4318`, or an ingress path) as the fallback for endpoints that
+  do not expose gRPC. gRPC is attempted first because every standard collector
+  enables it and it keeps the instant-load path fast; a run that finds an
+  HTTP-only endpoint replays the batch over OTLP/HTTP and prints the switch.
+- `--otlp` accepts `host:port`, `http://host:port`, `https://host:port` and
+  `grpc(s)://host:port`. The scheme picks TLS, and a scheme-less endpoint on 443
+  is TLS, since that is the registered HTTPS port. `--otlp-protocol auto|grpc|http`
+  pins the transport, `--otlp-tls` forces TLS elsewhere, `--otlp-ca` supplies a
+  private CA bundle and `--otlp-skip-verify` disables verification for lab
+  collectors. A path is kept as the OTLP/HTTP prefix; connection failures carry
+  the fix (TLS, CA, transport) in the error instead of a bare deadline.
 - The simulator sends **already-batched, already-timestamped** requests. It does
   not rely on the collector to fix ordering or timing, because instant load
   depends on full control over sample timestamps (`§5`).
@@ -337,7 +346,9 @@ per-signal estimate for the configured run before anything is sent.
 ```
 shop-sim run      [--variant=|--set a=b --set c=d|--randomize-variant] [--seed N]
                   [--speed 1|N|max | --window 45m] [--anchor now|historical]
-                  [--otlp host:4317] [--from|--to|--phase] [--keep-idle]
+                  [--otlp host:4317 | --otlp https://host[:443]] [--otlp-protocol auto|grpc|http]
+                  [--otlp-tls] [--otlp-ca ca.pem] [--otlp-skip-verify]
+                  [--from|--to|--phase] [--keep-idle]
                   [--volume F] [--nasty=...] [--workers N] [--dry-run]
 shop-sim load     # same flags, defaults to --speed max --window 45m
 shop-sim plan     # timeline table + volume estimate + resolved axes, sends nothing

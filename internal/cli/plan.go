@@ -210,7 +210,12 @@ common flags:
   --speed 1|N|max        1 = real time, N = N times faster, max = instant
   --window 45m           instant mode: compress the story into this wall window
   --anchor now|historical
-  --otlp host:4317       collector endpoint
+  --otlp ENDPOINT        OTLP collector: host:port, http://host:port or https://host:port
+                         (TLS is implied by https:// and by port 443)
+  --otlp-protocol P      auto (gRPC, then OTLP/HTTP), grpc or http
+  --otlp-tls             force TLS for a bare host:port endpoint
+  --otlp-ca PATH         PEM bundle with the CA that signed the collector certificate
+  --otlp-skip-verify     do not verify the collector certificate (lab only)
   --volume F             traffic multiplier (default: profile vm = 1.0)
   --nasty LIST           opt-in traps: cardinality, spam, uncorrelated, noisy-events, all
 

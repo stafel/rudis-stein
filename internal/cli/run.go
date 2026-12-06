@@ -65,19 +65,34 @@ func RunCommand(name string, args []string, out io.Writer) error {
 	if o.DryRun {
 		fmt.Fprintln(out, "  dry run: nothing is sent")
 	} else {
+		protocol, perr := o.Protocol()
+		if perr != nil {
+			return perr
+		}
 		client, err = otlp.New(ctx, otlp.Config{
-			Endpoint:    o.OTLP,
-			DialTimeout: 5 * time.Second,
-			Scenario:    rt.Scenario.Metadata.Name,
-			Variant:     rt.Resolution.Name(),
-			Seed:        rt.Seed,
-			Build:       Version,
+			Endpoint:           o.OTLP,
+			Protocol:           protocol,
+			TLSMode:            o.TLSMode(),
+			CAFile:             o.OTLPCA,
+			InsecureSkipVerify: o.OTLPSkip,
+			DialTimeout:        5 * time.Second,
+			Scenario:           rt.Scenario.Metadata.Name,
+			Variant:            rt.Resolution.Name(),
+			Seed:               rt.Seed,
+			Build:              Version,
+			Notify:             func(msg string) { fmt.Fprintf(out, "  %s\n", msg) },
 		})
 		if err != nil {
 			return err
 		}
 		sink = client
-		fmt.Fprintf(out, "  exporting to %s\n", o.OTLP)
+		fmt.Fprintf(out, "  exporting to %s\n", client.Describe())
+		if !client.Secure() && (o.OTLPSkip || o.OTLPCA != "") {
+			fmt.Fprintf(out, "  warning: %s is plaintext, so --otlp-ca/--otlp-skip-verify do nothing\n", o.OTLP)
+		}
+		if client.Secure() && o.OTLPSkip {
+			fmt.Fprintln(out, "  warning: collector certificate is not verified (--otlp-skip-verify)")
+		}
 	}
 	if len(rt.Nasty) > 0 {
 		fmt.Fprintf(out, "  traps enabled: %s\n", nastyNote(rt.Nasty))
@@ -96,6 +111,7 @@ func RunCommand(name string, args []string, out io.Writer) error {
 				"endpoint": o.OTLP,
 			}
 			if client != nil {
+				out["endpoint"] = client.Describe()
 				out["sent_metric_points"] = client.SentMetrics.Load()
 				out["sent_logs"] = client.SentLogs.Load()
 				out["sent_spans"] = client.SentSpans.Load()

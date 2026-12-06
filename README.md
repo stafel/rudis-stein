@@ -58,6 +58,27 @@ from the seed (reproducibly).
 Variants change faults only. Phase durations, service names and metric names are
 identical in every preset, so exercises and dashboards work everywhere.
 
+## Reaching the collector
+
+`--otlp` takes a plain `host:port` or a URL; TLS is implied by `https://` and by
+port 443, so the usual collectors need no extra flags:
+
+```bash
+./bin/shop-sim run --speed 1 --otlp localhost:4317                  # plaintext gRPC
+./bin/shop-sim run --speed 1 --otlp otelcol.maus.local:443          # TLS (port 443)
+./bin/shop-sim run --speed 1 --otlp https://otelcol.maus.local      # same thing
+```
+
+The transport is gRPC first; if the endpoint answers HTTP but not gRPC, the run
+switches to OTLP/HTTP and says so, because a collector behind an ingress often
+exposes only OTLP/HTTP. `--otlp-protocol grpc|http` pins one transport instead
+(it is `auto` by default). A path is used as the OTLP/HTTP prefix, so
+`--otlp https://gateway/otel` posts to `/otel/v1/metrics`.
+
+For a collector with a certificate from a private CA, add
+`--otlp-ca /path/to/ca.pem`; `--otlp-skip-verify` accepts any certificate and is
+meant for a lab only.
+
 ## Lab stack
 
 ```bash

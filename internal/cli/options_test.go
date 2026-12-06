@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/rudisstein/shop-sim/internal/clock"
+	"github.com/rudisstein/shop-sim/internal/otlp"
 )
 
 func base() Options {
@@ -220,5 +221,53 @@ func TestSeedOverride(t *testing.T) {
 	}
 	if rt.Seed != 20241201 {
 		t.Fatalf("seed = %d, want the scenario seed", rt.Seed)
+	}
+}
+
+// TestOTLPEndpointValidation keeps plan and --dry-run honest: a malformed
+// endpoint must be reported before anything dials, and the URL forms operators
+// type must be accepted.
+func TestOTLPEndpointValidation(t *testing.T) {
+	accepted := []string{
+		"localhost:4317",
+		"otelcol.maus.local:443",
+		"https://otelcol.maus.local",
+		"https://otelcol.maus.local:4317",
+		"http://localhost:4317",
+		"https://otelcol.maus.local/v1/traces",
+		"https://gateway.maus.local/otel",
+	}
+	for _, endpoint := range accepted {
+		o := base()
+		o.OTLP = endpoint
+		if _, err := Resolve(o, "1"); err != nil {
+			t.Fatalf("endpoint %q rejected: %v", endpoint, err)
+		}
+	}
+
+	for _, endpoint := range []string{"", "postgres://localhost:5432", "localhost:notaport"} {
+		o := base()
+		o.OTLP = endpoint
+		if _, err := Resolve(o, "1"); err == nil {
+			t.Fatalf("endpoint %q was accepted", endpoint)
+		}
+	}
+
+	o := base()
+	o.OTLPProto = "udp"
+	if _, err := Resolve(o, "1"); err == nil {
+		t.Fatal("an unknown --otlp-protocol must be rejected")
+	}
+}
+
+// TestTLSModeFlag checks the --otlp-tls override reaches the parser.
+func TestTLSModeFlag(t *testing.T) {
+	if got := base().TLSMode(); got != otlp.TLSAuto {
+		t.Fatalf("default TLS mode = %v, want auto", got)
+	}
+	o := base()
+	o.OTLPTLS = true
+	if got := o.TLSMode(); got != otlp.TLSOn {
+		t.Fatalf("--otlp-tls TLS mode = %v, want on", got)
 	}
 }

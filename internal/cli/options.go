@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rudisstein/shop-sim/internal/clock"
+	"github.com/rudisstein/shop-sim/internal/otlp"
 	"github.com/rudisstein/shop-sim/internal/scenario"
 	"github.com/rudisstein/shop-sim/internal/timeline"
 )
@@ -49,11 +50,15 @@ type Options struct {
 	Window time.Duration
 	Anchor string
 
-	OTLP     string
-	From     string
-	To       string
-	Phase    string
-	KeepIdle bool
+	OTLP      string
+	OTLPProto string
+	OTLPTLS   bool
+	OTLPCA    string
+	OTLPSkip  bool
+	From      string
+	To        string
+	Phase     string
+	KeepIdle  bool
 
 	Volume  float64
 	Profile string
@@ -75,7 +80,11 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	fs.DurationVar(&o.Window, "window", 0, fmt.Sprintf("compress the story into a wall window and backdate it (default %s in instant mode)", DefaultWindow))
 	fs.StringVar(&o.Anchor, "anchor", "now", "now (end the story at the current time) or historical (use the scenario's story_origin)")
 
-	fs.StringVar(&o.OTLP, "otlp", DefaultOTLP, "OTLP/gRPC endpoint of the collector")
+	fs.StringVar(&o.OTLP, "otlp", DefaultOTLP, "OTLP endpoint: host:port, http://host:port or https://host:port (TLS is implied by https:// and by port 443)")
+	fs.StringVar(&o.OTLPProto, "otlp-protocol", "auto", "transport: auto (gRPC, then OTLP/HTTP), grpc or http")
+	fs.BoolVar(&o.OTLPTLS, "otlp-tls", false, "force TLS for a bare host:port endpoint")
+	fs.StringVar(&o.OTLPCA, "otlp-ca", "", "PEM bundle with the CA that signed the collector certificate (default: system roots)")
+	fs.BoolVar(&o.OTLPSkip, "otlp-skip-verify", false, "do not verify the collector certificate (lab only)")
 	fs.StringVar(&o.From, "from", "", "start at this story offset, e.g. 2h")
 	fs.StringVar(&o.To, "to", "", "stop at this story offset")
 	fs.StringVar(&o.Phase, "phase", "", "start at the given phase id and run to the end")
@@ -246,7 +255,29 @@ func Resolve(o Options, defaultSpeed string) (*Runtime, error) {
 	if o.OTLP == "" {
 		return nil, fmt.Errorf("--otlp endpoint is required")
 	}
+	// Validate the endpoint here so that plan and --dry-run fail on a typo
+	// instead of only the run that actually dials.
+	protocol, err := o.Protocol()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := otlp.ParseEndpointFor(o.OTLP, o.TLSMode(), protocol); err != nil {
+		return nil, err
+	}
 	return rt, nil
+}
+
+// TLSMode maps --otlp-tls onto the endpoint parser.
+func (o Options) TLSMode() otlp.TLSMode {
+	if o.OTLPTLS {
+		return otlp.TLSOn
+	}
+	return otlp.TLSAuto
+}
+
+// Protocol maps --otlp-protocol onto the transport.
+func (o Options) Protocol() (otlp.Protocol, error) {
+	return otlp.ParseProtocol(o.OTLPProto)
 }
 
 func parseSpeed(s string) (float64, error) {

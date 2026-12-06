@@ -1,16 +1,20 @@
-// Package otlp ships neutral telemetry records to an OTLP/gRPC collector.
+// Package otlp ships neutral telemetry records to an OTLP collector.
 //
 // It does not use the OpenTelemetry SDK: the simulator fabricates every
 // timestamp, so the SDK's batching and clock behaviour would only get in the
 // way. Records are converted to OTLP protobuf directly and the order they are
 // handed to the client is preserved, which backdated loading depends on.
+//
+// OTLP/gRPC is the primary transport; OTLP/HTTP exists because a collector
+// behind an ingress often exposes nothing else, and an auto run falls back to it
+// when the endpoint answers HTTP but not gRPC.
 package otlp
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,10 +29,7 @@ import (
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -41,10 +42,23 @@ const (
 
 // Config identifies the run and the endpoint.
 type Config struct {
-	Endpoint    string
-	TLS         bool
-	DialTimeout time.Duration
-	Timeout     time.Duration
+	// Endpoint is what the user typed: host:port, http://host:port or
+	// https://host:port. ParseEndpoint normalises it.
+	Endpoint string
+	// Protocol selects the transport; ProtocolAuto dials gRPC and falls back to
+	// OTLP/HTTP when the endpoint does not serve gRPC.
+	Protocol Protocol
+	// TLSMode overrides the transport derived from Endpoint (--otlp-tls).
+	TLSMode TLSMode
+	// CAFile is a PEM bundle that verifies the collector certificate; empty
+	// means the system roots.
+	CAFile string
+	// InsecureSkipVerify accepts any collector certificate. Lab only.
+	InsecureSkipVerify bool
+	DialTimeout        time.Duration
+	Timeout            time.Duration
+	// Notify reports a transport switch to the operator; nil discards it.
+	Notify func(string)
 	// Identity attributes, attached to every resource so that a student can
 	// tell synthetic data from anything else in the cluster.
 	Scenario    string
@@ -54,14 +68,15 @@ type Config struct {
 	Environment string
 }
 
-// Client implements emit.Sink over OTLP/gRPC.
+// Client implements emit.Sink over OTLP.
 type Client struct {
-	conn      *grpc.ClientConn
-	metrics   colmetricpb.MetricsServiceClient
-	logs      collogspb.LogsServiceClient
-	traces    coltracerb.TraceServiceClient
-	timeout   time.Duration
+	ep        Endpoint
+	cfg       Config
 	resources map[string]*resourcepb.Resource
+
+	mu           sync.Mutex
+	active       exporter
+	httpFallback bool
 
 	SentMetrics atomic.Int64
 	SentLogs    atomic.Int64
@@ -69,34 +84,173 @@ type Client struct {
 	Failed      atomic.Int64
 }
 
-// New dials the collector.
+// New prepares the exporter for the endpoint.
 func New(ctx context.Context, cfg Config) (*Client, error) {
-	if cfg.Endpoint == "" {
-		return nil, fmt.Errorf("otlp: endpoint is required")
-	}
-	dialTimeout := cfg.DialTimeout
-	if dialTimeout == 0 {
-		dialTimeout = 5 * time.Second
-	}
-	var creds grpc.DialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-	if cfg.TLS {
-		creds = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
-	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
-	conn, err := grpc.DialContext(dialCtx, cfg.Endpoint,
-		creds,
-		grpc.WithBlock(),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(32<<20),
-			grpc.MaxCallRecvMsgSize(8<<20),
-		),
-	)
+	ep, err := ParseEndpointFor(cfg.Endpoint, cfg.TLSMode, cfg.Protocol)
 	if err != nil {
-		return nil, fmt.Errorf("otlp: dial %s: %w", cfg.Endpoint, err)
+		return nil, err
 	}
 
+	c := &Client{ep: ep, cfg: cfg, resources: buildResources(cfg)}
+
+	protocol := cfg.Protocol
+	if protocol == ProtocolAuto && ep.Path != "" {
+		// A path prefix is an OTLP/HTTP mount point; gRPC cannot use it.
+		protocol = ProtocolHTTP
+	}
+	switch protocol {
+	case ProtocolHTTP:
+		ex, err := newHTTPExporter(ep, cfg)
+		if err != nil {
+			return nil, err
+		}
+		// Fail at startup on a bad address, like the gRPC path does, instead of
+		// on the first tick.
+		if err := probe(ctx, ep, cfg.DialTimeout); err != nil {
+			return nil, err
+		}
+		c.active = ex
+	case ProtocolGRPC:
+		ex, err := dialGRPC(ctx, ep, cfg)
+		if err != nil {
+			return nil, err
+		}
+		c.active = ex
+	default:
+		ex, err := dialGRPC(ctx, ep, cfg)
+		if err != nil {
+			return nil, err
+		}
+		c.active = ex
+		c.httpFallback = true
+	}
+	return c, nil
+}
+
+// Metrics converts and sends metric data points, preserving order.
+func (c *Client) Metrics(ctx context.Context, batch []emit.Metric) error {
+	for len(batch) > 0 {
+		n := min(len(batch), maxMetricsPerRequest)
+		req := buildMetrics(c.resources, batch[:n])
+		if err := c.do(ctx, func(ex exporter) error { return ex.metrics(ctx, req) }); err != nil {
+			c.Failed.Add(1)
+			return c.classify("metrics", err)
+		}
+		c.SentMetrics.Add(int64(n))
+		batch = batch[n:]
+	}
+	return nil
+}
+
+// Logs converts and sends log records, preserving order.
+func (c *Client) Logs(ctx context.Context, batch []emit.Log) error {
+	for len(batch) > 0 {
+		n := min(len(batch), maxLogsPerRequest)
+		req := buildLogs(c.resources, batch[:n])
+		if err := c.do(ctx, func(ex exporter) error { return ex.logs(ctx, req) }); err != nil {
+			c.Failed.Add(1)
+			return c.classify("logs", err)
+		}
+		c.SentLogs.Add(int64(n))
+		batch = batch[n:]
+	}
+	return nil
+}
+
+// Spans converts and sends spans, preserving order.
+func (c *Client) Spans(ctx context.Context, batch []emit.Span) error {
+	for len(batch) > 0 {
+		n := min(len(batch), maxSpansPerRequest)
+		req := buildSpans(c.resources, batch[:n])
+		if err := c.do(ctx, func(ex exporter) error { return ex.traces(ctx, req) }); err != nil {
+			c.Failed.Add(1)
+			return c.classify("traces", err)
+		}
+		c.SentSpans.Add(int64(n))
+		batch = batch[n:]
+	}
+	return nil
+}
+
+// do runs one send against the active transport and, on an auto run, switches
+// to OTLP/HTTP once when the endpoint turns out not to speak gRPC. The batch is
+// replayed on the new transport, so a transport mismatch never loses data.
+func (c *Client) do(ctx context.Context, send func(exporter) error) error {
+	c.mu.Lock()
+	ex := c.active
+	c.mu.Unlock()
+
+	err := send(ex)
+	if err == nil || !c.canFallback(err) {
+		return err
+	}
+
+	httpEx, herr := newHTTPExporter(c.ep, c.cfg)
+	if herr != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.active != ex {
+		// Another signal switched already: retry on the current transport.
+		ex = c.active
+		c.mu.Unlock()
+		return send(ex)
+	}
+	c.active = httpEx
+	c.httpFallback = false
+	c.mu.Unlock()
+
+	_ = ex.close()
+	c.notify("endpoint answered HTTP but not gRPC: switching to OTLP/HTTP %s", c.ep)
+	return send(httpEx)
+}
+
+func (c *Client) canFallback(err error) bool {
+	c.mu.Lock()
+	allowed := c.httpFallback
+	c.mu.Unlock()
+	return allowed && isHTTPMismatch(err)
+}
+
+// isHTTPMismatch reports whether the endpoint answered HTTP instead of gRPC,
+// which is the one failure a different transport can fix.
+func isHTTPMismatch(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "unexpected HTTP status code") ||
+		strings.Contains(msg, "unexpected content-type")
+}
+
+// Describe renders the transport and the resolved endpoint for logs, so a run
+// prints what it negotiated rather than an echo of the flag.
+func (c *Client) Describe() string {
+	c.mu.Lock()
+	ex := c.active
+	c.mu.Unlock()
+	return ex.describe() + " " + c.ep.String()
+}
+
+// Secure reports whether the connection uses TLS, so the CLI can tell the
+// operator when a TLS-only flag has no effect.
+func (c *Client) Secure() bool { return c.ep.TLS }
+
+// Close tears down the connection.
+func (c *Client) Close(context.Context) error {
+	c.mu.Lock()
+	ex := c.active
+	c.mu.Unlock()
+	return ex.close()
+}
+
+func (c *Client) notify(format string, args ...any) {
+	if c.cfg.Notify != nil {
+		c.cfg.Notify(fmt.Sprintf(format, args...))
+	}
+}
+
+// buildResources attaches the identity attributes to every service so that a
+// student can tell synthetic data from anything else in the cluster.
+func buildResources(cfg Config) map[string]*resourcepb.Resource {
 	env := cfg.Environment
 	if env == "" {
 		env = "otel-lab"
@@ -117,78 +271,17 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		attrs := append(append([]*commonpb.KeyValue{}, base...), kv("service.name", svc))
 		resources[svc] = &resourcepb.Resource{Attributes: attrs}
 	}
-
-	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = 20 * time.Second
-	}
-	return &Client{
-		conn:      conn,
-		metrics:   colmetricpb.NewMetricsServiceClient(conn),
-		logs:      collogspb.NewLogsServiceClient(conn),
-		traces:    coltracerb.NewTraceServiceClient(conn),
-		timeout:   timeout,
-		resources: resources,
-	}, nil
+	return resources
 }
 
-// Metrics converts and sends metric data points, preserving order.
-func (c *Client) Metrics(ctx context.Context, batch []emit.Metric) error {
-	for len(batch) > 0 {
-		n := min(len(batch), maxMetricsPerRequest)
-		if err := c.sendMetrics(ctx, batch[:n]); err != nil {
-			c.Failed.Add(1)
-			return err
-		}
-		c.SentMetrics.Add(int64(n))
-		batch = batch[n:]
-	}
-	return nil
-}
-
-// Logs converts and sends log records, preserving order.
-func (c *Client) Logs(ctx context.Context, batch []emit.Log) error {
-	for len(batch) > 0 {
-		n := min(len(batch), maxLogsPerRequest)
-		if err := c.sendLogs(ctx, batch[:n]); err != nil {
-			c.Failed.Add(1)
-			return err
-		}
-		c.SentLogs.Add(int64(n))
-		batch = batch[n:]
-	}
-	return nil
-}
-
-// Spans converts and sends spans, preserving order.
-func (c *Client) Spans(ctx context.Context, batch []emit.Span) error {
-	for len(batch) > 0 {
-		n := min(len(batch), maxSpansPerRequest)
-		if err := c.sendSpans(ctx, batch[:n]); err != nil {
-			c.Failed.Add(1)
-			return err
-		}
-		c.SentSpans.Add(int64(n))
-		batch = batch[n:]
-	}
-	return nil
-}
-
-// Close tears down the connection.
-func (c *Client) Close(context.Context) error { return c.conn.Close() }
-
-func (c *Client) resource(service string) *resourcepb.Resource {
-	if r, ok := c.resources[service]; ok {
+func resourceOf(resources map[string]*resourcepb.Resource, service string) *resourcepb.Resource {
+	if r, ok := resources[service]; ok {
 		return r
 	}
 	return &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kv("service.name", service)}}
 }
 
-func (c *Client) call(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, c.timeout)
-}
-
-func (c *Client) sendMetrics(ctx context.Context, batch []emit.Metric) error {
+func buildMetrics(resources map[string]*resourcepb.Resource, batch []emit.Metric) *colmetricpb.ExportMetricsServiceRequest {
 	grouped := map[string]map[string]*metricspb.Metric{} // service -> series key -> metric
 	order := map[string][]string{}
 	for _, m := range batch {
@@ -219,17 +312,11 @@ func (c *Client) sendMetrics(ctx context.Context, batch []emit.Metric) error {
 			sm.Metrics = append(sm.Metrics, grouped[svc][key])
 		}
 		req.ResourceMetrics = append(req.ResourceMetrics, &metricspb.ResourceMetrics{
-			Resource:     c.resource(svc),
+			Resource:     resourceOf(resources, svc),
 			ScopeMetrics: []*metricspb.ScopeMetrics{sm},
 		})
 	}
-
-	callCtx, cancel := c.call(ctx)
-	defer cancel()
-	if _, err := c.metrics.Export(callCtx, req); err != nil {
-		return classify("metrics", err)
-	}
-	return nil
+	return req
 }
 
 func newProtoMetric(m emit.Metric) *metricspb.Metric {
@@ -282,7 +369,7 @@ func addDataPoint(mt *metricspb.Metric, m emit.Metric) {
 	}
 }
 
-func (c *Client) sendLogs(ctx context.Context, batch []emit.Log) error {
+func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *collogspb.ExportLogsServiceRequest {
 	grouped := map[string][]*logspb.LogRecord{}
 	for _, l := range batch {
 		rec := &logspb.LogRecord{
@@ -305,23 +392,17 @@ func (c *Client) sendLogs(ctx context.Context, batch []emit.Log) error {
 	sortStrings(services)
 	for _, svc := range services {
 		req.ResourceLogs = append(req.ResourceLogs, &logspb.ResourceLogs{
-			Resource: c.resource(svc),
+			Resource: resourceOf(resources, svc),
 			ScopeLogs: []*logspb.ScopeLogs{{
 				Scope:      scope("shop-sim"),
 				LogRecords: grouped[svc],
 			}},
 		})
 	}
-
-	callCtx, cancel := c.call(ctx)
-	defer cancel()
-	if _, err := c.logs.Export(callCtx, req); err != nil {
-		return classify("logs", err)
-	}
-	return nil
+	return req
 }
 
-func (c *Client) sendSpans(ctx context.Context, batch []emit.Span) error {
+func buildSpans(resources map[string]*resourcepb.Resource, batch []emit.Span) *coltracerb.ExportTraceServiceRequest {
 	grouped := map[string][]*tracepb.Span{}
 	for _, s := range batch {
 		grouped[s.Service] = append(grouped[s.Service], &tracepb.Span{
@@ -345,20 +426,14 @@ func (c *Client) sendSpans(ctx context.Context, batch []emit.Span) error {
 	sortStrings(services)
 	for _, svc := range services {
 		req.ResourceSpans = append(req.ResourceSpans, &tracepb.ResourceSpans{
-			Resource: c.resource(svc),
+			Resource: resourceOf(resources, svc),
 			ScopeSpans: []*tracepb.ScopeSpans{{
 				Scope: scope("shop-sim"),
 				Spans: grouped[svc],
 			}},
 		})
 	}
-
-	callCtx, cancel := c.call(ctx)
-	defer cancel()
-	if _, err := c.traces.Export(callCtx, req); err != nil {
-		return classify("traces", err)
-	}
-	return nil
+	return req
 }
 
 func spanStatus(s emit.Span) *tracepb.Status {
@@ -372,13 +447,53 @@ func spanStatus(s emit.Span) *tracepb.Status {
 	}
 }
 
-func classify(signal string, err error) error {
-	st, ok := status.FromError(err)
-	if ok && (st.Code() == codes.Unavailable || st.Code() == codes.ResourceExhausted ||
-		st.Code() == codes.DeadlineExceeded) {
-		return fmt.Errorf("otlp %s: collector unavailable or overloaded: %w", signal, err)
+func (c *Client) classify(signal string, err error) error {
+	base := fmt.Errorf("otlp %s: %w", signal, err)
+	if st, ok := status.FromError(err); ok &&
+		(st.Code() == codes.Unavailable || st.Code() == codes.ResourceExhausted ||
+			st.Code() == codes.DeadlineExceeded) {
+		base = fmt.Errorf("otlp %s: collector unavailable or overloaded: %w", signal, err)
 	}
-	return fmt.Errorf("otlp %s: %w", signal, err)
+	return transportError(base, c.ep)
+}
+
+// transportError appends the most likely fix to a connection-level failure.
+func transportError(err error, ep Endpoint) error {
+	if h := hint(ep, err); h != "" {
+		return fmt.Errorf("%w; %s", err, h)
+	}
+	return err
+}
+
+// hint names the usual causes of a failure that survived the dial. Every branch
+// is an error operators actually hit when they point shop-sim at something that
+// is not a plain OTLP/gRPC port.
+func hint(ep Endpoint, err error) string {
+	msg := err.Error()
+	switch {
+	case isHTTPMismatch(err):
+		return fmt.Sprintf(
+			"%s answered HTTP but not gRPC/OTLP: it is an OTLP/HTTP endpoint, so use --otlp-protocol http, "+
+				"or point at the collector's gRPC port", ep.Target())
+	case strings.Contains(msg, "first record does not look like a TLS handshake"):
+		return fmt.Sprintf("%s speaks plaintext: use http://%s", ep.Target(), ep.Target())
+	case strings.Contains(msg, "certificate signed by unknown authority"),
+		strings.Contains(msg, "certificate is not trusted"),
+		strings.Contains(msg, "failed to verify certificate"):
+		return "the collector certificate is not signed by a trusted CA: pass --otlp-ca with the CA bundle, " +
+			"or --otlp-skip-verify for a lab collector"
+	case strings.Contains(msg, "not valid for"), strings.Contains(msg, "cannot validate certificate for"):
+		return fmt.Sprintf("the certificate does not cover %s: use the name it was issued for, or "+
+			"--otlp-skip-verify for a lab collector", ep.Host)
+	case strings.Contains(msg, "context deadline exceeded"):
+		if ep.TLS {
+			return fmt.Sprintf("no TLS/gRPC session came up on %s: check that the collector serves TLS on that port "+
+				"and that nothing in between terminates it", ep.Target())
+		}
+		return fmt.Sprintf("no gRPC session came up on %s: an HTTPS front end (port 443 usually) needs TLS, "+
+			"so use https://%s or --otlp-tls", ep.Target(), ep.Target())
+	}
+	return ""
 }
 
 func severityNumber(text string) logspb.SeverityNumber {
@@ -495,9 +610,4 @@ func EndpointFromEnv(explicit, env string) string {
 		return explicit
 	}
 	return env
-}
-
-// Describe renders the client target for logs.
-func (c *Client) Describe() string {
-	return "otlp/gRPC " + strconv.Itoa(int(c.SentMetrics.Load())) + " metric points sent"
 }
