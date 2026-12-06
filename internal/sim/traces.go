@@ -29,31 +29,38 @@ type campaignTrace struct {
 	end time.Time
 }
 
+// pipelineDuration is how long a CI pipeline takes in story time. The trace is
+// reported when the pipeline finishes, which is what a CI exporter does: the
+// logs stream while it runs, the trace arrives at the end.
+const pipelineDuration = 3 * time.Minute
+
 // traceEvents writes the spans that belong to the current story minute.
 func (e *engine) traceEvents(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
 	switch cur.Phase {
 	case "deploy":
 		if at == e.world.phaseStart("deploy") {
+			e.testSendTrace(at, ts, ev)
+		}
+		if at == e.world.phaseStart("deploy")+pipelineDuration {
 			e.pipelineTrace(at, ts, 1184, ev, []pipelineStep{
 				{stage: "build", name: "build image", ok: true},
 				{stage: "push", name: "push image", ok: true},
 				{stage: "deploy", name: "roll out", ok: true},
 			})
-			e.testSendTrace(at, ts, ev)
 		}
 	case "campaign":
 		if at == e.world.phaseStart("campaign") {
 			e.batchJobTrace(at, ts, cur, ev)
 		}
 	case "outage-noticed":
-		if at == e.world.phaseStart("outage-noticed") {
+		if at == e.world.phaseStart("outage-noticed")+pipelineDuration {
 			e.pipelineTrace(at, ts, 1189, ev, []pipelineStep{
 				{stage: "build", name: "rebuild from tag", ok: false,
 					msg: fmt.Sprintf("ambiguous argument '%s': unknown revision", e.sc.Cast.PreviousVersion)},
 			})
 		}
 	case "artifact-rescue":
-		if at == e.world.phaseStart("artifact-rescue") {
+		if at == e.world.phaseStart("artifact-rescue")+pipelineDuration {
 			e.pipelineTrace(at, ts, 1190, ev, []pipelineStep{
 				{stage: "deploy", name: "pull old image", ok: false,
 					msg: fmt.Sprintf("MANIFEST_UNKNOWN: %s", e.sc.Cast.PreviousVersion)},
@@ -229,15 +236,18 @@ type pipelineStep struct {
 	msg   string
 }
 
-// pipelineTrace writes a CI pipeline as a root span with one child per job.
-// The children carry the stage, so a student can see which step failed without
-// reading the log, and the root carries the outcome.
+// pipelineTrace writes a CI pipeline as a root span with one child per job. The
+// children carry the stage, so a student can see which step failed without
+// reading the log, and the root carries the outcome. It is called when the
+// pipeline ends: the whole trace is reported at once, backdated to the moment it
+// started.
 func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickEvents, steps []pipelineStep) {
 	traceID := e.rng.Bytes(16, "trace", "pipeline", fmt.Sprint(id))
 	rootID := e.rng.Bytes(8, "span", "pipeline", fmt.Sprint(id), "root")
 
-	// A pipeline is slower than its parts; each job gets a slice of it.
-	total := e.storySpan(at, 3*time.Minute)
+	startAt := at - pipelineDuration
+	start := e.clock.Timestamp(startAt)
+	total := e.storySpan(startAt, pipelineDuration)
 	if total <= 0 {
 		total = time.Millisecond
 	}
@@ -255,7 +265,7 @@ func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickE
 	ev.spans = append(ev.spans, emit.Span{
 		Service: model.ServiceDelivery, Name: fmt.Sprintf("pipeline #%d", id),
 		TraceID: traceID, SpanID: rootID, Kind: emit.KindInternal,
-		Start: ts, End: ts.Add(total), Status: status, StatusMsg: msg,
+		Start: start, End: ts, Status: status, StatusMsg: msg,
 		Attrs: emit.Attrs(
 			"delivery.pipeline", id,
 			"delivery.version", e.sc.Cast.DeployVersion,
@@ -271,7 +281,7 @@ func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickE
 			Service: model.ServiceDelivery, Name: s.name,
 			TraceID: traceID, SpanID: e.rng.Bytes(8, "span", "pipeline", fmt.Sprint(id), s.stage),
 			ParentSpanID: rootID, Kind: emit.KindInternal,
-			Start: ts.Add(time.Duration(i) * step), End: ts.Add(time.Duration(i+1) * step),
+			Start: start.Add(time.Duration(i) * step), End: start.Add(time.Duration(i+1) * step),
 			Status: stepStatus, StatusMsg: s.msg,
 			Attrs: emit.Attrs(
 				"delivery.stage", s.stage,

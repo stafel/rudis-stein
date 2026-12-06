@@ -42,6 +42,33 @@ so that a default Prometheus accepts every backdated sample — it rejects
 appends older than about two hours. Loki and Tempo take the backdated logs and
 traces either way.
 
+### Live or backdated?
+
+| Run | Timestamps | Where the data lands |
+|---|---|---|
+| `run`/`serve --speed N` | wall clock, one tick every 15 s | "now", growing as the run continues — nothing is backdated |
+| `load` / `--speed max` / `--window` | backdated, ending now | the last 45 m (or the given window), all at once |
+| `--anchor historical` | the scenario's `story_origin` (2024-11-29) | the incident week, not today |
+
+Two things routinely make a live run look older than it is:
+
+- **Timezone.** `shop-sim` prints its own zone (`+01:00`, `CET`); Prometheus, Loki
+  and Tempo store UTC and Grafana usually displays it. In winter that is a
+  one-hour "lag" that is not a lag. The header prints both, e.g.
+  `first sample is 16:22:07Z UTC; this host is CET`.
+- **Leftover history.** A previous `load` wrote 45 minutes of backdated samples
+  into the same backend. They stay there, so the live data sits next to an hour
+  of history; narrow the dashboard to "last 5 minutes" to see only the live run.
+
+A live run also starts at the **beginning** of the story, which is the healthy
+Friday-evening baseline. To start the incident itself now, clip to a phase:
+
+```bash
+./bin/shop-sim serve --speed 1 --phase campaign --otlp https://otelcol.maus.local
+./bin/shop-sim run --speed 20 --from 15h --otlp https://otelcol.maus.local   # whole incident in ~50 min
+```
+
+
 ## Variants
 
 Default is `leak-to-field`, the postmortem as written. `--variant` picks another

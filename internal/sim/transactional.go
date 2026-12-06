@@ -120,7 +120,7 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 				"mail.recipient.address", recipient, "smtp.status_code", "452"),
 		})
 		ev.logs = append(ev.logs, emit.Log{
-			Service: model.ServiceMailRelay, Time: when.Add(span / 20), Severity: "WARN",
+			Service: model.ServiceMailRelay, Time: e.atMost(when, span/20), Severity: "WARN",
 			Body: fmt.Sprintf("send %s to <%s> failed: %s (will retry)", kind, recipient, insufficientStorage),
 			Attrs: emit.Attrs("email.kind", kind, "mail.recipient.address", recipient,
 				"smtp.status_code", "452", "retry.scheduled", true),
@@ -166,7 +166,7 @@ func (e *engine) transactionalTrace(at time.Duration, when time.Time, tx txMail,
 	ev.spans = append(ev.spans, emit.Span{
 		Service: tx.caller, Name: tx.span,
 		TraceID: traceID, SpanID: callerID, Kind: emit.KindServer,
-		Start: when, End: when.Add(span / 8), Status: emit.StatusOK,
+		Start: when, End: e.atMost(when, span/8), Status: emit.StatusOK,
 		Attrs: emit.Attrs(
 			"service.version", "v1.3.9",
 			"messaging.email.kind", tx.kind,

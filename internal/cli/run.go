@@ -56,9 +56,23 @@ func RunCommand(name string, args []string, out io.Writer) error {
 	fmt.Fprintf(out, "  seed %d, %s\n", rt.Seed, rt.ModeDescription())
 	fmt.Fprintf(out, "  %d ticks x %s, story %s active, wall span %s\n",
 		rt.Ticks, rt.Interval, rt.Timeline.Active, rt.Mapping.Span())
-	stamps := fmt.Sprintf("data from %s to %s",
-		clk.Timestamp(0).Format(time.RFC3339), clk.Timestamp(rt.Timeline.Story).Format(time.RFC3339))
-	fmt.Fprintf(out, "  %s\n", stamps)
+
+	first, last := clk.Timestamp(0), clk.Timestamp(rt.Timeline.Story)
+	fmt.Fprintf(out, "  data from %s to %s\n", first.Format(time.RFC3339), last.Format(time.RFC3339))
+	switch {
+	case rt.Mode == clock.ModeInstant:
+		fmt.Fprintf(out, "  backdated: the story ends now, so every sample lands in the last %s\n", rt.Window)
+	case !rt.Origin.IsZero():
+		fmt.Fprintf(out, "  historical: timestamps start at the scenario's story_origin, not at the wall clock\n")
+	default:
+		fmt.Fprintf(out, "  live: each tick is timestamped with the wall clock of that moment, nothing is backdated\n")
+	}
+	// An hour of apparent "lag" is almost always the timezone: this process
+	// prints its own zone, while Prometheus, Loki and Grafana show UTC.
+	if _, offset := first.Zone(); offset != 0 {
+		fmt.Fprintf(out, "  first sample is %s UTC; this host is %s, backends usually show UTC\n",
+			first.UTC().Format("15:04:05Z"), first.Format("MST"))
+	}
 
 	var sink emit.Sink = emit.NopSink{}
 	var client *otlp.Client

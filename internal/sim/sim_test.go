@@ -37,6 +37,90 @@ func (r *recorder) Spans(_ context.Context, b []emit.Span) error {
 }
 func (r *recorder) Close(context.Context) error { return nil }
 
+// tickWatcher checks, for every tick, that nothing claims to be from the future.
+// The metric timestamps of a batch are the tick instant, so they are the
+// reference for the logs and spans that follow in the same tick.
+type tickWatcher struct {
+	recorder
+	next time.Time
+	t    *testing.T
+}
+
+func (w *tickWatcher) Metrics(ctx context.Context, b []emit.Metric) error {
+	for _, m := range b {
+		if m.Time.After(w.next) {
+			w.next = m.Time
+		}
+	}
+	return w.recorder.Metrics(ctx, b)
+}
+
+func (w *tickWatcher) Logs(ctx context.Context, b []emit.Log) error {
+	for _, l := range b {
+		if l.Time.After(w.next) {
+			w.t.Fatalf("log at %s is ahead of the tick instant %s: %q", l.Time, w.next, l.Body)
+		}
+	}
+	return w.recorder.Logs(ctx, b)
+}
+
+func (w *tickWatcher) Spans(ctx context.Context, b []emit.Span) error {
+	for _, s := range b {
+		// A producer span is reported when its job starts and carries the
+		// duration the batch will take, so its end may be in the future; its
+		// start may not.
+		if s.Start.After(w.next) {
+			w.t.Fatalf("span %q starts at %s, ahead of the tick instant %s", s.Name, s.Start, w.next)
+		}
+	}
+	return w.recorder.Spans(ctx, b)
+}
+
+// TestNothingIsEmittedFromTheFuture keeps a live run honest: at 1x a story
+// minute lasts a wall minute, but the tick that first crosses it is only a few
+// seconds in, so spreading an event over the whole minute would emit records
+// timestamped ahead of the wall clock. A backend either rejects those or shows a
+// log line from the future.
+func TestNothingIsEmittedFromTheFuture(t *testing.T) {
+	sc, err := scenario.Load("newsletter-leak")
+	if err != nil {
+		t.Fatalf("load scenario: %v", err)
+	}
+	res, err := sc.Resolve(scenario.ResolveOptions{Variant: "leak-to-field", Seed: sc.Metadata.Seed})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	tl, err := timeline.Build(sc)
+	if err != nil {
+		t.Fatalf("timeline: %v", err)
+	}
+	// The mapping of a real-time run, but with a short clip so the test is
+	// fast: the clamp is a property of the mapping, not of the duration.
+	clipped, err := tl.Clip(0, 3*time.Hour)
+	if err != nil {
+		t.Fatalf("clip: %v", err)
+	}
+	mapping, err := timeline.NewMapping(clipped, 1, false)
+	if err != nil {
+		t.Fatalf("mapping: %v", err)
+	}
+	fixed := time.Date(2024, 12, 4, 16, 0, 0, 0, time.UTC)
+	clk, err := clock.New(clock.Options{Mapping: mapping, Mode: clock.ModeInstant, Now: func() time.Time { return fixed }})
+	if err != nil {
+		t.Fatalf("clock: %v", err)
+	}
+	w := &tickWatcher{t: t, next: fixed.Add(-time.Hour)}
+	if _, err := Run(context.Background(), Input{
+		Scenario: sc, Resolution: res, Timeline: clipped, Mapping: mapping, Clock: clk,
+		Interval: sc.Volume.MetricInterval.Duration, Volume: 0.2, Seed: sc.Metadata.Seed,
+	}, w); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(w.logs) == 0 {
+		t.Fatal("no logs to check")
+	}
+}
+
 type runConfig struct {
 	variant string
 	set     []string

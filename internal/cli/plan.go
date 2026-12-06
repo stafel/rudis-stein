@@ -207,9 +207,10 @@ common flags:
   --randomize-variant    draw every fault axis from the seed
   --set axis=value       override one axis, repeatable
   --seed N               override the scenario seed
-  --speed 1|N|max        1 = real time, N = N times faster, max = instant
+  --speed 1|N|max        1 = real time (timestamps follow the wall clock),
+                         N = N times faster, max = instant and backdated
   --window 45m           instant mode: compress the story into this wall window
-  --anchor now|historical
+  --anchor now|historical  historical replays the scenario week (2024), not today
   --otlp ENDPOINT        OTLP collector: host:port, http://host:port or https://host:port
                          (TLS is implied by https:// and by port 443)
   --otlp-protocol P      auto (gRPC, then OTLP/HTTP), grpc or http

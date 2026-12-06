@@ -217,6 +217,16 @@ Fri→Wed wall-clock timestamps (idle gaps included) instead. Documented, opt-in
 and the one thing that can silently lose metric samples if a student picks it
 with plain Prometheus.
 
+**Event timestamps are clamped to the tick that emits them.** A story minute is a
+wall minute at 1x, but the tick that first crosses it is only 15 seconds in, so
+an event scattered at random inside the whole minute would be timestamped up to
+45 seconds *after* the moment it is sent. Every derived timestamp therefore goes
+through `atMost`/`granSpan`, which clamp to the story instant the tick reached:
+the newest record of a tick is never ahead of the wall clock. Producer spans are
+the one deliberate exception — a batch job span is reported when the job starts
+and carries the duration the job will take, because in the incident the job never
+completes and would otherwise never be reported at all.
+
 ### 5.3 Emission pacing
 
 - Real time / speed-up: a scheduler walks **wall-spaced** ticks of one metric
@@ -477,6 +487,8 @@ Containerfile
 | Risk | Handling |
 |---|---|
 | Prometheus rejects backdated samples in instant mode | compressed window (§5.2), chronological writes, `plan` warns when `--window ≥ 2h` |
+| A live run looks backdated because the backend shows UTC and the CLI shows local time | the run header prints the first sample in both zones; §5.2 documents the two other reasons (leftover window data, `--anchor historical`) |
+| A live run emits records timestamped ahead of the wall clock | every event timestamp is clamped to the tick instant (§5.2); producer spans are the documented exception |
 | Collector overwhelmed on instant load, samples dropped silently | bounded in-flight batches, `Export` errors surface as a non-zero exit and a `/status` counter; `--speed max` prints points/s |
 | Determinism broken by a stray `time.Now()` or map range | digest test across speeds; emission order from slices only |
 | Data too large for a student VM | `--volume`, `--profile small`, `plan` volume estimate |

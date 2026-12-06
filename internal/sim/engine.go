@@ -113,6 +113,11 @@ type engine struct {
 	nextSecond int
 	nextMinute int
 
+	// tickEnd is the story instant the current tick has reached. Event
+	// timestamps are clamped to it so that a live run never emits records from
+	// the future.
+	tickEnd time.Duration
+
 	runStart time.Time
 	stats    Stats
 }
@@ -169,6 +174,12 @@ func (e *engine) run(ctx context.Context, sink emit.Sink) (Stats, error) {
 		if err := e.clock.Wait(ctx, storyEnd); err != nil {
 			return e.finish(start), err
 		}
+		// Events are timestamped inside the story minute they belong to, but
+		// never past the instant this tick has actually reached: at 1x a story
+		// minute lasts a wall minute, and a tick only crosses its first 15
+		// seconds, so spreading over the whole minute would send records that
+		// claim to be up to 45 seconds in the future.
+		e.tickEnd = storyEnd
 		ev := newTickEvents()
 		e.expandMinutes(storyEnd, ev)
 		e.expandSeconds(storyEnd, ev)
@@ -379,7 +390,7 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		if status == "500" {
 			ev.logs = append(ev.logs, emit.Log{
 				Service:  model.ServiceShopAPI,
-				Time:     start.Add(time.Duration(latency*300) * time.Millisecond),
+				Time:     e.atMost(start, time.Duration(latency*300)*time.Millisecond),
 				Severity: "ERROR",
 				Body:     panicLine(snap, e.rng, sec, idx),
 				Attrs: emit.Attrs(
@@ -396,7 +407,7 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		}
 
 		// one client span on shop-api, one on postgres
-		apiStart := start.Add(time.Duration(latency * 100 * float64(time.Millisecond)))
+		apiStart := e.atMost(start, time.Duration(latency*100*float64(time.Millisecond)))
 		apiID := e.rng.Bytes(8, "span", strconv.FormatInt(sec, 10), idx, "api")
 		ev.spans = append(ev.spans, emit.Span{
 			Service: model.ServiceShopAPI, Name: "handle " + route,
@@ -407,7 +418,7 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 			Attrs: emit.Attrs("http.route", route, "service.version", "v1.3.9"),
 		})
 		if e.rng.Chance(0.6, append(key(idx), "db")...) {
-			dbStart := apiStart.Add(time.Duration(latency * 40 * float64(time.Millisecond)))
+			dbStart := e.atMost(apiStart, time.Duration(latency*40*float64(time.Millisecond)))
 			dbEnd := dbStart.Add(time.Duration(latency * 210 * float64(time.Millisecond)))
 			ev.spans = append(ev.spans, emit.Span{
 				Service: model.ServicePostgres, Name: "SELECT orders",
@@ -583,7 +594,7 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 				e.rng.Pick([]string{"sunrise.ch", "hispeed.ch", "outlook.com", "gmail.com"}, key("domain")...))
 			domain := addr[strings.Index(addr, "@")+1:]
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: when.Add(after(0.35)),
+				Service: m, Time: e.atMost(when, after(0.35)),
 				Severity: "INFO",
 				Body: fmt.Sprintf("postfix/smtp[2%03d]: %s: to=<%s>, relay=%s[%s]:25, delay=%.1f, delays=0.4/0.02/%.1f/0.5, dsn=2.0.0, status=sent (250 2.0.0 Ok: queued as %s)",
 					e.rng.Intn(900, key("spid")...), queueID, addr, domain, mxIP(e.rng, domain),
@@ -597,7 +608,7 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 
 		if cur.LocalBlocked {
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: when.Add(after(0.3)), Severity: "WARN",
+				Service: m, Time: e.atMost(when, after(0.3)), Severity: "WARN",
 				Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=4.3.0, status=deferred (writing message: No space left on device)",
 					e.rng.Intn(900, key("lpid")...), queueID, box),
 				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "deferred", "mailbox", box),
@@ -605,7 +616,7 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 			continue
 		}
 		ev.logs = append(ev.logs, emit.Log{
-			Service: m, Time: when.Add(after(0.3)), Severity: "INFO",
+			Service: m, Time: e.atMost(when, after(0.3)), Severity: "INFO",
 			Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=2.0.0, status=sent (delivered to maildir)",
 				e.rng.Intn(900, key("lpid")...), queueID, box),
 			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "local", "mailbox", box),
@@ -615,7 +626,7 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 		if e.rng.Chance(0.25, key("imap")...) {
 			user := box[:strings.Index(box, "@")]
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: when.Add(after(0.5)),
+				Service: m, Time: e.atMost(when, after(0.5)),
 				Severity: "INFO",
 				Body: fmt.Sprintf("dovecot[3312]: imap(%s)<2%03d><%s>: Disconnected: Logged out in=%d out=%d",
 					user, e.rng.Intn(900, key("ipid")...), e.queueID(at, int(minute)*17+i),
@@ -661,7 +672,7 @@ func (e *engine) ticketLogs(at time.Duration, ts time.Time, cur, prev Snapshot, 
 		// real ticket system's log looks like after the creation record.
 		if follow, ok := ticketFollowUp(e.rng, at, id, emitted); ok {
 			ev.logs = append(ev.logs, emit.Log{
-				Service: model.ServiceTicketing, Time: when.Add(span / 8), Severity: follow.severity,
+				Service: model.ServiceTicketing, Time: e.atMost(when, span/8), Severity: follow.severity,
 				Body: follow.body, Attrs: follow.attrs,
 			})
 		}
@@ -782,7 +793,7 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 	add := func(svc, sev, body string, attrs []emit.Attr) {
 		seq++
 		offset := time.Duration(float64(span) * float64(seq) / 12)
-		ev.logs = append(ev.logs, emit.Log{Service: svc, Time: ts.Add(offset), Severity: sev, Body: body, Attrs: attrs})
+		ev.logs = append(ev.logs, emit.Log{Service: svc, Time: e.atMost(ts, offset), Severity: sev, Body: body, Attrs: attrs})
 	}
 
 	switch phase {
@@ -1287,12 +1298,12 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 // wall second, so the whole stream would be shuffled by up to a minute.
 func (e *engine) eventTime(at, gran time.Duration, r *rng.Source, kind string, sec int64, idx string) time.Time {
 	base := e.clock.Timestamp(at)
-	span := e.in.Mapping.Offset(at+gran) - e.in.Mapping.Offset(at)
+	span := e.granSpan(at, gran)
 	if span <= 0 {
 		return base
 	}
 	offset := time.Duration(r.Float("offset", kind, strconv.FormatInt(sec, 10), idx) * float64(span))
-	return base.Add(offset)
+	return e.atMost(base, offset)
 }
 
 // active reports whether signals are emitted at the story instant.
@@ -1304,11 +1315,36 @@ func (e *engine) active(at time.Duration) bool {
 // logScale keeps the per-minute caps meaningful when --volume is low.
 func (e *engine) logScale() float64 { return math.Max(0.05, e.volume) }
 
-// stepSpan is the wall duration of one story minute. Log lines are spread
-// inside it so their order stays readable without leaving the minute they were
-// produced in, whatever the compression.
-func (e *engine) stepSpan(at time.Duration) time.Duration {
-	return e.in.Mapping.Offset(at+worldStep) - e.in.Mapping.Offset(at)
+// atMost returns t+d, clamped to the story instant the current tick reached, so
+// a timestamp derived by addition can never overshoot the wall clock.
+func (e *engine) atMost(t time.Time, d time.Duration) time.Time {
+	out := t.Add(d)
+	if limit := e.clock.Timestamp(e.tickEnd); out.After(limit) {
+		return limit
+	}
+	return out
+}
+
+// stepSpan is the wall duration of one story minute, as far as this tick has
+// reached. Log lines are spread inside it so their order stays readable without
+// leaving the minute they were produced in, whatever the compression.
+func (e *engine) stepSpan(at time.Duration) time.Duration { return e.granSpan(at, worldStep) }
+
+// granSpan maps one granularity of story time (a second, a minute) onto wall
+// time, clamped to the story instant the current tick reached. The clamp is what
+// keeps a live run honest: a story minute is a wall minute at 1x, but the tick
+// that first crosses it is only 15 seconds in, and a record claiming to be 45
+// seconds in the future is not something a real system can emit.
+func (e *engine) granSpan(at, gran time.Duration) time.Duration {
+	end := at + gran
+	if e.tickEnd > at && e.tickEnd < end {
+		end = e.tickEnd
+	}
+	span := e.in.Mapping.Offset(end) - e.in.Mapping.Offset(at)
+	if span < 0 {
+		return 0
+	}
+	return span
 }
 
 // queueID renders a Postfix-style queue id: ten uppercase hex characters that
