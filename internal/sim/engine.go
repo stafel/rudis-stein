@@ -1129,7 +1129,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceCheckout, Name: "shop.orders.completed", Unit: "{order}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Orders,
 			Attrs: map[string]string{"channel": "web"}},
-		emit.Metric{Service: model.ServiceCheckout, Name: "shop.revenue.total", Unit: "CHF",
+		emit.Metric{Service: model.ServiceCheckout, Name: "shop.revenue.total", Unit: "",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Revenue,
 			Attrs: map[string]string{"currency": "CHF"}},
 		emit.Metric{Service: model.ServiceCart, Name: "shop.cart.abandoned", Unit: "{cart}",

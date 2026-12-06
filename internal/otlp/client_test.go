@@ -224,6 +224,160 @@ func TestHistogramAndGaugeShape(t *testing.T) {
 	}
 }
 
+// histogramOf returns the single histogram data point of a metric name from the
+// last export, failing the test if it is missing or ambiguous.
+func histogramOf(t *testing.T, req *colmetricpb.ExportMetricsServiceRequest, name string) *metricspb.Histogram {
+	t.Helper()
+	for _, rm := range req.ResourceMetrics {
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != name {
+					continue
+				}
+				h := m.GetHistogram()
+				if h == nil || len(h.DataPoints) != 1 {
+					t.Fatalf("%s: histogram missing or not single", name)
+				}
+				return h
+			}
+		}
+	}
+	t.Fatalf("%s: not exported", name)
+	return nil
+}
+
+// TestHistogramsAreCumulative is the regression test for the Prometheus OTLP
+// receiver rejecting our data with "invalid temporality and type combination":
+// a delta histogram is not convertible, so every histogram has to be cumulative,
+// with the buckets accumulating over the life of the series.
+func TestHistogramsAreCumulative(t *testing.T) {
+	fc, addr := startCollector(t)
+	c := newClient(t, addr)
+
+	base := time.Date(2024, 12, 4, 15, 0, 0, 0, time.UTC)
+	scrape := func(offset time.Duration, values ...float64) *emit.Histogram {
+		h := emit.NewHistogram([]float64{0.1, 1, 10})
+		for _, v := range values {
+			h.Observe(v)
+		}
+		return h
+	}
+	attrs := map[string]string{"http.route": "/"}
+
+	first := scrape(0, 0.05)
+	if err := c.Metrics(context.Background(), []emit.Metric{{
+		Service: model.ServiceShopWeb, Name: "http.server.request.duration", Unit: "s",
+		Instrument: model.Histogram, Time: base, Start: base.Add(-15 * time.Second),
+		Attrs: attrs, Histogram: first,
+	}}); err != nil {
+		t.Fatalf("first export: %v", err)
+	}
+	// Three more observations in the next scrape.
+	second := scrape(15*time.Second, 5, 5, 0.5)
+	if err := c.Metrics(context.Background(), []emit.Metric{{
+		Service: model.ServiceShopWeb, Name: "http.server.request.duration", Unit: "s",
+		Instrument: model.Histogram, Time: base.Add(15 * time.Second), Start: base,
+		Attrs: attrs, Histogram: second,
+	}}); err != nil {
+		t.Fatalf("second export: %v", err)
+	}
+
+	h1 := histogramOf(t, fc.metrics[0], "http.server.request.duration")
+	if got := h1.AggregationTemporality; got != metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE {
+		t.Fatalf("temporality = %v, want cumulative", got)
+	}
+	h2 := histogramOf(t, fc.metrics[1], "http.server.request.duration")
+	if got := h2.AggregationTemporality; got != metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE {
+		t.Fatalf("second temporality = %v, want cumulative", got)
+	}
+
+	dp1, dp2 := h1.DataPoints[0], h2.DataPoints[0]
+	if dp1.Count != 1 || dp2.Count != 4 {
+		t.Fatalf("counts = %d then %d, want 1 then 4", dp1.Count, dp2.Count)
+	}
+	if dp2.Sum == nil || *dp2.Sum < 10.5 {
+		t.Fatalf("cumulative sum = %v, want at least 10.55", dp2.Sum)
+	}
+	// The start time is fixed at the beginning of the series: a cumulative point
+	// without a stable start is a rate with no denominator.
+	if dp1.StartTimeUnixNano != dp2.StartTimeUnixNano {
+		t.Fatalf("start moved from %d to %d", dp1.StartTimeUnixNano, dp2.StartTimeUnixNano)
+	}
+	if dp1.StartTimeUnixNano >= dp1.TimeUnixNano {
+		t.Fatalf("start %d is not before the first sample %d", dp1.StartTimeUnixNano, dp1.TimeUnixNano)
+	}
+	// Buckets are cumulative too: the >10 bucket gains the two 5s in scrape two.
+	var total1, total2 uint64
+	for _, n := range dp1.BucketCounts {
+		total1 += n
+	}
+	for _, n := range dp2.BucketCounts {
+		total2 += n
+	}
+	if total1 != 1 || total2 != 4 {
+		t.Fatalf("bucket totals = %d then %d, want 1 then 4", total1, total2)
+	}
+	for i := range dp1.BucketCounts {
+		if dp2.BucketCounts[i] < dp1.BucketCounts[i] {
+			t.Fatalf("bucket %d went backwards: %v -> %v", i, dp1.BucketCounts, dp2.BucketCounts)
+		}
+	}
+}
+
+// TestNoHistogramIsExportedAsDelta walks every metric family the simulation can
+// produce. Prometheus accepts a delta histogram from no one, so a single delta
+// would break the whole batch it arrives in.
+func TestNoHistogramIsExportedAsDelta(t *testing.T) {
+	fc, addr := startCollector(t)
+	c := newClient(t, addr)
+
+	now := time.Date(2024, 12, 4, 15, 0, 0, 0, time.UTC)
+	var batch []emit.Metric
+	for _, f := range model.Families() {
+		if f.Instrument != model.Histogram {
+			continue
+		}
+		h := emit.NewHistogram(f.Buckets)
+		h.Observe(f.Buckets[0] / 2)
+		batch = append(batch, emit.Metric{
+			Service: f.Service, Name: f.Name, Unit: f.Unit, Instrument: f.Instrument,
+			Time: now, Start: now.Add(-15 * time.Second), Attrs: map[string]string{"probe": "1"}, Histogram: h,
+		})
+	}
+	if len(batch) == 0 {
+		t.Fatal("the family registry defines no histograms")
+	}
+	if err := c.Metrics(context.Background(), batch); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	seen := 0
+	for _, req := range fc.metrics {
+		for _, rm := range req.ResourceMetrics {
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					h := m.GetHistogram()
+					if h == nil {
+						continue
+					}
+					seen++
+					if h.AggregationTemporality != metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE {
+						t.Fatalf("%s exported as %v", m.Name, h.AggregationTemporality)
+					}
+					for _, dp := range h.DataPoints {
+						if dp.StartTimeUnixNano == 0 {
+							t.Fatalf("%s: cumulative point without a start time", m.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no histogram reached the collector")
+	}
+}
+
 func TestLogsAndSpans(t *testing.T) {
 	fc, addr := startCollector(t)
 	c := newClient(t, addr)

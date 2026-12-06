@@ -77,6 +77,11 @@ type Client struct {
 	active       exporter
 	httpFallback bool
 
+	// hist accumulates histogram series between exports, because Prometheus
+	// rejects delta histograms.
+	histMu sync.Mutex
+	hist   map[string]*histogramState
+
 	SentMetrics atomic.Int64
 	SentLogs    atomic.Int64
 	SentSpans   atomic.Int64
@@ -130,7 +135,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 func (c *Client) Metrics(ctx context.Context, batch []emit.Metric) error {
 	for len(batch) > 0 {
 		n := min(len(batch), maxMetricsPerRequest)
-		req := buildMetrics(c.resources, batch[:n])
+		req := c.buildMetrics(batch[:n])
 		if err := c.do(ctx, func(ex exporter) error { return ex.metrics(ctx, req) }); err != nil {
 			c.Failed.Add(1)
 			return c.classify("metrics", err)
@@ -281,7 +286,29 @@ func resourceOf(resources map[string]*resourcepb.Resource, service string) *reso
 	return &resourcepb.Resource{Attributes: []*commonpb.KeyValue{kv("service.name", service)}}
 }
 
-func buildMetrics(resources map[string]*resourcepb.Resource, batch []emit.Metric) *colmetricpb.ExportMetricsServiceRequest {
+// histogramState accumulates one histogram series across exports.
+//
+// Prometheus only accepts cumulative histograms over OTLP: a delta histogram is
+// rejected outright with "invalid temporality and type combination". The engine
+// produces one histogram per scrape, which is the natural shape for a simulator,
+// so the conversion belongs here - it is the same job an SDK's exporter does.
+type histogramState struct {
+	bounds []float64
+	counts []uint64
+	count  uint64
+	sum    float64
+	start  time.Time
+}
+
+// buildMetrics converts one batch into a request. Histograms are accumulated
+// per series and exported as cumulative, so a data point always carries the
+// whole story of that series up to its own timestamp.
+func (c *Client) buildMetrics(batch []emit.Metric) *colmetricpb.ExportMetricsServiceRequest {
+	// The accumulation happens once per batch, before any transport attempt, so
+	// an OTLP/HTTP fallback that replays the request cannot double count.
+	c.histMu.Lock()
+	defer c.histMu.Unlock()
+
 	grouped := map[string]map[string]*metricspb.Metric{} // service -> series key -> metric
 	order := map[string][]string{}
 	for _, m := range batch {
@@ -297,7 +324,18 @@ func buildMetrics(resources map[string]*resourcepb.Resource, batch []emit.Metric
 			bySeries[key] = mt
 			order[m.Service] = append(order[m.Service], key)
 		}
-		addDataPoint(mt, m)
+		point := c.dataPoint(m)
+		if point == nil {
+			continue
+		}
+		switch data := mt.Data.(type) {
+		case *metricspb.Metric_Sum:
+			data.Sum.DataPoints = append(data.Sum.DataPoints, point.(*metricspb.NumberDataPoint))
+		case *metricspb.Metric_Gauge:
+			data.Gauge.DataPoints = append(data.Gauge.DataPoints, point.(*metricspb.NumberDataPoint))
+		case *metricspb.Metric_Histogram:
+			data.Histogram.DataPoints = append(data.Histogram.DataPoints, point.(*metricspb.HistogramDataPoint))
+		}
 	}
 
 	req := &colmetricpb.ExportMetricsServiceRequest{}
@@ -312,7 +350,7 @@ func buildMetrics(resources map[string]*resourcepb.Resource, batch []emit.Metric
 			sm.Metrics = append(sm.Metrics, grouped[svc][key])
 		}
 		req.ResourceMetrics = append(req.ResourceMetrics, &metricspb.ResourceMetrics{
-			Resource:     resourceOf(resources, svc),
+			Resource:     resourceOf(c.resources, svc),
 			ScopeMetrics: []*metricspb.ScopeMetrics{sm},
 		})
 	}
@@ -328,8 +366,10 @@ func newProtoMetric(m emit.Metric) *metricspb.Metric {
 			IsMonotonic:            true,
 		}}
 	case model.Histogram:
+		// Cumulative, because that is the only temporality Prometheus accepts
+		// for histograms. The counts below are accumulated in dataPoint.
 		out.Data = &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{
-			AggregationTemporality: metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
+			AggregationTemporality: metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE,
 		}}
 	default:
 		out.Data = &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{}}
@@ -337,36 +377,82 @@ func newProtoMetric(m emit.Metric) *metricspb.Metric {
 	return out
 }
 
-func addDataPoint(mt *metricspb.Metric, m emit.Metric) {
+// dataPoint renders one data point of the instrument the batch entry belongs to.
+func (c *Client) dataPoint(m emit.Metric) any {
 	attrs := attrSet(m.Attrs)
-	switch data := mt.Data.(type) {
-	case *metricspb.Metric_Sum:
-		data.Sum.DataPoints = append(data.Sum.DataPoints, &metricspb.NumberDataPoint{
+	switch m.Instrument {
+	case model.Counter:
+		return &metricspb.NumberDataPoint{
 			Attributes:        attrs,
 			StartTimeUnixNano: uint64(m.Start.UnixNano()),
 			TimeUnixNano:      uint64(m.Time.UnixNano()),
 			Value:             &metricspb.NumberDataPoint_AsDouble{AsDouble: m.Value},
-		})
-	case *metricspb.Metric_Gauge:
-		data.Gauge.DataPoints = append(data.Gauge.DataPoints, &metricspb.NumberDataPoint{
+		}
+	case model.Histogram:
+		return c.histogramPoint(m, attrs)
+	default:
+		return &metricspb.NumberDataPoint{
 			Attributes:   attrs,
 			TimeUnixNano: uint64(m.Time.UnixNano()),
 			Value:        &metricspb.NumberDataPoint_AsDouble{AsDouble: m.Value},
-		})
-	case *metricspb.Metric_Histogram:
-		if m.Histogram == nil {
-			return
 		}
-		data.Histogram.DataPoints = append(data.Histogram.DataPoints, &metricspb.HistogramDataPoint{
-			Attributes:        attrs,
-			StartTimeUnixNano: uint64(m.Start.UnixNano()),
-			TimeUnixNano:      uint64(m.Time.UnixNano()),
-			Count:             m.Histogram.Count,
-			Sum:               ptr(m.Histogram.Sum),
-			ExplicitBounds:    m.Histogram.Bounds,
-			BucketCounts:      m.Histogram.Counts,
-		})
 	}
+}
+
+// histogramPoint folds one scrape into the series' running total and returns a
+// cumulative data point. The counts are copied, because the next scrape mutates
+// the state behind it.
+func (c *Client) histogramPoint(m emit.Metric, attrs []*commonpb.KeyValue) *metricspb.HistogramDataPoint {
+	if m.Histogram == nil {
+		return nil
+	}
+	if c.hist == nil {
+		c.hist = map[string]*histogramState{}
+	}
+	key := m.Service + "\x00" + m.Name + "\x00" + attrKey(m.Attrs)
+	st, ok := c.hist[key]
+	if !ok || !sameBounds(st.bounds, m.Histogram.Bounds) {
+		// A new series, or one whose bucket layout changed: both mean the old
+		// cumulative state cannot be continued.
+		st = &histogramState{
+			bounds: append([]float64(nil), m.Histogram.Bounds...),
+			counts: make([]uint64, len(m.Histogram.Bounds)+1),
+			start:  m.Start,
+		}
+		if st.start.IsZero() || !st.start.Before(m.Time) {
+			st.start = m.Time
+		}
+		c.hist[key] = st
+	}
+	for i, n := range m.Histogram.Counts {
+		if i < len(st.counts) {
+			st.counts[i] += n
+		}
+	}
+	st.count += m.Histogram.Count
+	st.sum += m.Histogram.Sum
+
+	return &metricspb.HistogramDataPoint{
+		Attributes:        attrs,
+		StartTimeUnixNano: uint64(st.start.UnixNano()),
+		TimeUnixNano:      uint64(m.Time.UnixNano()),
+		Count:             st.count,
+		Sum:               ptr(st.sum),
+		ExplicitBounds:    append([]float64(nil), st.bounds...),
+		BucketCounts:      append([]uint64(nil), st.counts...),
+	}
+}
+
+func sameBounds(a, b []float64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *collogspb.ExportLogsServiceRequest {

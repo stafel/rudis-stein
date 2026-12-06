@@ -332,6 +332,25 @@ spans at all**, so nothing in a trace view shows a retry, a `550` or a full
 spool; the campaign job emits exactly **one** trace for 12 400 recipients, and
 that trace is green.
 
+### 7.1 What the backend actually receives
+
+The engine emits one histogram per scrape, which is the natural shape for a
+simulator, but **Prometheus only accepts cumulative histograms**: a delta
+histogram is refused with `invalid temporality and type combination` and takes
+the whole batch down with it. The conversion therefore lives in the OTLP client
+(`histogramPoint`), which folds each series into a running bucket total and
+re-exports it as `AGGREGATION_TEMPORALITY_CUMULATIVE` with the series' first
+timestamp as its start. Two consequences worth knowing:
+
+- the counters were already cumulative, so every metric family now has a stable
+  start time and accumulates for the life of the run;
+- units become part of the Prometheus name (`…_duration_seconds`), histograms
+  grow `_bucket`/`_count`/`_sum`, and monotonic counters grow `_total`. Metric
+  units are chosen with that in mind: `shop.revenue.total` has *no* unit, so it
+  lands as `shop_revenue_total{currency="CHF"}` rather than
+  `shop_revenue_CHF_total`.
+
+
 Why the mail server is untraced, and what is traced instead: Postfix and Dovecot
 have no OpenTelemetry instrumentation, and inventing spans for them would remove
 the correlation gap the incident is built on. The shop's side of the same
@@ -487,6 +506,7 @@ Containerfile
 | Risk | Handling |
 |---|---|
 | Prometheus rejects backdated samples in instant mode | compressed window (§5.2), chronological writes, `plan` warns when `--window ≥ 2h` |
+| Prometheus rejects the whole batch over a temporality mistake | histograms are accumulated in the client and exported cumulative (§7.1); a test walks every histogram family |
 | A live run looks backdated because the backend shows UTC and the CLI shows local time | the run header prints the first sample in both zones; §5.2 documents the two other reasons (leftover window data, `--anchor historical`) |
 | A live run emits records timestamped ahead of the wall clock | every event timestamp is clamped to the tick instant (§5.2); producer spans are the documented exception |
 | Collector overwhelmed on instant load, samples dropped silently | bounded in-flight batches, `Export` errors surface as a non-zero exit and a `/status` counter; `--speed max` prints points/s |

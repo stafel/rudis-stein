@@ -14,7 +14,10 @@ without a query is an opinion.
 
 Tip: the shop speaks OTel semantic conventions (`http.server.request.duration`),
 the mail server speaks Postfix/Dovecot names (`postfix.qmgr.spool_used_bytes`).
-In Prometheus, dots become underscores.
+Prometheus rewrites both: dots become underscores, the unit becomes a suffix
+(`…_duration` + `s` → `…_duration_seconds`), histograms grow `_bucket`, `_count`
+and `_sum`, and counters grow `_total`
+(`http.server.request.count` → `http_server_request_count_total`).
 
 ---
 

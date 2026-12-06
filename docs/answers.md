@@ -10,6 +10,14 @@ Timestamps depend on your run: with `--anchor now` the story ends at the moment
 you loaded it. Use *relative* positions (durations between events), not absolute
 clock times, when discussing with students.
 
+Prometheus renames everything it receives over OTLP: dots become underscores, the
+OTLP unit is appended (`http.server.request.duration` in seconds →
+`http_server_request_duration_seconds`), histograms gain `_bucket`, `_count` and
+`_sum`, and monotonic counters gain `_total`
+(`http.server.request.count` → `http_server_request_count_total`). The queries
+below use the Prometheus names; the OTel names appear in prose. All histograms
+arrive **cumulative**, so `rate(..._bucket[5m])` is the right way to read them.
+
 ---
 
 ## 1. When did mail delivery start failing?
@@ -106,7 +114,7 @@ the same deferred queue re-blocks the spool. The deferred counter never dropped.
 
 ```promql
 postfix_qmgr_messages_deferred           # unchanged across the restart
-dovecot_imap_command_duration            # p95 drops, then climbs again
+histogram_quantile(0.95, sum by (le) (rate(dovecot_imap_command_duration_seconds_bucket[5m])))
 ```
 
 **Trap.** `increase()` over a window that spans the restart looks like recovery.
@@ -132,7 +140,7 @@ of disabling a feature flag:
 Impact:
 
 ```promql
-sum by (http_response_status_code) (rate(http_server_request_count[1m]))
+sum by (http_response_status_code) (rate(http_server_request_count_total[1m]))
 shop_orders_completed_total
 ```
 
@@ -286,8 +294,8 @@ Good answers cluster around:
    ```
 4. **5xx ratio** — the one that would have saved six hours.
    ```promql
-   sum(rate(http_server_request_count{http_response_status_code=~"5.."}[5m]))
-     / sum(rate(http_server_request_count[5m])) > 0.05
+   sum(rate(http_server_request_count_total{http_response_status_code=~"5.."}[5m]))
+     / sum(rate(http_server_request_count_total[5m])) > 0.05
    ```
 
 Ask for the measured noise level: baseline 5xx is ~0.2 % of requests, so 5 % is a
@@ -333,7 +341,7 @@ outgoing mail, and the newsletter is only the loudest part of it:
 
 ```promql
 sum by (messaging_email_kind, smtp_outcome) (rate(messaging_client_messages_sent_total[5m]))
-histogram_quantile(0.9, sum by (le) (rate(messaging_client_send_duration_bucket[5m])))
+histogram_quantile(0.9, sum by (le) (rate(messaging_client_send_duration_seconds_bucket[5m])))
 ```
 
 Healthy traffic is flat: `order_confirmation{outcome="accepted"}` ≈ 1/min from the
@@ -421,7 +429,7 @@ as `delay=`). Suggest deriving it from log timestamps, or asking for a
 **C. Fastest distinguishing metric.** `smtp_delivery_attempts_total{code="550"}`
 exists in every rejecting variant and is absent in `clean-run`; then check
 `deferred` growth (present in `bounce-storm` but draining) and finally
-`http_server_request_count{http_response_status_code="500"}` (only in
+`http_server_request_count_total{http_response_status_code="500"}` (only in
 `db_delete_where` variants).
 
 **D. Window size.** With `--window 90m` nothing changes in *content* — the same

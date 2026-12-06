@@ -156,9 +156,12 @@ func Families() []Family {
 			Doc: "business KPI, drops to zero at the outage",
 		},
 		{
+			// No unit on purpose: the OTLP unit is appended to the Prometheus
+			// name, and "CHF" would turn it into shop_revenue_CHF_total. The
+			// currency belongs in the label, where it can be selected.
 			Name: "shop.revenue.total", Service: ServiceCheckout, Instrument: Counter,
-			Unit: "CHF", Cardinality: 2,
-			Doc: "business KPI in CHF",
+			Unit: "", Cardinality: 2,
+			Doc: "business KPI, currency in the label",
 		},
 		{
 			Name: "shop.cart.abandoned", Service: ServiceCart, Instrument: Counter,
