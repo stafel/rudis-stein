@@ -296,7 +296,7 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | Spool | `postfix.qmgr.spool_used_bytes`, `spool_max_bytes` | crosses 100% ⇒ `ENOSPC` logs |
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `imap.login.failures` | latency cliff Monday |
 | Host | `node_filesystem_avail_bytes`, `node_cpu`, `process_open_fds` | the disk-full story at the OS level |
-| Traces | HTTP server span → client span (SMTP) → internal; batch job span for the campaign | one trace carries `newsletter.recipients=12400`, `newsletter.mode=to` |
+| Traces | HTTP server span → client span → DB span; `newsletter-worker` batch job span with `mail-relay` SMTP client spans under it; `delivery` pipeline traces (successful deploy, failed rebuild, failed rollback) | one trace carries `newsletter.recipients=12400` and `newsletter.mode`; every submission is `OK` because the MTA answered 250, so the trace proves the messages left and never arrived |
 | Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output | logs explain what metrics only hint at |
 
 Log text is written as the system would write it, not as the postmortem would:
@@ -315,9 +315,28 @@ data from real data is a lab requirement rather than a hint.
 
 Intentional asymmetries, each one an exercise: MTA logs have no `trace_id` and
 no OTel resource attributes (so a trace-based jump to logs fails); MTA metric
-names use dots where Postfix uses underscores; mailbox delivery spans do not
-exist at all (untraced legacy system); the campaign job emits exactly **one**
-trace for 12 400 recipients.
+names use dots where Postfix uses underscores; the MTA and Dovecot emit **no
+spans at all**, so nothing in a trace view shows a retry, a `550` or a full
+spool; the campaign job emits exactly **one** trace for 12 400 recipients, and
+that trace is green.
+
+Why the mail server is untraced, and what is traced instead: Postfix and Dovecot
+have no OpenTelemetry instrumentation, and inventing spans for them would remove
+the correlation gap the incident is built on. The shop's side of the same
+transaction is instrumented, because an application does trace its own SMTP
+call:
+
+| Span | Service | What it shows |
+|---|---|---|
+| `newsletter campaign` (producer) | `newsletter-worker` | the batch job, `newsletter.recipients=12400`, `newsletter.mode`, message size; it stays open as long as the worker is handing messages over |
+| `SMTP submit` (client) | `mail-relay` | one submission per message (sampled at `span_sampling`), parented to the job, **status OK** — the MTA answered 250; `email.queue_id` matches the `queued as` line in the MTA log |
+| `newsletter test send` | `newsletter-worker` | the developer's own test message, one recipient |
+| `pipeline #1184` + stage jobs | `delivery` | build, push, roll out — all green |
+| `pipeline #1189`, `#1190` | `delivery` | the failed rebuild from the old tag and the failed rollback, both `Error` with the tool's message |
+
+The lesson is the gap between the two: traces say the shop submitted everything
+successfully, metrics say the queue never drains, and only the MTA log — with no
+trace id — says why.
 
 ---
 
@@ -454,6 +473,7 @@ Containerfile
 | Variant drift making the answer key wrong | variants are restricted to fault axes, validated against the schema |
 | Story leaks its own answers (e.g. a log saying "queue is full because of retries") | MTA logs stay terse and vendor-like; no explanatory lines, no `data.loss.window`, no simulator build stamp; the shop reports numbers, the pipeline reports failed jobs |
 | A log stream that starts at the first fault | the MTA emits everyday traffic (`smtpd`, `local`, `dovecot`) in every active phase, so the incident has a baseline; the campaign only leaves the worker once the `campaign` phase starts |
+| Traces that look healthy while everything is broken | the campaign job and every submission span are green by design; the answer key points at the contradiction instead of hiding it |
 
 ---
 

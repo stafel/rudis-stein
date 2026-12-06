@@ -167,15 +167,39 @@ trace carries `pq: syntax error at or near "WHERE"` as a log line with a
 `trace_id`, so Tempo → Loki works for the panic.
 
 Does not work: the *audit* line (the actual executed statement) is on
-`postgres` with no trace id, and the campaign retry spans on `mail01` are
-orphans — no parent, no trace link, because the MTA is not instrumented.
+`postgres` with no trace id, and the whole mail failure is invisible in trace
+data. `mail01` has no spans at all — Postfix and Dovecot are not instrumented —
+so the retries, the `550` replies and the full spool exist only in the MTA log,
+which carries no `trace_id`.
+
+What the trace view *does* offer for the mail path is the shop's side:
 
 ```traceql
-{ resource.service.name = "shop-web" && status = error }
+{ resource.service.name = "newsletter-worker" }        # the one campaign job span
+{ resource.service.name = "mail-relay" }               # SMTP submit, status OK
+{ resource.service.name = "delivery" }                 # CI pipelines, incl. the failures
+```
+
+Two things to draw out with the students:
+
+- every `SMTP submit` span is green, because the MTA accepted the message with
+  `250`; success at submission is not delivery,
+- the span carries `email.queue_id`, so a submission *can* be matched to the
+  matching `queued as` line by hand — that is the correlation the trace id would
+  normally give for free.
+
+```traceql
+{ resource.service.name = "mail-relay" && span.email.queue_id = "3FA4AD7EEC" }
+```
+
+```logql
+{service_name="mail01"} |= "3FA4AD7EEC"
 ```
 
 **Discussion.** What would you need to close the gap? Correlating the DB audit
-log to the connection/session, and a `trace_id` in the MTA log format.
+log to the connection/session, and a `trace_id` in the MTA log format — which
+would mean instrumenting the MTA, or at least propagating the submission's trace
+context through the queue.
 
 ---
 
@@ -274,6 +298,10 @@ Expected answers:
 
 - `mail01` logs have **no trace ids** and no OTel resource attributes; log and
   trace views cannot be joined. Only `service_name` is available.
+- The MTA emits **no spans at all**. A trace view shows a successful campaign
+  job and thousands of green `SMTP submit` spans while the queue never drains —
+  a green trace next to a failing system is the most misleading signal in the
+  dataset.
 - Mailbox access is **untraced** — there is no span for IMAP, only a latency
   histogram.
 - Two metric vocabularies (`http.server.*` vs `postfix.*`) force two mental

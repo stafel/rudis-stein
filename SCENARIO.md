@@ -16,8 +16,8 @@ security report — are German. Students must handle both.
 | Element | Value |
 |---|---|
 | Company / shop | Rüdis Auto AG, `www.rudisauto.ch` (shop), `shop-api` behind it |
-| Mail infra | `mail01.rudisauto.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced** |
-| Shop SMTP path | `mail-relay` (the app's SMTP client wrapper) → `mail01` |
+| Mail infra | `mail01.rudisauto.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced**: no spans, only metrics and log lines without `trace_id` |
+| Shop SMTP path | `mail-relay` (the app's instrumented SMTP client wrapper) → `mail01`; the submissions are traced, the deliveries are not |
 | Newsletter | feature "Kunden-Newsletter", `newsletter-worker` batch job, deployed Friday evening as `v1.4.0` |
 | Recipients | **12 400** verified customers, 6 external domains + own domain |
 | Message | single message, **3.1 MB** (inline images), all recipients in `To:` (in the default preset) |
@@ -124,9 +124,9 @@ Format: **metrics** / **traces** / **logs**. `▲` = rising, `▼` = falling,
 | Phase | Metrics | Traces | Logs |
 |---|---|---|---|
 | `pre-deploy` | `http.server.request.duration` p95 ≈ 120 ms `=`; orders ≈ 1/min; queue ≈ 0 for `postfix.qmgr.messages`; spool 12 % `=` | browse → cart → checkout traces, all OK | access logs, occasional `INFO`; `mail01` everyday traffic (`postfix/smtpd` accept, `postfix/local … status=sent`, `dovecot … Logged out`) — the baseline every later anomaly is compared with |
-| `deploy` | new series appear: `newsletter.job.duration`, `newsletter.recipients`; deploy counter +1 | `delivery.pipeline` span (build, deploy); test-send SMTP client span, 1 recipient | pipeline trace `[job:build]`, `[job:push]`, `[job:deploy] … rolled out`, `job:cleanup artifacts expire_in=1 week, registry retention=30d`, then `Test send to self: OK (1 recipient in 4.2s)` |
-| `campaign` | `newsletter.recipients{outcome=sent}` → 12 400 ▲; queue rises until the spool caps it at ~6 600; spool 12 % → 100 % ▲; `smtp.delivery.attempts_total{code="250"}` follows deliveries | **one** campaign span with `newsletter.recipients=12400`; ~66 k sampled request traces from background traffic | one `queued as` line per recipient with `to=<kunde.…@domain>`, **one 421 KB `To:` header** in the default variant |
-| `spam-loop` | `attempts_total{class="permanent",code="550"}` ▲ to ~45 000 by the end; `result_total{outcome="delivered"}` flat for `gmx.ch`/`bluewin.ch`; deferred queue → ~6 600; spool → 100 % | retry attempts appear as **separate** short client spans (no parent campaign span — correlation is gone) | `550 5.7.1 SPAM filter has blocked this source IP`, then `status=deferred (host gmx.ch said: 550 …)`; no explanation, no trace ids |
+| `deploy` | new series appear: `newsletter.job.duration`, `newsletter.recipients`; deploy counter +1 | `delivery` pipeline trace (`pipeline #1184` with `build image`, `push image`, `roll out` children, all OK); `newsletter test send` span with one `SMTP submit` child | pipeline trace `[job:build]`, `[job:push]`, `[job:deploy] … rolled out`, `job:cleanup artifacts expire_in=1 week, registry retention=30d`, then `Test send to self: OK (1 recipient in 4.2s)` |
+| `campaign` | `newsletter.recipients{outcome=sent}` → 12 400 ▲; queue rises until the spool caps it at ~6 600; spool 12 % → 100 % ▲; `smtp.delivery.attempts_total{code="250"}` follows deliveries | **one** `newsletter campaign` job span with `newsletter.recipients=12400` and `newsletter.mode`, and the sampled `SMTP submit` client spans under it — all `OK`; ~66 k sampled request traces from background traffic | one `queued as` line per recipient with `to=<kunde.…@domain>`, **one 421 KB `To:` header** in the default variant |
+| `spam-loop` | `attempts_total{class="permanent",code="550"}` ▲ to ~45 000 by the end; `result_total{outcome="delivered"}` flat for `gmx.ch`/`bluewin.ch`; deferred queue → ~6 600; spool → 100 % | nothing new: the retries happen inside `mail01`, which emits **no spans**, and the campaign job span closes once the worker is blocked | `550 5.7.1 SPAM filter has blocked this source IP`, then `status=deferred (host gmx.ch said: 550 …)`; no explanation, no trace ids |
 | `gap-weekend` (idle) | no samples — **staleness gap**; last value still queryable | no spans | no logs from shop; a single `postfix` line at resume shows the damage |
 | `imap-degradation` | `dovecot.imap.command.duration{command="FETCH"}` p95 180 ms → 4.2 s ▲; `imap.login.failures` ▲; `node_filesystem_avail_bytes` ↓ toward 0; `special mailbox new mail = 0` since Sat | IMAP is **untraced** — no spans, only metrics + logs | `writing message: No space left on device`, `New ticket #… created: E-Mail-Client reagiert nicht`, `Postfach empfängt seit Samstag keine neuen Mails` (a trickle of tickets, not a flood) |
 | `gap-monday` (idle) | gap | — | — |
@@ -134,8 +134,8 @@ Format: **metrics** / **traces** / **logs**. `▲` = rising, `▼` = falling,
 | `mta-restart` | `dovecot.imap.command.duration` p95 back to baseline for ~4 story-minutes, `node_filesystem_avail_bytes` briefly above 0, then everything re-blocks; **`messages_deferred` never drops** | none | `restart requested by operator`, `queue re-read`, then the same `550` lines again |
 | `db-command` | `http.server.request.count{status=500}` 0 → 100 % ▲ in <1 m; `shop.orders.completed` → 0; `db.client.connections.usage{state="used"}` → max | first failing traces: `shop-web` 500 with `shop-api` child `pq: syntax error`; then no traces at all for some routes (process dead) | developer command line (audit log), `FATAL: terminating connection due to administrator command`, panic stack traces, `502` at the edge |
 | `outage-unnoticed` | 100 % 5xx `=`; orders 0; **no ticket metric** | all failing | access logs 500s, repeated panics, **no business logs** |
-| `outage-noticed` | ticket rate ▲ sharply; burn rate alarm fires; `delivery` job failures ▲ | failed pipeline spans | `New ticket #… created: Onlineshop nicht erreichbar`, on-call page, `[job:rebuild] … fatal: ambiguous argument 'v1.3.9'` + `ERROR: job failed: exit status 128` |
-| `artifact-rescue` | deploy attempts 0 successes; `delivery.build.failures` ▲ | failing CI spans | `[job:rollback] … MANIFEST_UNKNOWN: manifest unknown`, `ERROR: job failed: exit status 1` |
+| `outage-noticed` | ticket rate ▲ sharply; burn rate alarm fires; `delivery` job failures ▲ | `pipeline #1189` trace: `rebuild from tag` child fails, root `Error` | `New ticket #… created: Onlineshop nicht erreichbar`, on-call page, `[job:rebuild] … fatal: ambiguous argument 'v1.3.9'` + `ERROR: job failed: exit status 128` |
+| `artifact-rescue` | deploy attempts 0 successes; `delivery.build.failures` ▲ | `pipeline #1190` trace: `pull old image` child fails with `MANIFEST_UNKNOWN`, root `Error` | `[job:rollback] … MANIFEST_UNKNOWN: manifest unknown`, `ERROR: job failed: exit status 1` |
 | `restore` | 5xx → 0 in one step at the restore point; queue empty; spool ~12 % | healthy traces resume with a new `service.version` | `Restore from backup 2024-11-29 (Friday) started/finished`, `Stundenbericht: 0 Bestellungen, 0.00 CHF Umsatz`, then `order-sync: local_seq=… erp_seq=… divergence=…` (WARN) |
 | `recovery-tail` | orders resume but `shop.orders.completed` shows a **counter reset**; revenue gap | healthy | `order-sync … divergence` shrinks only by new orders, `Stundenbericht` returns to ~66 orders/hour, postmortem meeting invite |
 
@@ -180,6 +180,7 @@ timestamps, trace IDs and queries is `docs/answers.md`.
 | Two metric vocabularies | `postfix.*`/`dovecot.*` vs `http.server.*` | no single query answers "is mail healthy" |
 | Untraced mailbox delivery | entire `mail01` | you cannot trace a mailbox; you must infer from metrics + logs |
 | Correlated-looking but unrelated 500s | `db-command` → panic | the *cause* is in an audit log, not in a span |
+| A green trace for a broken system | `newsletter campaign` + `SMTP submit` spans | every submission is `OK` (the MTA said `250`); only logs and metrics tell the truth |
 | Silent restart | `mta-restart` | `increase()` over the gap looks like recovery, `rate()` hides it |
 | Idle gaps | all `idle` phases | naive `avg_over_time` over the whole window is misleading |
 | One trace for 12 400 sends | `campaign` | trace volume ≠ user impact |

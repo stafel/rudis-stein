@@ -179,6 +179,44 @@ func (w *World) At(story time.Duration) Snapshot {
 // StoryEnd is the story length the world covers.
 func (w *World) StoryEnd() time.Duration { return w.storyEnd }
 
+// campaignDoneAt is the story instant at which the last newsletter message was
+// handed to the MTA, or -1 when the campaign never finished (the spool filling
+// up blocks the worker, which is exactly what happens in the incident). It
+// bounds the batch job span the newsletter worker reports.
+func (w *World) campaignDoneAt() time.Duration {
+	if w.campaignStart < 0 {
+		return -1
+	}
+	for i := int(w.campaignStart / worldStep); i < len(w.samples); i++ {
+		if w.samples[i].Recipients[recipPending] <= 0 {
+			return time.Duration(i) * worldStep
+		}
+	}
+	return -1
+}
+
+// lastSubmitAt is the story instant of the last message the worker handed to
+// the MTA, or -1 before the campaign starts. In the incident the worker keeps
+// submitting past the campaign phase until the spool blocks it, so this is what
+// the batch job span has to cover: a job that ends while its own children are
+// still starting would be an instrumentation bug, not a signal.
+func (w *World) lastSubmitAt() time.Duration {
+	if w.campaignStart < 0 {
+		return -1
+	}
+	first := int(w.campaignStart / worldStep)
+	last := -1
+	for i := first + 1; i < len(w.samples); i++ {
+		if w.samples[i].Sends > w.samples[i-1].Sends {
+			last = i
+		}
+	}
+	if last < 0 {
+		return -1
+	}
+	return time.Duration(last) * worldStep
+}
+
 // Facts exposes the story constants.
 func (w *World) Facts() Facts { return w.facts }
 
@@ -487,6 +525,16 @@ func (w *World) phaseStart(id string) time.Duration {
 	for _, seg := range w.tl.Segments {
 		if seg.Phase.ID == id {
 			return seg.Start
+		}
+	}
+	return -1
+}
+
+// phaseEnd returns the story offset at which the phase ends, or -1.
+func (w *World) phaseEnd(id string) time.Duration {
+	for _, seg := range w.tl.Segments {
+		if seg.Phase.ID == id {
+			return seg.End
 		}
 	}
 	return -1

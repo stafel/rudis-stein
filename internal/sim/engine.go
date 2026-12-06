@@ -93,6 +93,8 @@ type engine struct {
 	// orderPeak is the highest order counter seen so far: the last number the
 	// ERP was told about, which a restore cannot take back.
 	orderPeak float64
+	// campaign is the batch job trace the SMTP submissions hang off.
+	campaign *campaignTrace
 
 	// emittedTickets is how many ticket creation records have been written; the
 	// world counts them as a fraction, the log needs whole records.
@@ -206,6 +208,7 @@ func (e *engine) expandMinutes(storyEnd time.Duration, ev *tickEvents) {
 		}
 		ts := e.clock.Timestamp(at)
 
+		e.traceEvents(at, ts, cur, ev)
 		e.mailLogs(at, ts, cur, prev, ev)
 		e.ticketLogs(at, ts, cur, prev, ev)
 		e.checkoutLogs(at, ts, cur, report, hasReport, ev)
@@ -434,11 +437,13 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 		for i := 0; i < int(d) && i < int(400*e.logScale()); i++ {
 			seq := int(prev.Sends) + i
 			addr, domain := e.recipient(seq)
+			queueID := e.queueID(at, seq)
+			when := e.eventTime(at, worldStep, e.rng, "queue", int64(at/time.Minute), strconv.Itoa(i))
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, worldStep, e.rng, "queue", int64(at/time.Minute), strconv.Itoa(i)),
+				Service: m, Time: when,
 				Severity: "INFO",
 				Body: fmt.Sprintf("postfix/qmgr[2211]: %s: from=<%s> to=<%s> size=%d nrcpt=1 (queue active)",
-					e.queueID(at, seq), "newsletter@"+e.sc.Cast.ShopFQDN, addr, e.sc.Cast.MessageBytes),
+					queueID, "newsletter@"+e.sc.Cast.ShopFQDN, addr, e.sc.Cast.MessageBytes),
 				Attrs: emit.Attrs(
 					"queue", "active",
 					"mail.message_id", e.sc.Cast.NewsletterID,
@@ -460,6 +465,12 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 				ev.campaignDur[outcome] = ch
 			}
 			ch.Observe(dur)
+
+			// The shop's side of the same transaction: a sampled client span on
+			// the relay. It succeeds, because the MTA answered 250; the 550 that
+			// matters later comes from the remote domain, inside mail01, where
+			// there is nothing to trace.
+			e.submissionTrace(at, when, time.Duration(dur*float64(time.Second)), queueID, addr, seq, ev)
 		}
 	}
 

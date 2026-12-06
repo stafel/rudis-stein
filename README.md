@@ -22,7 +22,7 @@ make build
 | Signal | What is in it |
 |---|---|
 | Metrics | OTel semconv for the shop, Postfix/Dovecot-style names for the mail server, histograms with explicit buckets, business counters |
-| Traces | HTTP server → client → DB spans, one campaign span for 12 400 recipients, retries as orphaned spans |
+| Traces | HTTP server → client → DB spans on the shop; one campaign job span per run with the sampled SMTP submissions under it; CI pipeline traces including the failed rebuild and rollback. The MTA and the helpdesk are deliberately **untraced** |
 | Logs | access logs, panics, MTA deferrals and `550` replies, IMAP errors, German helpdesk tickets, CAB and audit lines |
 
 Everything is deterministic: the same seed and variant always produce the same

@@ -1,0 +1,258 @@
+package sim
+
+import (
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/rudisstein/shop-sim/internal/emit"
+	"github.com/rudisstein/shop-sim/internal/model"
+)
+
+// The traces of everything that is not the shop's HTTP path: the newsletter
+// batch job, the SMTP submissions it makes, and the CI pipeline.
+//
+// The mail server itself emits no spans. Postfix and Dovecot have no
+// OpenTelemetry instrumentation, and the absence is deliberate: the retries and
+// the 550 replies exist only in the MTA's own log, which carries no trace id.
+// What is traced is the shop's side of the transaction - the submission the
+// application made and the job that made it - which is enough to prove the
+// messages left the shop and never arrived, and not enough to see why.
+
+// campaignTrace links the batch job span to the submissions it produced.
+type campaignTrace struct {
+	traceID []byte
+	spanID  []byte
+	// end bounds the children: a submission cannot finish after the job that
+	// made it, and clamping is cheaper than guessing a padding that holds for
+	// every compression window.
+	end time.Time
+}
+
+// traceEvents writes the spans that belong to the current story minute.
+func (e *engine) traceEvents(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
+	switch cur.Phase {
+	case "deploy":
+		if at == e.world.phaseStart("deploy") {
+			e.pipelineTrace(at, ts, 1184, ev, []pipelineStep{
+				{stage: "build", name: "build image", ok: true},
+				{stage: "push", name: "push image", ok: true},
+				{stage: "deploy", name: "roll out", ok: true},
+			})
+			e.testSendTrace(at, ts, ev)
+		}
+	case "campaign":
+		if at == e.world.phaseStart("campaign") {
+			e.batchJobTrace(at, ts, cur, ev)
+		}
+	case "outage-noticed":
+		if at == e.world.phaseStart("outage-noticed") {
+			e.pipelineTrace(at, ts, 1189, ev, []pipelineStep{
+				{stage: "build", name: "rebuild from tag", ok: false,
+					msg: fmt.Sprintf("ambiguous argument '%s': unknown revision", e.sc.Cast.PreviousVersion)},
+			})
+		}
+	case "artifact-rescue":
+		if at == e.world.phaseStart("artifact-rescue") {
+			e.pipelineTrace(at, ts, 1190, ev, []pipelineStep{
+				{stage: "deploy", name: "pull old image", ok: false,
+					msg: fmt.Sprintf("MANIFEST_UNKNOWN: %s", e.sc.Cast.PreviousVersion)},
+			})
+		}
+	}
+}
+
+// batchJobTrace is the one span the whole campaign produces: the newsletter
+// worker's batch job, with the recipient count and the disclosure mode on it.
+// It ends when the last message has been handed over, or when the phase ends
+// with the worker still blocked (the spool is full), which is why its duration
+// is a useful signal in the incident.
+func (e *engine) batchJobTrace(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
+	traceID := e.rng.Bytes(16, "trace", "campaign", e.sc.Cast.NewsletterID)
+	spanID := e.rng.Bytes(8, "span", "campaign", e.sc.Cast.NewsletterID, "job")
+
+	end := ts.Add(e.storySpan(at, e.world.phaseEnd("campaign")-at))
+	if done := e.world.campaignDoneAt(); done >= 0 && done > at {
+		end = ts.Add(e.storySpan(at, done-at))
+	}
+	// The worker keeps handing messages over after the campaign phase ends, so
+	// the job span follows it to the last submission plus one transaction.
+	if last := e.world.lastSubmitAt(); last > at {
+		end = ts.Add(e.storySpan(at, last-at) + e.storySpan(at, time.Minute))
+	}
+	if end.Before(ts) {
+		end = ts
+	}
+
+	e.campaign = &campaignTrace{traceID: traceID, spanID: spanID, end: end}
+	ev.spans = append(ev.spans, emit.Span{
+		Service: model.ServiceNewsletter, Name: "newsletter campaign",
+		TraceID: traceID, SpanID: spanID, Kind: emit.KindProducer,
+		Start: ts, End: end, Status: emit.StatusOK,
+		Attrs: emit.Attrs(
+			"newsletter.id", e.sc.Cast.NewsletterID,
+			"newsletter.recipients", e.sc.Cast.Subscribers,
+			"newsletter.mode", e.res.Axes.RecipientDisclosure,
+			"messaging.message.body.size", e.sc.Cast.MessageBytes,
+			"service.version", e.sc.Cast.DeployVersion,
+		),
+	})
+}
+
+// testSendTrace is the developer's own test message: a worker span with the
+// SMTP submission as its child, exactly like the campaign, but for one
+// recipient.
+func (e *engine) testSendTrace(at time.Duration, ts time.Time, ev *tickEvents) {
+	traceID := e.rng.Bytes(16, "trace", "test-send", e.sc.Cast.DeployVersion)
+	jobID := e.rng.Bytes(8, "span", "test-send", "job")
+	submitID := e.rng.Bytes(8, "span", "test-send", "smtp")
+
+	span := e.storySpan(at, time.Minute)
+	ev.spans = append(ev.spans, emit.Span{
+		Service: model.ServiceNewsletter, Name: "newsletter test send",
+		TraceID: traceID, SpanID: jobID, Kind: emit.KindInternal,
+		Start: ts, End: ts.Add(span), Status: emit.StatusOK,
+		Attrs: emit.Attrs(
+			"newsletter.recipients", 1,
+			"messaging.message.body.size", e.sc.Cast.MessageBytes,
+			"service.version", e.sc.Cast.DeployVersion,
+		),
+	})
+	ev.spans = append(ev.spans, e.submissionSpan(ts.Add(span/4), span/2,
+		traceID, jobID, submitID, "",
+		fmt.Sprintf("kunde.%05d@%s", 0, e.ownDomain())))
+}
+
+// submissionTrace emits the relay's client span for one submitted message, at
+// the sampling rate the lab configures. When the batch job's span is not in the
+// window (a timeline clipped past the campaign) the submission becomes a root
+// span of its own: an orphan, which is what a trace store really holds when the
+// parent has been dropped.
+func (e *engine) submissionTrace(at time.Duration, when time.Time, story time.Duration,
+	queueID, recipient string, seq int, ev *tickEvents) {
+	if !e.rng.Chance(e.sc.Volume.SpanSampling, "submit", strconv.Itoa(seq)) {
+		return
+	}
+	traceID := e.rng.Bytes(16, "trace", "submit", strconv.Itoa(seq))
+	var parentID []byte
+	if e.campaign != nil {
+		traceID = e.campaign.traceID
+		parentID = e.campaign.spanID
+	}
+	spanID := e.rng.Bytes(8, "span", "submit", strconv.Itoa(seq))
+	span := e.submissionSpan(when, e.storySpan(at, story),
+		traceID, parentID, spanID, queueID, recipient)
+	if parentID != nil && span.End.After(e.campaign.end) {
+		span.End = e.campaign.end
+	}
+	if span.End.Before(span.Start) {
+		span.End = span.Start
+	}
+	ev.spans = append(ev.spans, span)
+}
+
+// submissionSpan is the relay's client span for one message handed to the MTA.
+// It reports success, because the MTA accepted the message with a 250 - the
+// failure happens later, inside a server that has no spans at all. The queue id
+// ties the span to the matching `queued as` line in the MTA log.
+func (e *engine) submissionSpan(start time.Time, dur time.Duration,
+	traceID, parentID, spanID []byte, queueID, recipient string) emit.Span {
+	attrs := emit.Attrs(
+		"messaging.system", "smtp",
+		"server.address", e.sc.Cast.MailHost,
+		"server.port", 587,
+		"mail.recipient.address", recipient,
+		"messaging.message.body.size", e.sc.Cast.MessageBytes,
+	)
+	if queueID != "" {
+		// The id comes from the MTA's 250 reply, so a span that carries one must
+		// have a matching log line; nothing else gets the attribute.
+		attrs = append(attrs, emit.Attr{Key: "email.queue_id", Val: queueID})
+	}
+	return emit.Span{
+		Service: model.ServiceMailRelay, Name: "SMTP submit",
+		TraceID: traceID, SpanID: spanID, ParentSpanID: parentID, Kind: emit.KindClient,
+		Start: start, End: start.Add(dur), Status: emit.StatusOK,
+		Attrs: attrs,
+	}
+}
+
+// pipelineStep is one job inside a pipeline trace.
+type pipelineStep struct {
+	stage string
+	name  string
+	ok    bool
+	msg   string
+}
+
+// pipelineTrace writes a CI pipeline as a root span with one child per job.
+// The children carry the stage, so a student can see which step failed without
+// reading the log, and the root carries the outcome.
+func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickEvents, steps []pipelineStep) {
+	traceID := e.rng.Bytes(16, "trace", "pipeline", fmt.Sprint(id))
+	rootID := e.rng.Bytes(8, "span", "pipeline", fmt.Sprint(id), "root")
+
+	// A pipeline is slower than its parts; each job gets a slice of it.
+	total := e.storySpan(at, 3*time.Minute)
+	if total <= 0 {
+		total = time.Millisecond
+	}
+	step := total / time.Duration(len(steps)+1)
+
+	status := emit.StatusOK
+	var msg string
+	for _, s := range steps {
+		if !s.ok {
+			status = emit.StatusError
+			msg = s.msg
+		}
+	}
+
+	ev.spans = append(ev.spans, emit.Span{
+		Service: model.ServiceDelivery, Name: fmt.Sprintf("pipeline #%d", id),
+		TraceID: traceID, SpanID: rootID, Kind: emit.KindInternal,
+		Start: ts, End: ts.Add(total), Status: status, StatusMsg: msg,
+		Attrs: emit.Attrs(
+			"delivery.pipeline", id,
+			"delivery.version", e.sc.Cast.DeployVersion,
+			"service.version", "2.4.1",
+		),
+	})
+	for i, s := range steps {
+		stepStatus := emit.StatusOK
+		if !s.ok {
+			stepStatus = emit.StatusError
+		}
+		ev.spans = append(ev.spans, emit.Span{
+			Service: model.ServiceDelivery, Name: s.name,
+			TraceID: traceID, SpanID: e.rng.Bytes(8, "span", "pipeline", fmt.Sprint(id), s.stage),
+			ParentSpanID: rootID, Kind: emit.KindInternal,
+			Start: ts.Add(time.Duration(i) * step), End: ts.Add(time.Duration(i+1) * step),
+			Status: stepStatus, StatusMsg: s.msg,
+			Attrs: emit.Attrs(
+				"delivery.stage", s.stage,
+				"delivery.pipeline", id,
+				"delivery.version", e.sc.Cast.DeployVersion,
+			),
+		})
+	}
+}
+
+// storySpan converts a story duration into wall time for the current mapping.
+func (e *engine) storySpan(at, story time.Duration) time.Duration {
+	if story <= 0 {
+		return 0
+	}
+	return e.in.Mapping.Offset(at+story) - e.in.Mapping.Offset(at)
+}
+
+// ownDomain is the mail domain of the shop itself, derived from the MTA host.
+func (e *engine) ownDomain() string {
+	host := e.sc.Cast.MailHost
+	for i := 0; i < len(host); i++ {
+		if host[i] == '.' {
+			return host[i+1:]
+		}
+	}
+	return host
+}
