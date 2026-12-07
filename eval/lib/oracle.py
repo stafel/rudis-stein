@@ -714,6 +714,24 @@ class Oracle:
         c.status = "pass" if rising else "warn"
         c.detail = "" if rising else "the queue age never exceeds an hour"
 
+    def check_count_counters_are_integral(self, c: Check) -> None:
+        """A counter of discrete things counts whole things"""
+        c.category, c.severity = "wrong_data", "medium"
+        rows = self.wh.conn.execute(
+            "SELECT name, COUNT(*) n FROM metric_points"
+            " WHERE mtype = 'sum' AND unit LIKE '{%' AND value != CAST(value AS INTEGER)"
+            " GROUP BY name ORDER BY n DESC").fetchall()
+        c.expected = "counters with a dimensionless {thing} unit report whole units"
+        c.actual = ("; ".join(f"{r[0]}: {r[1]} fractional samples" for r in rows)
+                    or "every count of things is an integer")
+        c.evidence = [{"query": "postfix.local.deliveries_total"},
+                      {"query": "newsletter.recipients"},
+                      {"query": "shop.orders.completed"}]
+        c.status = "fail" if rows else "pass"
+        c.detail = "" if not rows else (
+            "a message, a recipient or an order arrives one at a time; a fractional total means a "
+            "rate was published where a counter belongs, and increase() accumulates the drift")
+
     def check_slo_budget_is_alive(self, c: Check) -> None:
         """The error budget distinguishes a healthy shop from a burning one"""
         c.category, c.severity = "misleading", "high"

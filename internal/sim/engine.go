@@ -1504,8 +1504,11 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Histogram: ev.dbDur[op],
 		})
 	}
+	// A connection is a whole connection, and the two series partition the pool:
+	// rounding them separately would make used+idle one connection short of the
+	// maximum, so the idle side is the remainder.
 	poolMax := 40.0
-	used := math.Min(poolMax, float64(cur.QueueActive)/40+6)
+	used := math.Floor(math.Min(poolMax, float64(cur.QueueActive)/40+6))
 	if !cur.ShopUp {
 		used = poolMax // the pool is exhausted while the API crash-loops
 	}
@@ -1542,13 +1545,24 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// every time a campaign completes, so it is a gauge with its own name: a
 	// counter family carries exactly one instrument, and a value that falls does
 	// not belong in it.
+	// A recipient is a whole person, so the fates are counted in whole recipients
+	// and `pending` is what is left over rather than an independent number.
+	// Rounding the four separately would leave the family a recipient short of
+	// the campaign, which is exactly the drift a reader notices first.
+	blocked := math.Floor(cur.Recipients[recipBlocked])
+	delivered := math.Floor(cur.Recipients[recipDelivered])
+	bounced := math.Floor(cur.Recipients[recipBounced])
+	pending := float64(e.sc.Cast.Subscribers) - blocked - delivered - bounced
+	if pending < 0 {
+		pending = 0
+	}
 	outcomes := []struct {
 		name  string
 		value float64
 	}{
-		{"blocked", cur.Recipients[recipBlocked]},
-		{"delivered", cur.Recipients[recipDelivered]},
-		{"bounced", cur.Recipients[recipBounced]},
+		{"blocked", blocked},
+		{"delivered", delivered},
+		{"bounced", bounced},
 	}
 	for _, o := range outcomes {
 		out = append(out, emit.Metric{
@@ -1559,7 +1573,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	}
 	out = append(out, emit.Metric{
 		Service: model.ServiceNewsletter, Name: "newsletter.campaign.pending", Unit: "{recipient}",
-		Instrument: model.Gauge, Time: ts, Value: cur.Recipients[recipPending],
+		Instrument: model.Gauge, Time: ts, Value: pending,
 		Attrs: map[string]string{"newsletter.id": e.sc.Cast.NewsletterID},
 	})
 
@@ -1735,7 +1749,29 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 	)
 
-	return out
+	return wholeCounts(out)
+}
+
+// wholeCounts rounds counters of discrete things down to whole units.
+//
+// A message, a recipient, an order and an SMTP attempt are counted one at a
+// time; a cumulative counter that reads 6606.4451 recipients is a rate stored
+// where a total belongs, and any increase() over it accumulates the drift. The
+// rule is the unit: a dimensionless `{thing}` count is an integer, while seconds
+// and currency legitimately have fractions - a CPU really does accumulate 0.4 s
+// in a 15 s scrape, and CHF really has cents.
+func wholeCounts(in []emit.Metric) []emit.Metric {
+	for i := range in {
+		m := &in[i]
+		if m.Instrument == model.Histogram {
+			continue
+		}
+		if !strings.HasPrefix(m.Unit, "{") {
+			continue
+		}
+		m.Value = math.Floor(m.Value)
+	}
+	return in
 }
 
 // mountFS is one filesystem of the mail host. Only the spool matters to the
