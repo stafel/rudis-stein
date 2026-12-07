@@ -301,9 +301,9 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | HTTP server (shop) | `http.server.request.duration` histogram + `http.server.request.count` | OTel semconv, `http.route`, `http.response.status_code`; 100% 5xx during outage |
 | Business | `shop.orders.completed`, `shop.revenue.total`, `shop.cart.abandoned` | go to zero at the outage; data-loss window visible after restore |
 | DB | `db.client.connections.usage{state}`, query duration histogram | pool exhaustion is *derived* from error+retry rate, not scripted |
-| Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes` | Postfix-style names, no OTel semconv |
+| Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes`, `postfix.qmgr.queue_age_seconds` | Postfix-style names, no OTel semconv; `messages` is the whole queue (`postqueue -p`), `deferred` a subset, and the age is what distinguishes a slow queue from a stuck one |
 | Mail delivery | `smtp.delivery.attempts_total{code="250\|450\|550"}`, `smtp.delivery.result_total{outcome}` | one counter per reply code (mutually exclusive, so they add up), one per message fate; the 550 share climbing is the smoking gun |
-| Newsletter | `newsletter.recipients`, `newsletter.campaign.duration` | the campaign fan-out; the only burst traffic in the dataset |
+| Newsletter | `newsletter.recipients{outcome}`, `newsletter.campaign.pending`, `newsletter.campaign.duration` | terminal fates (`delivered`/`blocked`/`bounced`) partition the campaign, `pending` is the gauge that says how much is left |
 | Ordinary mail (relay) | `messaging.client.messages.sent{email.kind, smtp.outcome}`, `messaging.client.send.duration{email.kind}` | order confirmations, resets and ticket acknowledgements give the relay a flat baseline; `outcome="rejected"` appears only when the spool is full |
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `imap.login.failures` | latency cliff Monday |
 | Host | `node_filesystem_avail_bytes`, `node_cpu`, `process_open_fds` | the disk-full story at the OS level |

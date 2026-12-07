@@ -45,6 +45,7 @@ DOCUMENTED_METRICS = {
     "postfix.qmgr.messages_deferred": "DESIGN §7",
     "postfix.qmgr.queue_bytes": "DESIGN §7",
     "postfix.qmgr.spool_used_bytes": "SCENARIO §4",
+    "postfix.qmgr.queue_age_seconds": "docs/answers stretch B; SCENARIO §4 alerting",
     "smtp.delivery.attempts_total": "DESIGN §7.2",
     "smtp.delivery.result_total": "DESIGN §7.2",
     "dovecot.imap.command.duration": "DESIGN §7",
@@ -60,7 +61,6 @@ DOCUMENTED_METRICS = {
 DOCUMENTED_WITHOUT_EMITTER = {
     "newsletter.job.duration": "SCENARIO §4 (deploy phase) names it; no emitter exists",
     "delivery.build.failures": "SCENARIO §4 (artifact-rescue) names it; no emitter exists",
-    "postfix.qmgr.queue_age_seconds": "docs/answers stretch B calls it the missing signal",
     "slo.error_budget.remaining": "docs/answers §9 discusses burn rate; no SLO series exists",
 }
 

@@ -638,23 +638,64 @@ class Oracle:
         """queue_bytes is the queued messages times their real size"""
         c.category, c.severity = "wrong_data", "high"
         qb = self._series_any("postfix.qmgr.queue_bytes")
-        active = self._series_any("postfix.qmgr.messages")
-        deferred = self._series_any("postfix.qmgr.messages_deferred")
-        if not qb or not active or not deferred:
+        total = self._series_any("postfix.qmgr.messages")
+        if not qb or not total:
             c.status = "skip"
             c.detail = "queue series missing"
             return
         end_bytes = qb[0].points[-1][1]
-        messages = (active[0].points[-1][1] + deferred[0].points[-1][1])
+        # postfix.qmgr.messages is the whole queue, so it is the denominator; the
+        # deferred series is a subset of it and would double-count.
+        messages = total[0].points[-1][1]
         implied = end_bytes / messages if messages else 0
         c.expected = f"implied message size near {exp.MESSAGE_BYTES} bytes for newsletter traffic"
         c.actual = f"implied {implied:.0f} bytes per queued message"
-        c.evidence = [{"query": "postfix.qmgr.queue_bytes"}, {"query": "postfix.qmgr.messages_deferred"}]
+        c.evidence = [{"query": "postfix.qmgr.queue_bytes"}, {"query": "postfix.qmgr.messages"}]
         # A DSN is a few KB, not 3.1 MB, so a capture that also contains bounce
         # traffic inflates this number. For leak-to-field there are no DSNs.
         c.status = "pass" if abs(implied - exp.MESSAGE_BYTES) < exp.MESSAGE_BYTES * 0.2 else "warn"
         c.detail = "" if c.status == "pass" else \
             "queue_bytes prices every queued message at the newsletter size, including DSNs and ordinary mail"
+
+    def check_headline_queue_depth(self, c: Check) -> None:
+        """The queue metric called "messages" counts the whole queue"""
+        c.category, c.severity = "misleading", "high"
+        total = self._series_any("postfix.qmgr.messages")
+        deferred = self._series_any("postfix.qmgr.messages_deferred")
+        if not total or not deferred:
+            c.status = "skip"
+            c.detail = "queue series missing"
+            return
+        peak_deferred = max((p[1] for p in deferred[0].points), default=0)
+        peak_total = max((p[1] for p in total[0].points), default=0)
+        c.expected = ("postfix.qmgr.messages is never smaller than the deferred queue it "
+                      "contains, so an on-call reading it cannot conclude the queue is empty")
+        c.actual = f"peak messages {peak_total:.0f}, peak deferred {peak_deferred:.0f}"
+        c.evidence = [{"query": "postfix.qmgr.messages"},
+                      {"query": "postfix.qmgr.messages_deferred"}]
+        c.status = "pass" if peak_total >= peak_deferred else "fail"
+        c.detail = "" if peak_total >= peak_deferred else (
+            "the metric named 'messages' reports only the in-flight queue, so it reads 0 while "
+            "thousands of messages are stuck")
+
+    def check_queue_age_series(self, c: Check) -> None:
+        """Queue age exists and grows while the backlog does"""
+        c.category, c.severity = "missing_data", "medium"
+        age = self._series_any("postfix.qmgr.queue_age_seconds")
+        if not age:
+            c.status = "fail"
+            c.expected = "a gauge holding the age of the oldest deferred message"
+            c.actual = "no postfix.qmgr.queue_age_seconds series"
+            c.evidence = [{"query": "list_metrics mail01"}]
+            c.detail = "a count cannot distinguish a one-second queue from a two-day one"
+            return
+        points = [p[1] for p in age[0].points]
+        c.expected = "the oldest message gets older while the queue never drains"
+        c.actual = f"max {max(points):.0f}s, last {points[-1]:.0f}s"
+        c.evidence = [{"query": "postfix.qmgr.queue_age_seconds"}]
+        rising = max(points) > 3600
+        c.status = "pass" if rising else "warn"
+        c.detail = "" if rising else "the queue age never exceeds an hour"
 
     def check_attempt_result_ratio(self, c: Check) -> None:
         """Attempts outnumber messages, and the ratio is the retry factor"""

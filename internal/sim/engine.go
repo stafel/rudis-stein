@@ -1358,9 +1358,11 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 
 	// --- MTA ------------------------------------------------------------------
 	out = append(out,
+		// The headline queue depth: everything in the queue, not only what is in
+		// flight. A student who queries this one gets the queue, not a zero.
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueActive),
-			Attrs: map[string]string{"queue": "active", "host.name": e.sc.Cast.MailHost}},
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueTotal),
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages_deferred", Unit: "{message}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueDeferred),
 			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},
@@ -1370,6 +1372,9 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.spool_used_bytes", Unit: "By",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.SpoolUsed),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost, "spool": "/var/spool/postfix"}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.queue_age_seconds", Unit: "s",
+			Instrument: model.Gauge, Time: ts, Value: cur.QueueAge,
+			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},
 	)
 
 	// One counter per reply code, and one per message fate. Both label sets are

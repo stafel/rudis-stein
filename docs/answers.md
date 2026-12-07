@@ -494,11 +494,13 @@ longer than the 60-minute campaign window, which is why the queue outlives the
 campaign. The spool is 20 GiB, so the campaign can never be held in it: that
 mismatch is the root cause of the saturation.
 
-**B. Queue age.** There is no age metric — only counts. With counts you cannot
-distinguish "1 000 messages for a second" from "1 000 messages for two days".
-The missing signal is the age of the oldest message (Postfix logs it per message
-as `delay=`). Suggest deriving it from log timestamps, or asking for a
-`postfix.qmgr.queue_age_seconds` gauge.
+**B. Queue age.** The signal is `postfix.qmgr.queue_age_seconds`, the age of the
+oldest deferred message; Postfix also logs the same number per message as
+`delay=`. A count cannot distinguish "1 000 messages for a second" from "1 000
+messages for two days", and only the age makes the weekend visible:
+`postfix_qmgr_queue_age_seconds > 86400` is Saturday's outage, still there on
+Monday. Compare it with `postfix_qmgr_messages_deferred`, which has been above
+6 000 since Saturday and never drains.
 
 **C. Fastest distinguishing metric.** `smtp_delivery_attempts_total{code="550"}`
 exists in every rejecting variant and is absent in `clean-run`; then check
@@ -524,5 +526,8 @@ have to match.
 - Two students with the same variant and seed must see identical trace ids.
   If they do not, the collector is rewriting them (check for a `batch` processor
   with `resource` manipulation) — not a simulator bug.
-- The trap that catches most groups: querying `postfix_qmgr_messages` (active
-  queue, never large) instead of `postfix_qmgr_messages_deferred`.
+- The trap that catches most groups: reading `postfix_qmgr_messages` (the whole
+  queue) without asking *which* queue or *how old* its messages are. The next
+  question is `postfix_qmgr_messages_deferred` and
+  `postfix_qmgr_queue_age_seconds`; the counts describe the backlog, the age
+  describes how long it has been there.

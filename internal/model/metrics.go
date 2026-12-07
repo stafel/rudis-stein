@@ -200,9 +200,12 @@ func Families() []Family {
 			Doc: "SMTP submission latency, accepted mail only",
 		},
 		{
+			// What `postqueue -p` prints first: every message in the queue. The
+			// in-flight count alone reads as "the queue is empty" while thousands
+			// of messages sit deferred, which is the worst possible headline.
 			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "{message}", Cardinality: 4,
-			Doc: "active queue size, Postfix style naming",
+			Doc: "total queue depth, every queue combined (postqueue -p)",
 		},
 		{
 			Name: "postfix.qmgr.messages_deferred", Service: ServiceMail01, Instrument: Gauge,
@@ -218,6 +221,15 @@ func Families() []Family {
 			Name: "postfix.qmgr.spool_used_bytes", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "By", Cardinality: 2,
 			Doc: "spool usage against spool_max_bytes",
+		},
+		{
+			// The age of the oldest deferred message. A count cannot tell "1 000
+			// messages for a second" from "1 000 messages for two days", and the
+			// second one is the incident: this is the series an alert on queue age
+			// fires from.
+			Name: "postfix.qmgr.queue_age_seconds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "s", Cardinality: 2,
+			Doc: "age of the oldest deferred message; 0 when the queue is clear",
 		},
 		{
 			// One series per reply code, and nothing else: the three values are

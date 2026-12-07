@@ -112,7 +112,14 @@ type Snapshot struct {
 	// Mail
 	QueueActive   int
 	QueueDeferred int
-	SpoolUsed     int64
+	// QueueTotal is what `postqueue -p` prints first: every message in the queue,
+	// in flight or waiting. The active count alone reads as "queue empty" while
+	// thousands of messages are stuck.
+	QueueTotal int
+	// QueueAge is how long the oldest deferred message has been waiting, which is
+	// the signal that turns "the queue never drains" into an alert.
+	QueueAge  float64 // seconds
+	SpoolUsed int64
 	// QueueBytes is the footprint of the queue files. It is bounded by the spool
 	// because the queue lives in it, not the other way round.
 	QueueBytes   int64
@@ -330,6 +337,10 @@ func (w *World) integrate() {
 		// newly blocked messages per step, needed for the retry ladder
 		newBlocked = make([]float64, len(w.samples))
 
+		// firstBlockedAt is when the oldest message still in the queue was given
+		// its permanent error: the queue age is measured from it.
+		firstBlockedAt = time.Duration(-1)
+
 		// The last backup predates the deploy: after the restore, the order counter
 		// falls back to this value. That is a real counter reset, not a gap, and it
 		// is what the "data loss" exercise has to find.
@@ -389,6 +400,9 @@ func (w *World) integrate() {
 			inbound += sendsThisStep
 		}
 		newBlocked[i] = blockedQueued
+		if firstBlockedAt < 0 && blockedQueued > 0 {
+			firstBlockedAt = story
+		}
 
 		// ---- the MTA honouring (or ignoring) a permanent 550 ---------------------------
 		// Counts the messages that reach a ladder step during this integration step.
@@ -567,6 +581,10 @@ func (w *World) integrate() {
 		}
 		s.QueueActive = inFlight
 		s.QueueDeferred = max(0, int(blockedQueued))
+		s.QueueTotal = max(0, int(queued))
+		if blockedQueued > 0 && firstBlockedAt >= 0 {
+			s.QueueAge = (story - firstBlockedAt).Seconds()
+		}
 		s.SpoolUsed = spoolUsed
 		// Two views of one disk: the queue files are part of the spool, so the
 		// bytes they account for can never exceed what the filesystem holds. After
