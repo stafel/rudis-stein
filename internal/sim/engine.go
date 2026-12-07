@@ -1504,18 +1504,50 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Histogram: ev.dbDur[op],
 		})
 	}
+	// Rows and errors: what the database did, not only how long it took. The row
+	// count is the one signal that separates a destructive statement from an
+	// ordinary one, and the error classes say why a query failed.
+	for i, op := range DBOpNames {
+		if v := cur.DBRowsAffected[i]; v > 0 {
+			out = append(out, emit.Metric{
+				Service: model.ServicePostgres, Name: "db.client.rows_affected_total",
+				Unit: "{row}", Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
+				Attrs: map[string]string{"db.operation.name": op, "db.system": "postgresql"},
+			})
+		}
+	}
+	for i, class := range DBErrorTypes {
+		if v := cur.DBQueryErrors[i]; v > 0 {
+			out = append(out, emit.Metric{
+				Service: model.ServicePostgres, Name: "db.client.query.errors_total",
+				Unit: "{error}", Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
+				Attrs: map[string]string{"error.type": class, "db.system": "postgresql"},
+			})
+		}
+	}
+
 	// A connection is a whole connection, and the two series partition the pool:
 	// rounding them separately would make used+idle one connection short of the
 	// maximum, so the idle side is the remainder.
 	poolMax := 40.0
 	used := math.Floor(math.Min(poolMax, float64(cur.QueueActive)/40+6))
+	// Waiting requests are what a slow shop looks like before the pool pins:
+	// it has to track the shop's own latency, not the mail queue's depth.
+	waiting := math.Floor(2 + 24*(cur.ShopLatency-1))
 	if !cur.ShopUp {
 		used = poolMax // the pool is exhausted while the API crash-loops
+		waiting = 96   // and everything that arrives after it queues for a slot
 	}
 	out = append(out,
 		emit.Metric{Service: model.ServicePostgres, Name: "db.client.connections.usage", Unit: "{connection}",
 			Instrument: model.Gauge, Time: ts, Value: used,
 			Attrs: map[string]string{"state": "used", "db.system": "postgresql"}},
+		emit.Metric{Service: model.ServicePostgres, Name: "db.client.connections.max", Unit: "{connection}",
+			Instrument: model.Gauge, Time: ts, Value: poolMax,
+			Attrs: map[string]string{"db.system": "postgresql"}},
+		emit.Metric{Service: model.ServicePostgres, Name: "db.client.connections.waiting", Unit: "{connection}",
+			Instrument: model.Gauge, Time: ts, Value: waiting,
+			Attrs: map[string]string{"state": "waiting", "db.system": "postgresql"}},
 		emit.Metric{Service: model.ServicePostgres, Name: "db.client.connections.usage", Unit: "{connection}",
 			Instrument: model.Gauge, Time: ts, Value: poolMax - used,
 			Attrs: map[string]string{"state": "idle", "db.system": "postgresql"}},

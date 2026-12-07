@@ -179,6 +179,33 @@ func Families() []Family {
 			Doc: "pool usage; saturation during the outage is derived, not scripted",
 		},
 		{
+			// The denominator of the pool SLO. Without it "used / total" is not
+			// expressible and the 40 is a magic number in every query.
+			Name: "db.client.connections.max", Service: ServicePostgres, Instrument: Gauge,
+			Unit: "{connection}", Cardinality: 2,
+			Doc: "the pool's hard limit; the ceiling usage is read against",
+		},
+		{
+			// The leading indicator: requests queue for a slot before the pool pins
+			// at its limit, so this rises while utilisation still looks tolerable.
+			Name: "db.client.connections.waiting", Service: ServicePostgres, Instrument: Gauge,
+			Unit: "{connection}", Cardinality: 2,
+			Doc: "requests waiting for a pool slot; rises before usage saturates",
+		},
+		{
+			// The only metric that would let an operator page *before* the shop dies:
+			// ordinary statements touch one or two rows, and one destructive DELETE
+			// touches the whole campaign.
+			Name: "db.client.rows_affected_total", Service: ServicePostgres, Instrument: Counter,
+			Unit: "{row}", Cardinality: 6,
+			Doc: "rows written or read per statement kind; a bulk DELETE stands out by orders of magnitude",
+		},
+		{
+			Name: "db.client.query.errors_total", Service: ServicePostgres, Instrument: Counter,
+			Unit: "{error}", Cardinality: 4,
+			Doc: "failed queries by class; a healthy database only times out",
+		},
+		{
 			Name: "shop.orders.completed", Service: ServiceCheckout, Instrument: Counter,
 			Unit: "{order}", Cardinality: 4,
 			Doc: "business KPI, drops to zero at the outage",

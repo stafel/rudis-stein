@@ -101,6 +101,33 @@ const (
 // DeliveryOutcomes are the label values for smtp.delivery.result_total.
 var DeliveryOutcomes = [numOutcomes]string{"delivered", "deferred", "bounced"}
 
+// Database statement kinds whose row counts are reported. A statement is
+// counted one row at a time, which is what makes "this DELETE touched 12 400
+// rows" a number an alert can fire on - and what makes the ordinary one-row
+// housekeeping deletes invisible by comparison.
+const (
+	dbOpSelect = iota
+	dbOpInsert
+	dbOpUpdate
+	dbOpDelete
+	numDBRows
+)
+
+// DBOpNames are the label values for db.client.rows_affected_total.
+var DBOpNames = [numDBRows]string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+
+// Query error classes. `timeout` is the background trickle of a healthy
+// database; the other two only appear once the application is broken.
+const (
+	dbErrTimeout = iota
+	dbErrConnection
+	dbErrSyntax
+	numDBErrors
+)
+
+// DBErrorTypes are the label values for db.client.query.errors_total.
+var DBErrorTypes = [numDBErrors]string{"timeout", "connection_reset", "syntax"}
+
 // Recipient outcome indexes. These are terminal fates plus the work that is
 // still pending, so the four partition the campaign.
 const (
@@ -174,6 +201,11 @@ type Snapshot struct {
 	// CPUSecondsByMode is the same total broken down the way node_exporter
 	// reports it: one series per cpu and mode.
 	CPUSecondsByMode [numCPUModes]float64
+
+	// Database. Both are cumulative, so a rate over them is an error ratio and a
+	// single statement's row count stays visible next to the background.
+	DBRowsAffected [numDBRows]float64
+	DBQueryErrors  [numDBErrors]float64
 
 	// Tickets
 	TicketRate float64 // per minute at this instant
@@ -365,6 +397,8 @@ func (w *World) integrate() {
 		campBlocked float64
 		campBounced float64
 		tickets     float64
+		dbRows      [numDBRows]float64
+		dbErrors    [numDBErrors]float64
 		orders      float64
 		revenue     float64
 		carts       float64
@@ -587,6 +621,35 @@ func (w *World) integrate() {
 			revenue += orderRate * dt * 94.5
 			carts += 0.6 / 60.0 * dt
 		}
+		// ---- database ------------------------------------------------------------------
+		// Row counts follow the shop: orders write rows, browsing reads them. The
+		// destructive DELETE is the only statement that touches more than a handful,
+		// which is exactly what makes it alertable.
+		if s.ShopUp {
+			perStep := 1.1 / 60.0 * dt // orders completed this step
+			dbRows[dbOpInsert] += perStep
+			dbRows[dbOpUpdate] += perStep * 2
+			// Housekeeping deletes one row at a time, and rarely. Keeping the rate
+			// low is what lets a threshold separate ordinary housekeeping from a
+			// bulk statement - including across a collapsed weekend, where a
+			// coarse rate would jump by hundreds of rows at once.
+			dbRows[dbOpDelete] += 0.02 / 60.0 * dt
+			dbRows[dbOpSelect] += perStep * 8
+			dbErrors[dbErrTimeout] += perStep * 0.002
+		} else {
+			// Every query fails: the pool answers, the schema does not.
+			dbErrors[dbErrConnection] += 20 * dt
+			dbErrors[dbErrSyntax] += 6 * dt
+		}
+		if w.dbCommandAt >= 0 && story == w.dbCommandAt &&
+			w.res.Axes.OperatorAction == scenario.OperatorDBDelete {
+			// The whole campaign table in one statement. Everything else the
+			// database does in an hour is a rounding error next to this.
+			dbRows[dbOpDelete] += float64(f.Subscribers)
+		}
+		s.DBRowsAffected = dbRows
+		s.DBQueryErrors = dbErrors
+
 		if !s.ShopUp {
 			s.ShopErrorRate = 1
 			s.ShopLatency = 3.5

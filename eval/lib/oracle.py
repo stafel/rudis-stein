@@ -714,6 +714,37 @@ class Oracle:
         c.status = "pass" if rising else "warn"
         c.detail = "" if rising else "the queue age never exceeds an hour"
 
+    def check_destructive_statement_is_visible(self, c: Check) -> None:
+        """A bulk DELETE stands out from ordinary housekeeping"""
+        c.category, c.severity = "missing_data", "high"
+        rows = self.wh.conn.execute(
+            "SELECT t_ns, value FROM metric_points WHERE name = 'db.client.rows_affected_total'"
+            " AND labels LIKE '%DELETE%' ORDER BY t_ns").fetchall()
+        if not rows:
+            c.status = "fail"
+            c.expected = "a row count per statement kind, so a bulk DELETE can be alerted on"
+            c.actual = "no db.client.rows_affected_total{db.operation.name=\"DELETE\"} series"
+            c.evidence = [{"query": 'db.client.rows_affected_total{db.operation.name="DELETE"}'}]
+            c.detail = ("the destructive statement is only findable in an audit log line, so no "
+                        "alert could have stopped it before the shop died")
+            return
+        steps = [rows[i][1] - rows[i - 1][1] for i in range(1, len(rows))]
+        peak = max(steps, default=0)
+        background = max([d for d in steps if 0 < d < 100], default=0)
+        c.expected = (f"one statement touches about {exp.SUBSCRIBERS} rows and ordinary "
+                      f"housekeeping stays far below it, so a threshold can separate them")
+        c.actual = f"largest single step {peak:.0f} rows, ordinary deletes up to {background:.0f}"
+        c.evidence = [{"query": 'db.client.rows_affected_total{db.operation.name="DELETE"}'},
+                      {"query": '{service_name="postgres"} |= "AUDIT statement executed"'}]
+        if peak < exp.SUBSCRIBERS * 0.9:
+            c.status = "fail"
+            c.detail = "the bulk DELETE is not visible in the row counts"
+        elif background and peak < background * 5:
+            c.status = "warn"
+            c.detail = "the bulk DELETE is not distinct enough from housekeeping to alert on"
+        else:
+            c.status = "pass"
+
     def check_ticket_rate_is_observable(self, c: Check) -> None:
         """The helpdesk has a rate, so the detection gap is a number"""
         c.category, c.severity = "missing_data", "medium"
