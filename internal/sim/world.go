@@ -715,13 +715,21 @@ func (w *World) mailIsNoticed(story time.Duration) bool {
 	return true
 }
 
-// graceRestart reports whether the four-minute false-hope window after the MTA
-// restart is open.
+// restartRelief is how long the restart's rewrite keeps the disk looking healthy.
+//
+// It has to be longer than one scrape interval after compression, or the false
+// hope is unsampleable and the exercise's subtlest lesson is invisible: at
+// --window 45m one wall minute is about 2.7 story minutes, so four story minutes
+// of relief fell between two scrapes. Twenty minutes give several samples at the
+// default window and a readable plateau at --window 90m.
+const restartRelief = 20 * time.Minute
+
+// graceRestart reports whether the false-hope window after the MTA restart is open.
 func graceRestart(story, restartAt time.Duration, recovery string) bool {
 	if restartAt < 0 || recovery != scenario.RecoveryFalseHope {
 		return false
 	}
-	return story >= restartAt && story < restartAt+4*time.Minute
+	return story >= restartAt && story < restartAt+restartRelief
 }
 
 // phaseStart returns the story offset at which the phase starts, or -1.

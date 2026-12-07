@@ -100,3 +100,40 @@ func TestSaturdayTicketsDoNotMentionMail(t *testing.T) {
 		t.Fatal("no mail complaint at all once the helpdesk is supposed to have noticed")
 	}
 }
+
+// TestRestartReliefOutlastsAScrape is the difference between a lesson and a
+// curiosity: if the false-hope window is shorter than one scrape interval after
+// compression, the metrics never show it and the exercise's subtlest point is
+// unsampleable.
+func TestRestartReliefOutlastsAScrape(t *testing.T) {
+	sc, err := scenario.Load("newsletter-leak")
+	if err != nil {
+		t.Fatalf("load scenario: %v", err)
+	}
+	res, err := sc.Resolve(scenario.ResolveOptions{Variant: "leak-to-field", Seed: sc.Metadata.Seed})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	tl, err := timeline.Build(sc)
+	if err != nil {
+		t.Fatalf("timeline: %v", err)
+	}
+	w := NewWorld(sc, res, tl)
+	restart := w.restartAt
+	if restart < 0 {
+		t.Fatal("no restart in the leak-to-field story")
+	}
+	if !graceRestart(restart+time.Minute, restart, scenario.RecoveryFalseHope) {
+		t.Fatal("the relief does not last a single story minute")
+	}
+	// At the default 45 m window only the active story minutes are replayed, and
+	// one scrape is 15 s. The relief has to cover several scrapes.
+	scale, err := timeline.WindowScale(tl, 45*time.Minute)
+	if err != nil {
+		t.Fatalf("scale: %v", err)
+	}
+	wall := restartRelief.Seconds() / scale
+	if wall < 30 {
+		t.Fatalf("the relief lasts %.0fs of wall time at --window 45m: shorter than two scrapes", wall)
+	}
+}

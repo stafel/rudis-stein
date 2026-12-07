@@ -119,7 +119,7 @@ BLOCKED_RECIPIENTS = 6700
 MESSAGE_BYTES = 3250586
 SPOOL_MAX_BYTES = 21474836480
 DETECTION_GAP_STORY_MINUTES = 60  # shop down -> first shop ticket
-RESTART_RELIEF_STORY_MINUTES = 4
+RESTART_RELIEF_STORY_MINUTES = 20
 
 # Variant-specific expectations, keyed by the axis the oracle can read from the
 # capture sidecar. The evaluator only runs `leak-to-field` today, but keeping the

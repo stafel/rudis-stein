@@ -537,9 +537,13 @@ class Oracle:
             c.detail = "no restart line in the capture"
             return
         t = timeutil.parse_ns(restart["time"])
+        # A cumulative histogram needs two samples to form a delta, so the window
+        # is two scrapes. A wider window would average the relief away: the false
+        # hope lasts about one wall minute at this compression, and a 60 s mean
+        # over it is mostly incident.
         p95, _stats = self.view.metrics.histogram_quantiles(
             "dovecot.imap.command.duration", self.wh.start_ns, self.wh.end_ns,
-            15 * timeutil.NS, [0.95], ("command",))
+            15 * timeutil.NS, [0.95], ("command",), window_ns=30 * timeutil.NS)
         target = [s for s in p95 if s["labels"].get("command") == "FETCH"]
         if not target:
             c.status = "skip"
@@ -547,15 +551,17 @@ class Oracle:
             return
         points = [(timeutil.parse_ns(ts), v) for ts, v in target[0]["points"]]
         before = [v for ts, v in points if ts < t][-6:]
-        after = [(ts, v) for ts, v in points if ts >= t][:6]
+        # The relief is the only dip after the restart, so the minimum over the
+        # whole tail is the right comparison: taking a fixed number of samples
+        # would step over a window whose length depends on the compression.
+        after = [(ts, v) for ts, v in points if ts >= t]
         if not before or not after:
             c.status = "skip"
             c.detail = "not enough samples around the restart"
             return
 
-        # The documented relief is four story-minutes. At the default window that
-        # is shorter than one 15 s scrape, so the "false hope" may simply not be
-        # sampled - which is itself the finding.
+        # The relief has to outlast one scrape interval after compression, or the
+        # "false hope" is never sampled - which is itself the finding.
         relief_wall_ns = int(exp.RESTART_RELIEF_STORY_MINUTES * 60e9 / self.story_scale)
         interval_ns = 15 * timeutil.NS
         stuck_before = max(before)

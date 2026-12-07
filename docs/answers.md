@@ -165,7 +165,8 @@ the wrong system.
 
 ## 4. Was the restart a fix?
 
-**Expectation.** No. `mta-restart` gives roughly four minutes of relief:
+**Expectation.** No. `mta-restart` gives roughly twenty minutes of relief (long
+enough to be sampled at the default window):
 `dovecot.imap.command.duration` returns to baseline, `node_filesystem_avail_bytes`
 leaves zero and local mail flows again — then everything re-blocks. The deferred
 counter never dropped, because the messages never left.
@@ -175,7 +176,7 @@ counter never dropped, because the messages never left.
 {service_name="mail01"} |= "queue re-read"
 ```
 
-The four minutes are the tell: the spool gauge drops (the queue is rewritten,
+The false hope is the tell: the spool gauge drops (the queue is rewritten,
 which frees space) while `postfix_qmgr_messages_deferred` does not move at all.
 Two signals, one action, opposite conclusions — and only the deferred gauge is
 right.

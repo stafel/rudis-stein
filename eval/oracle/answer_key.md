@@ -73,5 +73,7 @@ facilitator's ground truth, condensed from `docs/answers.md` and `SCENARIO.md`.
 - Spool 20 GiB (21 474 836 480 bytes).
 - Active story 987 minutes (16 h 27 m); total story 7 037 minutes.
 - Detection gap for the shop: ~60 story-minutes.
-- Restart relief: ~4 story-minutes.
+- Restart relief: ~20 story-minutes (long enough to be sampled at the default
+  window; at four minutes it fell between two scrapes and the lesson was
+  invisible).
 - Expected retry factor `attempts / messages`: roughly 5–8.
