@@ -114,6 +114,11 @@ make load    # load the default incident into it
 make down
 ```
 
+`make down` stops the stack and keeps the `grafana-data` volume: dashboards and
+alert rules are the deliverable of the exercise and survive a restart of the
+lab. `grafana-data` is a named volume for that reason; the Prometheus, Loki and
+Tempo data is disposable and is not kept.
+
 On k3s:
 
 ```bash

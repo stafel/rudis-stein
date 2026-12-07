@@ -88,8 +88,10 @@ spec:
       volumes:
         - name: datasources
           configMap: {name: grafana-datasources}
+        # A PVC, not emptyDir: the dashboards, SLIs, SLOs and alert rules are the
+        # artefact the exercise produces, and a pod restart must not erase them.
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim: {claimName: grafana-data}
 ---
 apiVersion: v1
 kind: Service
@@ -103,3 +105,16 @@ spec:
     app.kubernetes.io/name: grafana
   ports:
     - {name: http, port: 3000, targetPort: 3000}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: otel-lab
+  labels:
+    app.kubernetes.io/part-of: otel-lab
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

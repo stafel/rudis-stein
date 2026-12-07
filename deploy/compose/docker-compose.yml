@@ -60,6 +60,10 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      # Dashboards and alert rules are the deliverable of the exercise, so they
+      # have to outlive the container. Without this a `compose down` throws away a
+      # group's SLIs, SLOs and alert rules, which is the whole point of the lab.
+      - grafana-data:/var/lib/grafana
     ports:
       - "3000:3000"
     depends_on: [prometheus, loki, tempo]
@@ -74,3 +78,7 @@ services:
     profiles: ["load"]
     command: ["load", "--otlp=otel-collector:4317", "--window=45m", "--profile=vm"]
     depends_on: [otel-collector]
+
+volumes:
+  # Named, not anonymous: a student's dashboards are the artefact being assessed.
+  grafana-data:
