@@ -113,8 +113,11 @@ type Snapshot struct {
 	QueueActive   int
 	QueueDeferred int
 	SpoolUsed     int64
-	SpoolFull     bool
-	LocalBlocked  bool
+	// QueueBytes is the footprint of the queue files. It is bounded by the spool
+	// because the queue lives in it, not the other way round.
+	QueueBytes   int64
+	SpoolFull    bool
+	LocalBlocked bool
 	// MailNoticed is true once the story has reached the point where staff
 	// realise mail is missing. The ticket subjects are gated on it, not on
 	// LocalBlocked: the machines knew on Saturday, the humans only noticed on
@@ -351,8 +354,20 @@ func (w *World) integrate() {
 		// behaviour, because there the flood is already in flight when the clip
 		// starts and the queue must look full from the first sample.
 		campaignLive := w.campaignStart < 0 || story >= w.campaignStart
+		// What the disk really holds at the start of this step, and therefore how
+		// many more messages it can take. The restart's rewrite changes what the
+		// filesystem *reports*; it does not make the queued mail smaller, so the
+		// admission test uses the real footprint. That is why the campaign stays
+		// blocked after the restart, which is the whole point of the false hope.
+		spoolNow := int64((queued+localQueued)*float64(f.MessageBytes)) + f.LocalMailBytes
+		room := float64(0)
+		if free := f.SpoolMax - spoolNow; free > 0 {
+			room = float64(free) / float64(f.MessageBytes)
+		}
+		spoolFull = spoolNow >= f.SpoolMax-(f.MessageBytes*20)
+
 		var sendsThisStep float64
-		if campaignLive && !spoolFull && campaignLeft > 0 {
+		if campaignLive && campaignLeft > 0 && room > 0 {
 			rate := sendRate
 			if !isFlood {
 				rate = 0.05 // a normal trickle of legitimate mail
@@ -360,6 +375,11 @@ func (w *World) integrate() {
 			sendsThisStep = rate * dt
 			if sendsThisStep > campaignLeft {
 				sendsThisStep = campaignLeft
+			}
+			// A message that does not fit is refused by the MTA, and the worker is
+			// blocked until room appears: that stall is the incident.
+			if sendsThisStep > room {
+				sendsThisStep = room
 			}
 			nb := sendsThisStep * blockedShare
 			queued += sendsThisStep
@@ -437,7 +457,8 @@ func (w *World) integrate() {
 		}
 
 		// ---- spool ----------------------------------------------------------------------
-		spoolUsed := int64((queued+localQueued)*float64(f.MessageBytes)) + f.LocalMailBytes
+		queueBytes := int64((queued + localQueued) * float64(f.MessageBytes))
+		spoolUsed := queueBytes + f.LocalMailBytes
 		if spoolUsed >= f.SpoolMax {
 			spoolUsed = f.SpoolMax
 			spoolFull = true
@@ -547,6 +568,12 @@ func (w *World) integrate() {
 		s.QueueActive = inFlight
 		s.QueueDeferred = max(0, int(blockedQueued))
 		s.SpoolUsed = spoolUsed
+		// Two views of one disk: the queue files are part of the spool, so the
+		// bytes they account for can never exceed what the filesystem holds. After
+		// the restart rewrites the queue the spool is compacted while every
+		// message is still queued; the footprint follows the rewrite, otherwise
+		// the two signals would contradict each other.
+		s.QueueBytes = min(queueBytes, spoolUsed)
 		s.SpoolFull = spoolFull
 		s.LocalBlocked = localBlocked
 		s.MailNoticed = w.mailIsNoticed(story)

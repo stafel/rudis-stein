@@ -1,0 +1,91 @@
+package sim
+
+import (
+	"testing"
+
+	"github.com/rudisstein/shop-sim/internal/emit"
+)
+
+const spoolMaxBytes = 21474836480
+
+// TestSpoolAndQueueDescribeOneDisk pins the two views of the filesystem against
+// each other. A queue that claims more bytes than the disk holds, or a spool that
+// disagrees with the free-space gauge, is the kind of contradiction that makes an
+// SRE stop trusting the data in the middle of a disk-full incident.
+func TestSpoolAndQueueDescribeOneDisk(t *testing.T) {
+	for _, variant := range []string{"leak-to-field", "bounce-storm", "clean-run"} {
+		rec, _ := runScenario(t, runConfig{variant: variant})
+
+		byTime := map[int64]map[string]emit.Metric{}
+		for _, m := range rec.metrics {
+			switch m.Name {
+			case "postfix.qmgr.spool_used_bytes", "postfix.qmgr.queue_bytes",
+				"node_filesystem_avail_bytes":
+				k := m.Time.UnixNano()
+				if byTime[k] == nil {
+					byTime[k] = map[string]emit.Metric{}
+				}
+				byTime[k][m.Name] = m
+			}
+		}
+		if len(byTime) < 10 {
+			t.Fatalf("%s: only %d samples, the test proves nothing", variant, len(byTime))
+		}
+		for _, set := range byTime {
+			spool, ok1 := set["postfix.qmgr.spool_used_bytes"]
+			queue, ok2 := set["postfix.qmgr.queue_bytes"]
+			avail, ok3 := set["node_filesystem_avail_bytes"]
+			if !ok1 || !ok2 || !ok3 {
+				continue
+			}
+			if queue.Value > spool.Value {
+				t.Fatalf("%s: queue_bytes %.0f exceeds the spool %.0f it lives on",
+					variant, queue.Value, spool.Value)
+			}
+			if spool.Value > spoolMaxBytes {
+				t.Fatalf("%s: spool_used %.0f exceeds the filesystem %.0f",
+					variant, spool.Value, float64(spoolMaxBytes))
+			}
+			if spool.Value+avail.Value > spoolMaxBytes {
+				t.Fatalf("%s: spool %.0f + avail %.0f > the filesystem %.0f",
+					variant, spool.Value, avail.Value, float64(spoolMaxBytes))
+			}
+		}
+	}
+}
+
+// TestQueueBytesPriceTheQueue is the arithmetic the investigator will redo: bytes
+// divided by queued messages has to give the message size back, so the two series
+// are one fact expressed twice rather than two conflicting facts.
+func TestQueueBytesPriceTheQueue(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	active := findSeries(rec, "postfix.qmgr.messages", nil)
+	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	queue := findSeries(rec, "postfix.qmgr.queue_bytes", nil)
+	if len(active) == 0 || len(deferred) != len(active) || len(queue) != len(active) {
+		t.Fatal("the queue series are not aligned")
+	}
+	spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
+	checked := 0
+	for i := range queue {
+		msgs := active[i].Value + deferred[i].Value
+		if msgs < 100 {
+			continue
+		}
+		// While the restart rewrites the queue the footprint follows the spool,
+		// not the messages: the files were moved, not shrunk. Those samples are
+		// the false hope and are not arithmetic evidence either way.
+		if spool[i].Value == queue[i].Value {
+			continue
+		}
+		implied := queue[i].Value / msgs
+		if implied < 3250586*0.9 || implied > 3250586*1.1 {
+			t.Fatalf("queue_bytes prices %.0f messages at %.0f bytes each", msgs, implied)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("no sample with a populated queue")
+	}
+}

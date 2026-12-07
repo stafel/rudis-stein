@@ -1365,7 +1365,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueDeferred),
 			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.queue_bytes", Unit: "By",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueActive+cur.QueueDeferred) * float64(e.sc.Cast.MessageBytes),
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueBytes),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.spool_used_bytes", Unit: "By",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.SpoolUsed),

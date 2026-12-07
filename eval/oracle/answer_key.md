@@ -37,8 +37,9 @@ facilitator's ground truth, condensed from `docs/answers.md` and `SCENARIO.md`.
 |---|---|
 | `smtp.delivery.attempts_total{code="550"}` | climbs to tens of thousands, growing monotonically |
 | `smtp.delivery.attempts_total{code="250"}` | grows slowly by comparison |
-| `smtp.delivery.result_total{outcome="deferred"}` | ~6 700 messages |
-| `postfix.qmgr.messages_deferred` | ~6 700 and never drains, including across the restart |
+| `smtp.delivery.result_total{outcome="deferred"}` | ~6 600 messages |
+| `postfix.qmgr.messages_deferred` | ~6 600 and never drains, including across the restart; the rest of the 6 700 refused recipients never fit in the spool, and the worker stays blocked |
+| `newsletter.campaign.pending` | falls from 12 400 and stays above zero: a full spool blocks the worker |
 | `postfix.qmgr.spool_used_bytes` | reaches 20 GiB and stays pinned; brief dip after the restart |
 | `node_filesystem_avail_bytes{mountpoint="/var/spool"}` | approaches zero |
 | `dovecot.imap.command.duration{command="FETCH"}` | p95 rises ~20x on Monday |
@@ -67,7 +68,8 @@ facilitator's ground truth, condensed from `docs/answers.md` and `SCENARIO.md`.
 
 ## Numbers
 
-- Subscribers 12 400; blocked recipients 6 700; message 3 250 586 bytes.
+- Subscribers 12 400; blocked recipients 6 700 of which ~6 600 fit in the spool;
+  message 3 250 586 bytes.
 - Spool 20 GiB (21 474 836 480 bytes).
 - Active story 987 minutes (16 h 27 m); total story 7 037 minutes.
 - Detection gap for the shop: ~60 story-minutes.

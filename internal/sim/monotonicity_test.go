@@ -67,8 +67,10 @@ func TestBidirectionalSeriesAreGauges(t *testing.T) {
 	if len(pending) < 10 {
 		t.Fatalf("newsletter.campaign.pending emitted %d points", len(pending))
 	}
-	if maxValue(pending) <= 0 || pending[len(pending)-1].Value != 0 {
-		t.Fatalf("the campaign gauge should drain to zero: max %.0f, last %.0f",
+	// It must fall: the campaign hands its recipients over. It need not reach
+	// zero, because a full spool blocks the worker and that is the incident.
+	if maxValue(pending) <= 0 || pending[len(pending)-1].Value >= maxValue(pending) {
+		t.Fatalf("the campaign gauge never drained: max %.0f, last %.0f",
 			maxValue(pending), pending[len(pending)-1].Value)
 	}
 }

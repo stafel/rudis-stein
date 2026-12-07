@@ -14,12 +14,15 @@ import (
 func TestNewsletterOutcomesPartitionTheCampaign(t *testing.T) {
 	cases := []struct {
 		variant string
-		blocked float64
-		bounced float64
+		// blocked is a range, not a number: how many refused messages fit in the
+		// spool decides how many of the 6 700 recipients a 550 can stop, and the
+		// spool is the constraint.
+		blockedLo, blockedHi float64
+		bouncedLo, bouncedHi float64
 	}{
-		{variant: "leak-to-field", blocked: 6700, bounced: 0},
-		{variant: "bounce-storm", blocked: 0, bounced: 6700},
-		{variant: "clean-run", blocked: 0, bounced: 0},
+		{variant: "leak-to-field", blockedLo: 6500, blockedHi: 6700, bouncedLo: 0, bouncedHi: 0},
+		{variant: "bounce-storm", blockedLo: 0, blockedHi: 0, bouncedLo: 6500, bouncedHi: 6700},
+		{variant: "clean-run", blockedLo: 0, blockedHi: 0, bouncedLo: 0, bouncedHi: 0},
 	}
 	for _, tc := range cases {
 		rec, _ := runScenario(t, runConfig{variant: tc.variant})
@@ -29,22 +32,29 @@ func TestNewsletterOutcomesPartitionTheCampaign(t *testing.T) {
 			switch m.Name {
 			case "newsletter.recipients":
 				outcomes[m.Attrs["outcome"]] = m.Value
+			case "newsletter.campaign.pending":
+				outcomes["pending"] = m.Value
 			}
 		}
-		for _, gone := range []string{"sent", "pending"} {
+		for _, gone := range []string{"sent"} {
 			if _, ok := outcomes[gone]; ok {
 				t.Fatalf("%s: %q is still an outcome of the counter family", tc.variant, gone)
 			}
 		}
-		if got := outcomes["blocked"]; math.Abs(got-tc.blocked) > 0.5 {
-			t.Fatalf("%s: blocked = %.3f, want %.0f", tc.variant, got, tc.blocked)
+		if _, ok := outcomes["pending"]; !ok {
+			t.Fatalf("%s: no pending gauge, the partition cannot be checked", tc.variant)
 		}
-		if got := outcomes["bounced"]; math.Abs(got-tc.bounced) > 0.5 {
-			t.Fatalf("%s: bounced = %.3f, want %.0f", tc.variant, got, tc.bounced)
+		if got := outcomes["blocked"]; got < tc.blockedLo || got > tc.blockedHi {
+			t.Fatalf("%s: blocked = %.1f, want %.0f..%.0f", tc.variant, got, tc.blockedLo, tc.blockedHi)
 		}
-		total := outcomes["blocked"] + outcomes["delivered"] + outcomes["bounced"]
-		if math.Abs(total-12400) > 0.5 {
-			t.Fatalf("%s: terminal outcomes sum to %.3f, want 12400 (%v)", tc.variant, total, outcomes)
+		if got := outcomes["bounced"]; got < tc.bouncedLo || got > tc.bouncedHi {
+			t.Fatalf("%s: bounced = %.1f, want %.0f..%.0f", tc.variant, got, tc.bouncedLo, tc.bouncedHi)
+		}
+		// The four fates account for every recipient the campaign addressed,
+		// including the ones the worker never got to hand over.
+		total := outcomes["blocked"] + outcomes["delivered"] + outcomes["bounced"] + outcomes["pending"]
+		if math.Abs(total-12400) > 1 {
+			t.Fatalf("%s: fates sum to %.1f, want 12400 (%v)", tc.variant, total, outcomes)
 		}
 	}
 }
