@@ -59,3 +59,30 @@ func TestLoginFailuresHaveADenominator(t *testing.T) {
 		}
 	}
 }
+
+// TestDescriptorsRiseWithTheQueue pins the direction of the "too many open
+// files" signature: on a real MTA descriptor usage grows with queued work, so a
+// series that falls while the queue fills teaches the wrong reflex.
+func TestDescriptorsRiseWithTheQueue(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	fds := findSeries(rec, "process_open_fds", nil)
+	maxFDs := findSeries(rec, "process_max_fds", nil)
+	if len(fds) == 0 || len(maxFDs) == 0 {
+		t.Fatal("descriptor series missing")
+	}
+	first, last := fds[0].Value, fds[len(fds)-1].Value
+	if last <= first {
+		t.Fatalf("descriptor usage fell from %.0f to %.0f while the queue filled", first, last)
+	}
+	limit := maxFDs[len(maxFDs)-1].Value
+	if limit <= 0 {
+		t.Fatalf("descriptor limit is %.0f", limit)
+	}
+	if last > limit {
+		t.Fatalf("open fds %.0f exceed the limit %.0f", last, limit)
+	}
+	if last < limit*0.8 {
+		t.Fatalf("usage peaked at %.0f of %.0f: no exhaustion to see", last, limit)
+	}
+}

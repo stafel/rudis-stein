@@ -143,9 +143,13 @@ type Snapshot struct {
 
 	// Node level
 	FilesystemAvail int64
-	FDLimit         int
-	CPULoad         float64 // cores busy at this instant
-	CPUSeconds      float64 // cumulative CPU seconds, integrated over story time
+	// OpenFDs is the descriptor usage of the mail server and FDMax the hard limit.
+	// A real exhaustion rises with queued work: every queue file and connection
+	// holds a descriptor.
+	OpenFDs    int
+	FDMax      int
+	CPULoad    float64 // cores busy at this instant
+	CPUSeconds float64 // cumulative CPU seconds, integrated over story time
 
 	// Tickets
 	TicketRate float64 // per minute at this instant
@@ -569,7 +573,17 @@ func (w *World) integrate() {
 			s.LoginFailure = 0.004
 		}
 		s.FilesystemAvail = f.SpoolMax - spoolUsed
-		s.FDLimit = 1024 - int(300*fullness)
+		// Descriptor pressure rises with the queue, the way it does on a real MTA:
+		// qmgr holds one descriptor per active delivery and one per queue file it
+		// is rewriting. At full spool the process is close to its hard limit.
+		s.FDMax = 1024
+		s.OpenFDs = 180 + int(820*fullness)
+		if localBlocked {
+			s.OpenFDs += 20
+		}
+		if s.OpenFDs > s.FDMax {
+			s.OpenFDs = s.FDMax
+		}
 		s.CPULoad = 0.2 + 3.1*fullness
 		if localBlocked {
 			s.CPULoad += 0.8

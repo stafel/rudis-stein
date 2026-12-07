@@ -56,6 +56,7 @@ DOCUMENTED_METRICS = {
     "node_filesystem_avail_bytes": "DESIGN §7",
     "node_cpu_seconds_total": "DESIGN §7",
     "process_open_fds": "DESIGN §7",
+    "process_max_fds": "DESIGN §7 (node_exporter's process collector shape)",
 }
 
 # Families the documentation promises that the emitter does not produce. Kept as

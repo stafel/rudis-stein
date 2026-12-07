@@ -294,9 +294,17 @@ func Families() []Family {
 			Doc: "CPU saturation while the spool is rewritten",
 		},
 		{
+			// Descriptor pressure rises with the queue: the usual "too many open
+			// files" signature is that it does, and a series that falls while the
+			// queue grows teaches the opposite reflex.
 			Name: "process_open_fds", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "{file_descriptor}", Cardinality: 5,
-			Doc: "descriptor exhaustion during the loop",
+			Doc: "descriptor usage, rising toward the limit as the spool fills",
+		},
+		{
+			Name: "process_max_fds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{file_descriptor}", Cardinality: 2,
+			Doc: "hard descriptor limit, the ceiling the usage is read against",
 		},
 	}
 }
