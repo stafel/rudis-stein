@@ -844,6 +844,17 @@ func (e *engine) observeServer(service, route, status string, start, end time.Ti
 	ev.serverCount[key]++
 }
 
+// serverAttrs is the dimension set of every server-side HTTP family, so the
+// count and the duration of a service can always be joined.
+func (e *engine) serverAttrs(service, route, status string) map[string]string {
+	return map[string]string{
+		"http.request.method":       methodForRoute(route),
+		"http.route":                route,
+		"http.response.status_code": status,
+		"server.address":            e.serverAddress(service),
+	}
+}
+
 // serverAddress is the host a service answers on, which is what a server-side
 // histogram reports. Two tiers of one request must not share it, or their series
 // would be indistinguishable.
@@ -1266,17 +1277,16 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	out := make([]emit.Metric, 0, 128)
 
 	// --- HTTP -----------------------------------------------------------------
+	// Both families of one service carry the same dimensions. A count without
+	// http.request.method or server.address cannot be joined with the duration,
+	// and a join that silently drops series is worse than no join at all.
 	for _, key := range sortedKeys(ev.httpDur) {
 		route, status, _ := cut3(key)
 		out = append(out, emit.Metric{
 			Service: model.ServiceShopWeb, Name: "http.server.request.duration",
 			Unit: "s", Instrument: model.Histogram,
 			Time: ts, Start: ts.Add(-e.in.Interval),
-			Attrs: map[string]string{
-				"http.route": route, "http.response.status_code": status,
-				"http.request.method": methodForRoute(route),
-				"server.address":      e.sc.Cast.ShopFQDN,
-			},
+			Attrs:     e.serverAttrs(model.ServiceShopWeb, route, status),
 			Histogram: ev.httpDur[key],
 		})
 	}
@@ -1287,7 +1297,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Service: model.ServiceShopWeb, Name: "http.server.request.count",
 			Unit: "{request}", Instrument: model.Counter,
 			Time: ts, Start: e.runStart, Value: e.cumHTTP[key],
-			Attrs: map[string]string{"http.route": route, "http.response.status_code": status},
+			Attrs: e.serverAttrs(model.ServiceShopWeb, route, status),
 		})
 	}
 
@@ -1299,16 +1309,10 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// the services it calls. Identical label sets, so the two can be joined.
 	for _, key := range sortedKeys(ev.serverDur) {
 		service, route, status, _ := cut4(key)
-		attrs := map[string]string{
-			"http.request.method":       methodForRoute(route),
-			"http.route":                route,
-			"http.response.status_code": status,
-			"server.address":            e.serverAddress(service),
-		}
 		out = append(out, emit.Metric{
 			Service: service, Name: "http.server.request.duration", Unit: "s",
 			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
-			Attrs: attrs, Histogram: ev.serverDur[key],
+			Attrs: e.serverAttrs(service, route, status), Histogram: ev.serverDur[key],
 		})
 	}
 	for _, key := range sortedKeys(ev.serverCount) {
@@ -1317,12 +1321,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		out = append(out, emit.Metric{
 			Service: service, Name: "http.server.request.count", Unit: "{request}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumServer[key],
-			Attrs: map[string]string{
-				"http.request.method":       methodForRoute(route),
-				"http.route":                route,
-				"http.response.status_code": status,
-				"server.address":            e.serverAddress(service),
-			},
+			Attrs: e.serverAttrs(service, route, status),
 		})
 	}
 

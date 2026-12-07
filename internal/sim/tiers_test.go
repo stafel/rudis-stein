@@ -67,8 +67,8 @@ func TestServerFamiliesShareTheirLabels(t *testing.T) {
 			labels[m.Service][k] = true
 		}
 	}
-	// shop-web is the remaining known issue: its count lacks method and address.
-	for _, svc := range []string{model.ServiceShopAPI, model.ServiceCatalog, model.ServiceCart} {
+	for _, svc := range []string{model.ServiceShopWeb, model.ServiceShopAPI,
+		model.ServiceCatalog, model.ServiceCart} {
 		for _, want := range []string{"http.request.method", "http.route",
 			"http.response.status_code", "server.address"} {
 			if !labels[svc][want] {
