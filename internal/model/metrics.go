@@ -157,7 +157,7 @@ func Families() []Family {
 			Name: "delivery.pipeline.duration", Service: ServiceDelivery, Instrument: Histogram,
 			Unit: "s", Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1800, 3600},
 			Cardinality: 2,
-			Doc: "pipeline duration by result",
+			Doc:         "pipeline duration by result",
 		},
 		{
 			// The SLO the shop is judged on. A burn-rate alert is the signal an SRE
@@ -219,7 +219,7 @@ func Families() []Family {
 			Name: "newsletter.job.duration", Service: ServiceNewsletter, Instrument: Histogram,
 			Unit: "s", Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1800, 3600},
 			Cardinality: 2,
-			Doc: "batch job duration by outcome; blocked means the spool stopped the worker",
+			Doc:         "batch job duration by outcome; blocked means the spool stopped the worker",
 		},
 		{
 			// The relay is a service in its own right, so it carries its own
