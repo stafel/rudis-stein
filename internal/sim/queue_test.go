@@ -52,3 +52,46 @@ func TestQueueAgeGrows(t *testing.T) {
 		}
 	}
 }
+
+// TestHostMetricsLookLikeNodeExporter pins the shape that decides whether these
+// series can be joined with the cluster's own node_exporter: one series per cpu
+// and mode, one per filesystem, and no per-process label the process collector
+// could not produce.
+func TestHostMetricsLookLikeNodeExporter(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	modes := map[string]bool{}
+	cpus := map[string]bool{}
+	for _, m := range rec.metrics {
+		if m.Name != "node_cpu_seconds_total" {
+			continue
+		}
+		modes[m.Attrs["mode"]] = true
+		cpus[m.Attrs["cpu"]] = true
+		if m.Attrs["cpu"] == "" {
+			t.Fatal("node_cpu_seconds_total without a cpu label")
+		}
+		if m.Attrs["mode"] == "" {
+			t.Fatal("node_cpu_seconds_total without a mode label")
+		}
+	}
+	if len(modes) < 3 || !modes["idle"] {
+		t.Fatalf("cpu modes %v: a node reports idle alongside the busy ones", modes)
+	}
+	if len(cpus) < 2 {
+		t.Fatalf("only %d cpus reported", len(cpus))
+	}
+
+	mounts := map[string]bool{}
+	for _, m := range rec.metrics {
+		if m.Name == "node_filesystem_avail_bytes" {
+			mounts[m.Attrs["mountpoint"]] = true
+		}
+		if m.Name == "process_open_fds" && m.Attrs["process"] != "" {
+			t.Fatalf("process_open_fds is labelled by process name: %v", m.Attrs)
+		}
+	}
+	if !mounts["/var/spool"] || len(mounts) < 2 {
+		t.Fatalf("filesystems %v: the spool and the rest of the host have to be there", mounts)
+	}
+}

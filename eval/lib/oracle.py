@@ -859,11 +859,15 @@ class Oracle:
                 "node_cpu_seconds_total", "mode")}
             if values == {"user"}:
                 issues.append("node_cpu_seconds_total only reports mode=user (no idle/system/iowait)")
-        fs_devices = {v["value"] for v in self.view.metrics.label_values(
+        mountpoints = {v["value"] for v in self.view.metrics.label_values(
             "node_filesystem_avail_bytes", "mountpoint")} if self._series_any(
             "node_filesystem_avail_bytes") else set()
-        if fs_devices and fs_devices != {"/var/spool"}:
-            issues.append(f"unexpected mountpoints {fs_devices}")
+        # A real exporter lists every filesystem; a capture with a single one
+        # cannot be joined with the cluster's node_exporter.
+        if mountpoints and "/var/spool" not in mountpoints:
+            issues.append(f"the spool is not among the mountpoints {mountpoints}")
+        elif len(mountpoints) < 2:
+            issues.append(f"only one filesystem is reported: {mountpoints}")
         fd_labels = {row["label"] for row in self.view.metrics.labels("process_open_fds")}
         if "process" in fd_labels:
             issues.append("process_open_fds is labelled by process name; node_exporter cannot do that")

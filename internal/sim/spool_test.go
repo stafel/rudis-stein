@@ -19,8 +19,17 @@ func TestSpoolAndQueueDescribeOneDisk(t *testing.T) {
 		byTime := map[int64]map[string]emit.Metric{}
 		for _, m := range rec.metrics {
 			switch m.Name {
-			case "postfix.qmgr.spool_used_bytes", "postfix.qmgr.queue_bytes",
-				"node_filesystem_avail_bytes":
+			case "postfix.qmgr.spool_used_bytes", "postfix.qmgr.queue_bytes":
+				k := m.Time.UnixNano()
+				if byTime[k] == nil {
+					byTime[k] = map[string]emit.Metric{}
+				}
+				byTime[k][m.Name] = m
+			case "node_filesystem_avail_bytes":
+				// The spool is one of several mountpoints; the others have room.
+				if m.Attrs["mountpoint"] != "/var/spool" {
+					continue
+				}
 				k := m.Time.UnixNano()
 				if byTime[k] == nil {
 					byTime[k] = map[string]emit.Metric{}

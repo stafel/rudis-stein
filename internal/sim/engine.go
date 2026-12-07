@@ -1531,29 +1531,70 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	)
 
 	// --- node -----------------------------------------------------------------
-	// node_exporter metric names, and the lab cluster runs a real node_exporter.
-	// What keeps the two apart is the `instance` label, which the collector
-	// derives from the resource's service.instance.id - a datapoint attribute
-	// called "instance" is dropped, so it is not set here. fstype and device are
-	// what a real exporter reports.
+	// The shape a real node_exporter exports, because the lab cluster runs one:
+	// one CPU series per core and mode, one filesystem series per mountpoint, and
+	// no per-process labelling (the process collector reports the exporter's own
+	// descriptors, not another process'). What keeps these apart from the
+	// cluster's own series is the `instance` label, which the collector derives
+	// from the resource's service.instance.id.
+	for cpu := 0; cpu < numCPUs; cpu++ {
+		for mode := 0; mode < numCPUModes; mode++ {
+			out = append(out, emit.Metric{
+				Service: model.ServiceMail01, Name: "node_cpu_seconds_total", Unit: "s",
+				Instrument: model.Counter, Time: ts, Start: e.runStart,
+				Value: cur.CPUSecondsByMode[mode] / numCPUs,
+				Attrs: map[string]string{
+					"cpu":       strconv.Itoa(cpu),
+					"mode":      CPUModes[mode],
+					"host.name": e.sc.Cast.MailHost,
+				},
+			})
+		}
+	}
+	for _, fs := range e.filesystems(cur) {
+		out = append(out, emit.Metric{
+			Service: model.ServiceMail01, Name: "node_filesystem_avail_bytes", Unit: "By",
+			Instrument: model.Gauge, Time: ts, Value: float64(fs.avail),
+			Attrs: map[string]string{
+				"mountpoint": fs.mountpoint, "device": fs.device, "fstype": fs.fstype,
+				"host.name": e.sc.Cast.MailHost,
+			},
+		})
+	}
 	out = append(out,
-		emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_avail_bytes", Unit: "By",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.FilesystemAvail),
-			Attrs: map[string]string{"mountpoint": "/var/spool", "device": "/dev/vdb1", "fstype": "ext4",
-				"host.name": e.sc.Cast.MailHost}},
+		// node_exporter reports the exporter's own descriptor usage with no
+		// process label; the mail server's own descriptors come from Postfix, so
+		// the name says whose they are.
 		emit.Metric{Service: model.ServiceMail01, Name: "process_open_fds", Unit: "{file_descriptor}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.OpenFDs),
-			Attrs: map[string]string{"process": "postfix/qmgr", "host.name": e.sc.Cast.MailHost}},
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "process_max_fds", Unit: "{file_descriptor}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.FDMax),
-			Attrs: map[string]string{"process": "postfix/qmgr", "host.name": e.sc.Cast.MailHost}},
-		emit.Metric{Service: model.ServiceMail01, Name: "node_cpu_seconds_total", Unit: "s",
-			Instrument: model.Counter, Time: ts, Start: e.runStart,
-			Value: cur.CPUSeconds,
-			Attrs: map[string]string{"mode": "user", "host.name": e.sc.Cast.MailHost}},
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 	)
 
 	return out
+}
+
+// mountFS is one filesystem of the mail host. Only the spool matters to the
+// incident; the others exist so the host looks like a host and so a query for
+// "the disk" has to say which one it means.
+type mountFS struct {
+	mountpoint string
+	device     string
+	fstype     string
+	avail      int64
+}
+
+// filesystems lists the mountpoints the node exporter would report. The spool is
+// the one that fills; the rest have room to spare.
+func (e *engine) filesystems(cur Snapshot) []mountFS {
+	const gib = int64(1024 * 1024 * 1024)
+	return []mountFS{
+		{"/var/spool", "/dev/vdb1", "ext4", cur.FilesystemAvail},
+		{"/", "/dev/vda1", "ext4", 18 * gib},
+		{"/var/log", "/dev/vdc1", "ext4", 5 * gib},
+	}
 }
 
 // ---------------------------------------------------------------------------

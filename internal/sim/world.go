@@ -63,6 +63,23 @@ const (
 // error ratio possible. The index is the label value; the enhanced DSN class
 // (2.x.x/4.x.x/5.x.x) follows from the first digit and is not repeated as a
 // second label.
+// NodeCPU describes the host the collector runs on: four cores, and the modes a
+// real node_exporter reports for each of them. Sliced this way the CPU counter
+// can be joined with the cluster's own node_exporter instead of colliding with it.
+const numCPUs = 4
+
+// CPU modes, in the order every tooling displays them.
+const (
+	cpuUser = iota
+	cpuSystem
+	cpuIOWait
+	cpuIdle
+	numCPUModes
+)
+
+// CPUModes are the label values for node_cpu_seconds_total.
+var CPUModes = [numCPUModes]string{"user", "system", "iowait", "idle"}
+
 const (
 	replyOK       = 0 // 250, accepted
 	replyTempFail = 1 // 450, try again later
@@ -150,6 +167,9 @@ type Snapshot struct {
 	FDMax      int
 	CPULoad    float64 // cores busy at this instant
 	CPUSeconds float64 // cumulative CPU seconds, integrated over story time
+	// CPUSecondsByMode is the same total broken down the way node_exporter
+	// reports it: one series per cpu and mode.
+	CPUSecondsByMode [numCPUModes]float64
 
 	// Tickets
 	TicketRate float64 // per minute at this instant
@@ -321,6 +341,7 @@ func (w *World) integrate() {
 
 		// cumulative counters
 		cpuSeconds float64
+		cpuByMode  [numCPUModes]float64
 		sends      float64
 		inbound    float64
 		delivered  float64
@@ -593,6 +614,20 @@ func (w *World) integrate() {
 		// time instead made the counter fall when the load fell after the restart.
 		cpuSeconds += s.CPULoad * dt
 		s.CPUSeconds = cpuSeconds
+		// The same seconds, split over the modes a node reports. Busy time is
+		// mostly user time with a little system and iowait on a spool that is
+		// being rewritten; everything else is idle.
+		busy := s.CPULoad
+		if busy > numCPUs {
+			busy = numCPUs
+		}
+		cpuByMode[cpuUser] += busy * 0.75 * dt
+		cpuByMode[cpuSystem] += busy * 0.15 * dt
+		cpuByMode[cpuIOWait] += busy * 0.10 * dt
+		cpuByMode[cpuIdle] += (numCPUs - busy) * dt
+		for m := range cpuByMode {
+			s.CPUSecondsByMode[m] = cpuByMode[m]
+		}
 
 		// ---- snapshot ---------------------------------------------------------------------
 		inFlight := 0
