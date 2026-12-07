@@ -502,7 +502,7 @@ why the counters are labelled the way they are:
 |---|---|---|
 | Browsing and checkout | availability | `1 - (5xx rate / all requests)` over `http_server_request_count_total` |
 | Order confirmations | deliverability | `250 / (250+450+550)` over `smtp_delivery_attempts_total` |
-| Shared mailboxes | delivery | rate of `postfix_local_deliveries_total` against `postfix_smtpd_messages_received_total` |
+| Shared mailboxes | delivery | `postfix_local_status_total{status="sent"}` over the total of `sent`+`deferred` |
 
 Add a fourth if the group is strong: **relay acceptance**,
 `messaging_client_messages_sent_total{smtp_outcome="accepted"}` over the total for
@@ -558,9 +558,10 @@ is ~0, so any threshold above the noise fires immediately at the first 550.
 (`node_filesystem_files_free`), so a "disk full of inodes" alert is unimplementable
 — the spool fills on bytes, not inodes, so nothing is lost here, but say it
 explicitly. And a burn-rate alert on *local delivery* cannot be formed without a
-failure counter for it: `postfix_local_deliveries_total` counts successes only, so
-delivery stopping is a flatline rather than a ratio. Both are upstream gaps, not
-student mistakes.
+failure counter for it. It has one: `postfix_local_status_total{status}` partitions
+the fates, so the ratio is a division. Counting only successes (an earlier
+version of this dataset did) makes delivery stopping a flatline that says nothing
+about why, which is not something a student can alert on.
 
 **F. Proving it fires.** Grafana alert rules evaluate at "now", and the capture is
 a finished replay, so a rule only fires while data is still arriving. Pinning the

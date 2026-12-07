@@ -63,7 +63,7 @@ DOCUMENTED_METRICS = {
     "dovecot.imap.login.attempts": "DESIGN §7 (the denominator failures are a rate of)",
     "dovecot.imap.login.failures": "DESIGN §7",
     "postfix.smtpd.messages_received_total": "DESIGN §7 (the headline symptom, measurable)",
-    "postfix.local.deliveries_total": "DESIGN §7 (the headline symptom, measurable)",
+    "postfix.local.status_total": "DESIGN §7 (the headline symptom, and the delivery SLI)",
     "node_filesystem_avail_bytes": "DESIGN §7",
     "node_cpu_seconds_total": "DESIGN §7",
     "process_open_fds": "DESIGN §7",

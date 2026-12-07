@@ -1822,9 +1822,16 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total", Unit: "{message}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Inbound,
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
-		emit.Metric{Service: model.ServiceMail01, Name: "postfix.local.deliveries_total", Unit: "{message}",
+		// Local delivery has two fates, and they partition what it was asked to
+		// do: `sent` is a mailbox write, `deferred` is one that could not happen.
+		// A success ratio is a division of these two, which is what makes "no new
+		// mail since Saturday" a number instead of a flatline.
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.local.status_total", Unit: "{message}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.LocalDelivered,
-			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+			Attrs: map[string]string{"status": "sent", "host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.local.status_total", Unit: "{message}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.LocalDeferred,
+			Attrs: map[string]string{"status": "deferred", "host.name": e.sc.Cast.MailHost}},
 	)
 
 	// --- node -----------------------------------------------------------------

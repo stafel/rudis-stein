@@ -362,9 +362,13 @@ func Families() []Family {
 			Doc: "messages the MTA accepted for delivery, campaign and ordinary mail together",
 		},
 		{
-			Name: "postfix.local.deliveries_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 2,
-			Doc: "messages written to a mailbox; stops on Saturday and never recovers",
+			// The mailbox-delivery fates. `sent` over the total is the delivery
+			// SLI, which is why this is one counter with disjoint label values
+			// rather than a success counter that flatlines and says nothing about
+			// why: on Saturday `sent` stops and `deferred` takes over.
+			Name: "postfix.local.status_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{message}", Cardinality: 4,
+			Doc: "mailbox delivery by fate: sent or deferred; their ratio is the delivery SLI",
 		},
 		{
 			Name: "node_filesystem_avail_bytes", Service: ServiceMail01, Instrument: Gauge,

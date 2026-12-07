@@ -14,7 +14,8 @@ func TestMailServerReportsWhatItReceivesAndDelivers(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
 	received := findSeries(rec, "postfix.smtpd.messages_received_total", nil)
-	delivered := findSeries(rec, "postfix.local.deliveries_total", nil)
+	delivered := findSeries(rec, "postfix.local.status_total",
+		map[string]string{"status": "sent"})
 	if len(received) == 0 || len(delivered) == 0 {
 		t.Fatalf("missing inbound series: received=%d delivered=%d", len(received), len(delivered))
 	}
@@ -126,5 +127,45 @@ func TestHelpdeskHasAMeasurableRate(t *testing.T) {
 	if peak < quiet*2 {
 		t.Fatalf("peak %.0f vs median %.0f tickets per scrape: no ramp for the detection gap",
 			peak, quiet)
+	}
+}
+
+// TestLocalDeliveryHasASuccessRatio is the delivery SLI. A success counter on its
+// own flatlines and says nothing about why; with the fates labelled, the ratio is
+// a division and the `deferred` half dates the moment delivery stopped.
+func TestLocalDeliveryHasASuccessRatio(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	sent := findSeries(rec, "postfix.local.status_total", map[string]string{"status": "sent"})
+	deferred := findSeries(rec, "postfix.local.status_total", map[string]string{"status": "deferred"})
+	if len(sent) < 10 || len(deferred) < 10 {
+		t.Fatalf("local delivery fates: sent=%d deferred=%d", len(sent), len(deferred))
+	}
+
+	var firstDeferred int = -1
+	for i, m := range deferred {
+		if m.Value > 0 {
+			firstDeferred = i
+			break
+		}
+	}
+	if firstDeferred < 0 {
+		t.Fatal("nothing was ever deferred, so the failure half of the ratio is empty")
+	}
+	// Before the failure the ratio is 1 (everything delivered); after it the
+	// numerator stops moving while the denominator keeps growing.
+	if got := sent[firstDeferred-1].Value; got <= 0 {
+		t.Fatalf("no successful delivery before the failure (%.0f)", got)
+	}
+	ratioBefore := sent[firstDeferred-1].Value /
+		(sent[firstDeferred-1].Value + deferred[firstDeferred-1].Value)
+	lastSent := sent[len(sent)-1].Value
+	lastDeferred := deferred[len(deferred)-1].Value
+	ratioAfter := lastSent / (lastSent + lastDeferred)
+	if ratioBefore < 0.99 {
+		t.Fatalf("the ratio starts at %.3f, want ~1 while delivery works", ratioBefore)
+	}
+	if ratioAfter > ratioBefore/2 {
+		t.Fatalf("the ratio went from %.3f to %.3f: the failure half is not visible", ratioBefore, ratioAfter)
 	}
 }

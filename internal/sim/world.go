@@ -179,6 +179,10 @@ type Snapshot struct {
 	CampaignLeft   float64
 	Inbound        float64 // cumulative messages handed to the MTA
 	LocalDelivered float64 // cumulative messages written to a mailbox
+	// LocalDeferred is the complement: local messages that could not be written.
+	// Sent + deferred is what local delivery was asked to do, which is the
+	// denominator a delivery SLI needs.
+	LocalDeferred  float64
 	Sends          float64 // cumulative SMTP transactions started
 	DeliveredTotal float64 // cumulative
 	BouncedTotal   float64 // cumulative
@@ -402,10 +406,12 @@ func (w *World) integrate() {
 		orders      float64
 		revenue     float64
 		carts       float64
-		// localDelivered counts mail that reached a mailbox. The headline symptom
-		// of the incident is that it stops, and without it the only evidence is
-		// the absence of something.
+		// localDelivered and localDeferred count mailbox fates. The headline
+		// symptom is that delivery stops, and a flatline is only a symptom if its
+		// complement is visible: the two partition what local delivery was asked
+		// to hand over, so their ratio is the delivery SLI.
 		localDelivered float64
+		localDeferred  float64
 
 		// newly blocked messages per step, needed for the retry ladder
 		newBlocked = make([]float64, len(w.samples))
@@ -541,6 +547,7 @@ func (w *World) integrate() {
 			// Nothing can be written to the spool: every inbound local message defers.
 			inbound += rate * dt
 			deferred += rate * dt
+			localDeferred += rate * dt
 		} else {
 			inbound += rate * dt
 			localDelivered += rate * dt
@@ -738,6 +745,7 @@ func (w *World) integrate() {
 		s.CampaignLeft = campaignLeft
 		s.Inbound = inbound
 		s.LocalDelivered = localDelivered
+		s.LocalDeferred = localDeferred
 		s.Sends = sends
 		s.DeliveredTotal = delivered
 		s.BouncedTotal = bounced

@@ -798,7 +798,7 @@ class Oracle:
         c.expected = "counters with a dimensionless {thing} unit report whole units"
         c.actual = ("; ".join(f"{r[0]}: {r[1]} fractional samples" for r in rows)
                     or "every count of things is an integer")
-        c.evidence = [{"query": "postfix.local.deliveries_total"},
+        c.evidence = [{"query": 'postfix.local.status_total{status="sent"}'},
                       {"query": "newsletter.recipients"},
                       {"query": "shop.orders.completed"}]
         c.status = "fail" if rows else "pass"
