@@ -110,11 +110,16 @@ type Snapshot struct {
 	CartsAbandoned float64 // cumulative
 
 	// Mail
-	QueueActive     int
-	QueueDeferred   int
-	SpoolUsed       int64
-	SpoolFull       bool
-	LocalBlocked    bool
+	QueueActive   int
+	QueueDeferred int
+	SpoolUsed     int64
+	SpoolFull     bool
+	LocalBlocked  bool
+	// MailNoticed is true once the story has reached the point where staff
+	// realise mail is missing. The ticket subjects are gated on it, not on
+	// LocalBlocked: the machines knew on Saturday, the humans only noticed on
+	// Monday, and that gap is the incident's central teaching point.
+	MailNoticed     bool
 	IMAPLatency     float64
 	LoginFailure    float64
 	CampaignLeft    float64
@@ -544,6 +549,7 @@ func (w *World) integrate() {
 		s.SpoolUsed = spoolUsed
 		s.SpoolFull = spoolFull
 		s.LocalBlocked = localBlocked
+		s.MailNoticed = w.mailIsNoticed(story)
 		s.CampaignLeft = campaignLeft
 		s.Inbound = inbound
 		s.Sends = sends
@@ -574,6 +580,23 @@ func (w *World) integrate() {
 
 		w.samples[i] = s
 	}
+}
+
+// mailIsNoticed reports whether the humans have noticed the mail outage. It
+// starts with the imap-degradation phase (Monday), which is when the helpdesk
+// ramp begins; before it, customers do not talk about mail at all, even though
+// local delivery has been blocked since Saturday.
+func (w *World) mailIsNoticed(story time.Duration) bool {
+	if start := w.phaseStart("imap-degradation"); start >= 0 {
+		return story >= start
+	}
+	// A window clipped past that phase never sees it, so everything the window
+	// covers is already past the point of noticing - except the phases before it.
+	switch w.tl.PhaseAt(story).ID {
+	case "pre-deploy", "deploy", "campaign", "spam-loop", "gap-weekend":
+		return false
+	}
+	return true
 }
 
 // graceRestart reports whether the four-minute false-hope window after the MTA

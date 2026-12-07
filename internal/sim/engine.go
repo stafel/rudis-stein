@@ -858,7 +858,10 @@ func ticketSubject(r *rng.Source, snap Snapshot, at time.Duration, id int) (subj
 			{"Login im Kundenkonto nicht möglich", "normal", "1st-level"},
 			{"Doppelte Abbuchung nach Bestellversuch", "high", "2nd-level"},
 		}, "shop")
-	case snap.LocalBlocked:
+	case snap.LocalBlocked && snap.MailNoticed:
+		// Only once the helpdesk has noticed. Before that the mailboxes are
+		// already refusing deliveries, but nobody has connected the dots - that
+		// detection gap is the lesson, so a Saturday ticket may not mention mail.
 		return pick([][3]string{
 			{"E-Mail-Client reagiert nicht", "high", "2nd-level"},
 			{"Postfach empfängt seit Samstag keine neuen Mails", "normal", "2nd-level"},
