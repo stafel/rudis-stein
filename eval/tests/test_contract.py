@@ -1,0 +1,94 @@
+"""Guard rails between the documentation, the oracle and the Go model.
+
+The oracle's expectations are a hand-written transcription of the documentation.
+That is only useful if the transcription does not drift silently, so these tests
+cross-check it against the Go source and against the answer key. They run without
+a capture and without a model, which makes them cheap enough for every commit.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from lib import expectations as exp
+
+
+def _go_metrics() -> set[str]:
+    text = (ROOT / "internal" / "model" / "metrics.go").read_text()
+    return set(re.findall(r'Name:\s*"([a-z0-9_.]+)"', text))
+
+
+def _go_services() -> set[str]:
+    text = (ROOT / "internal" / "model" / "metrics.go").read_text()
+    return set(re.findall(r'Service\w+\s*=\s*"([a-z0-9-]+)"', text))
+
+
+def test_every_documented_metric_is_declared_in_the_go_model():
+    documented = set(exp.DOCUMENTED_METRICS)
+    declared = _go_metrics()
+    assert documented <= declared, f"documented but not declared: {documented - declared}"
+
+
+def test_every_declared_metric_is_documented():
+    documented = set(exp.DOCUMENTED_METRICS)
+    declared = _go_metrics()
+    assert declared <= documented, f"declared but undocumented: {declared - documented}"
+
+
+def test_service_list_matches_the_go_model():
+    assert set(exp.SERVICES) == _go_services()
+
+
+def test_untraced_services_are_a_subset_of_the_cast():
+    assert set(exp.UNTRACED_SERVICES) <= set(exp.SERVICES)
+
+
+def test_known_issues_are_well_formed():
+    raw = yaml.safe_load((ROOT / "eval" / "oracle" / "known_issues.yaml").read_text())
+    issues = raw["issues"]
+    ids = [i["id"] for i in issues]
+    assert len(ids) == len(set(ids)), "duplicate known-issue ids"
+    for issue in issues:
+        assert issue["title"].strip()
+        assert issue["category"] in {"wrong_data", "missing_data", "contradiction",
+                                     "misleading", "unrealistic", "naming", "semconv",
+                                     "other"}
+        assert issue["severity"] in {"critical", "high", "medium", "low"}
+        assert isinstance(issue.get("aliases", []), list)
+
+
+def test_answer_key_mentions_the_numbers_the_oracle_checks():
+    key = (ROOT / "eval" / "oracle" / "answer_key.md").read_text().lower()
+    for value in ("12 400", "6 700", "20 gib", "60 story-minutes", "restart relief"):
+        assert value in key, f"the answer key no longer states {value!r}"
+
+
+def test_brief_does_not_leak_the_diagnosis():
+    brief = (ROOT / "eval" / "briefs" / "leak-to-field.md").read_text().lower()
+    for forbidden in ("spool", "retry_on_550", "to_field", "delete from", "3.1 mb",
+                      "12 400", "12400", "550 5.7.1", "enospc"):
+        assert forbidden not in brief, f"the brief leaks {forbidden!r}"
+
+
+def test_prompts_exist_and_are_non_trivial():
+    for name in ("investigator_system.md", "investigator_json_protocol.md",
+                 "final_answer_nudge.md", "judge_system.md"):
+        text = (ROOT / "eval" / "prompts" / name).read_text()
+        assert len(text) > 200, f"{name} looks empty"
+
+
+def test_config_example_parses_and_has_the_settings_users_must_fill_in():
+    cfg = yaml.safe_load((ROOT / "eval" / "config.example.yaml").read_text())
+    assert "base_url" in cfg["llm"] and "model" in cfg["llm"]
+    for key in ("max_wall_seconds", "max_total_tokens", "max_tool_calls"):
+        assert key in cfg["budgets"]
+    assert cfg["capture"]["sim_tags"] is False
+    assert cfg["capture"]["window"] == "45m"

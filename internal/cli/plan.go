@@ -217,6 +217,11 @@ common flags:
   --otlp-tls             force TLS for a bare host:port endpoint
   --otlp-ca PATH         PEM bundle with the CA that signed the collector certificate
   --otlp-skip-verify     do not verify the collector certificate (lab only)
+  --capture DIR          write the OTLP records as JSONL instead of sending them
+                         (no collector, no network; used by the evaluation harness)
+  --simtags              keep the shop_sim.* identity attributes on every resource
+                         (off by default, so an evaluation run cannot read its own
+                         fault variant off the data)
   --volume F             traffic multiplier (default: profile vm = 1.0)
   --nasty LIST           opt-in traps: cardinality, spam, uncorrelated, noisy-events, all
 

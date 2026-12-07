@@ -55,10 +55,19 @@ type Options struct {
 	OTLPTLS   bool
 	OTLPCA    string
 	OTLPSkip  bool
-	From      string
-	To        string
-	Phase     string
-	KeepIdle  bool
+	// Capture, when set, writes the OTLP records to that directory as JSONL
+	// instead of sending them. No collector and no network are needed, which is
+	// what lets the evaluation harness run on a machine without a container
+	// runtime.
+	Capture string
+	// SimTags keeps the shop_sim.* identity attributes. They are off by default
+	// so that an evaluation agent cannot read the fault variant off the resource
+	// instead of investigating the data.
+	SimTags  bool
+	From     string
+	To       string
+	Phase    string
+	KeepIdle bool
 
 	Volume  float64
 	Profile string
@@ -85,6 +94,8 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	fs.BoolVar(&o.OTLPTLS, "otlp-tls", false, "force TLS for a bare host:port endpoint")
 	fs.StringVar(&o.OTLPCA, "otlp-ca", "", "PEM bundle with the CA that signed the collector certificate (default: system roots)")
 	fs.BoolVar(&o.OTLPSkip, "otlp-skip-verify", false, "do not verify the collector certificate (lab only)")
+	fs.StringVar(&o.Capture, "capture", "", "write OTLP records as JSONL into this directory instead of sending them (no collector needed)")
+	fs.BoolVar(&o.SimTags, "simtags", false, "keep the shop_sim.* identity attributes (off by default: an evaluation run must not name its own variant)")
 	fs.StringVar(&o.From, "from", "", "start at this story offset, e.g. 2h")
 	fs.StringVar(&o.To, "to", "", "stop at this story offset")
 	fs.StringVar(&o.Phase, "phase", "", "start at the given phase id and run to the end")
@@ -123,6 +134,8 @@ type Runtime struct {
 	Nasty map[string]bool
 	// StoryFrom is the story offset the (possibly clipped) run starts at.
 	StoryFrom time.Duration
+	// SimTags is the effective identity-attribute switch (--simtags).
+	SimTags bool
 }
 
 // NastyAll lists every trap, for `--nasty all`.
@@ -169,7 +182,7 @@ func Resolve(o Options, defaultSpeed string) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	rt := &Runtime{Scenario: sc, Resolution: res, Seed: seed, StoryFrom: from}
+	rt := &Runtime{Scenario: sc, Resolution: res, Seed: seed, StoryFrom: from, SimTags: o.SimTags}
 
 	if from > 0 || (to > 0 && to < tl.Story) {
 		if o.Anchor == "historical" {
@@ -252,8 +265,8 @@ func Resolve(o Options, defaultSpeed string) (*Runtime, error) {
 		return nil, err
 	}
 
-	if o.OTLP == "" {
-		return nil, fmt.Errorf("--otlp endpoint is required")
+	if o.OTLP == "" && o.Capture == "" {
+		return nil, fmt.Errorf("--otlp endpoint or --capture directory is required")
 	}
 	// Validate the endpoint here so that plan and --dry-run fail on a typo
 	// instead of only the run that actually dials.

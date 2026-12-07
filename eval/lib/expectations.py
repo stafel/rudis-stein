@@ -1,0 +1,127 @@
+"""What the documentation promises, and what the scenario says should happen.
+
+These expectations are transcribed from ``SCENARIO.md``, ``DESIGN.md`` and
+``docs/answers.md`` for the default variant ``leak-to-field``. They are the
+oracle's source of truth, which is why they live in their own module: when the
+simulator changes, this file is what has to be updated deliberately, and a
+mismatch between this file and the emitted data is a finding rather than a test
+failure someone can quietly delete.
+
+Tests in ``eval/tests`` check that this list stays in step with the Go model
+(``internal/model/metrics.go``), so a renamed metric cannot silently drop out of
+the contract.
+"""
+
+from __future__ import annotations
+
+SERVICES = [
+    "shop-web", "shop-api", "catalog", "cart", "checkout", "customer",
+    "newsletter-worker", "mail-relay", "mail01", "postgres", "delivery",
+    "ticketing",
+]
+
+# Services that must never emit spans: Postfix/Dovecot have no OTel
+# instrumentation, and the helpdesk is a bought product. This asymmetry is the
+# lesson, not an omission.
+UNTRACED_SERVICES = ["mail01", "ticketing"]
+
+# Metric families the documentation names. ``documents`` is where a claim comes
+# from, so a failure can point the author at the sentence that is now wrong.
+DOCUMENTED_METRICS = {
+    "http.server.request.duration": "DESIGN §7",
+    "http.server.request.count": "DESIGN §7",
+    "http.client.request.duration": "DESIGN §7",
+    "db.client.query.duration": "DESIGN §7",
+    "db.client.connections.usage": "SCENARIO §4",
+    "shop.orders.completed": "SCENARIO §4",
+    "shop.revenue.total": "docs/answers §7",
+    "shop.cart.abandoned": "DESIGN §7",
+    "newsletter.recipients": "SCENARIO §4",
+    "newsletter.campaign.duration": "DESIGN §7",
+    "messaging.client.messages.sent": "DESIGN §7",
+    "messaging.client.send.duration": "DESIGN §7",
+    "postfix.qmgr.messages": "DESIGN §7",
+    "postfix.qmgr.messages_deferred": "DESIGN §7",
+    "postfix.qmgr.queue_bytes": "DESIGN §7",
+    "postfix.qmgr.spool_used_bytes": "SCENARIO §4",
+    "smtp.delivery.attempts_total": "DESIGN §7.2",
+    "smtp.delivery.result_total": "DESIGN §7.2",
+    "dovecot.imap.command.duration": "DESIGN §7",
+    "dovecot.imap.login.failures": "DESIGN §7",
+    "node_filesystem_avail_bytes": "DESIGN §7",
+    "node_cpu_seconds_total": "DESIGN §7",
+    "process_open_fds": "DESIGN §7",
+}
+
+# Families the documentation promises that the emitter does not produce. Kept as
+# a separate list so the oracle reports "documented but absent" instead of simply
+# not checking. Emptying this list is a fix; deleting it is a regression.
+DOCUMENTED_WITHOUT_EMITTER = {
+    "newsletter.job.duration": "SCENARIO §4 (deploy phase) names it; no emitter exists",
+    "delivery.build.failures": "SCENARIO §4 (artifact-rescue) names it; no emitter exists",
+    "postfix.qmgr.queue_age_seconds": "docs/answers stretch B calls it the missing signal",
+    "slo.error_budget.remaining": "docs/answers §9 discusses burn rate; no SLO series exists",
+}
+
+DOCUMENTED_SPANS = {
+    "newsletter campaign": "DESIGN §7",
+    "newsletter test send": "DESIGN §7",
+    "SMTP submit": "DESIGN §7",
+    "pipeline #1184": "SCENARIO §4 deploy",
+    "pipeline #1189": "SCENARIO §4 outage-noticed",
+    "pipeline #1190": "SCENARIO §4 artifact-rescue",
+    "POST /checkout": "SCENARIO §4 pre-deploy",
+    "POST /api/v1/support": "SCENARIO §4",
+    "send password reset": "DESIGN §7",
+}
+
+# Log statements that only exist in one fault mode. `bounce_after_5xx` is the
+# variant that honours a permanent rejection, so it is the only one that produces
+# a DSN. The oracle skips these unless the capture declares the matching axis.
+VARIANT_LOG_MARKERS = {
+    "mta_fault=bounce_after_5xx": {
+        "sender non-delivery notification": "SCENARIO §3.1 bounce-storm path",
+        "from=<>": "SCENARIO §3.1 bounce-storm path",
+        "status=bounced": "SCENARIO §3.1 bounce-storm path",
+    },
+}
+
+# Log statements the answer key tells the facilitator to query. A missing one
+# means the exercise is unanswerable.
+DOCUMENTED_LOG_MARKERS = {
+    "queued as": "docs/answers §1",
+    "status=sent": "SCENARIO §4 pre-deploy",
+    "status=deferred": "SCENARIO §4 spam-loop",
+    "550 5.7.1 SPAM filter has blocked this source IP": "docs/answers §3",
+    "452 4.3.1 Insufficient system storage": "docs/answers §11",
+    "No space left on device": "docs/answers §2",
+    "NOQUEUE: reject": "SCENARIO §4 spam-loop",
+    "restart requested by operator": "docs/answers §4",
+    "AUDIT statement executed by developer": "docs/answers §5",
+    "FATAL: termina": "docs/answers §5",
+    "Onlineshop nicht erreichbar": "docs/answers §5",
+    "MANIFEST_UNKNOWN": "docs/answers note",
+    "Restore from backup": "docs/answers §7",
+    "order-sync": "docs/answers §7",
+    "Stundenbericht": "docs/answers §7",
+}
+
+# Scenario facts of the default variant. Each one is a hard number from the
+# cast block of scenarios/newsletter-leak.yaml.
+SUBSCRIBERS = 12400
+BLOCKED_RECIPIENTS = 6700
+MESSAGE_BYTES = 3250586
+SPOOL_MAX_BYTES = 21474836480
+DETECTION_GAP_STORY_MINUTES = 60  # shop down -> first shop ticket
+RESTART_RELIEF_STORY_MINUTES = 4
+
+# Variant-specific expectations, keyed by the axis the oracle can read from the
+# capture sidecar. The evaluator only runs `leak-to-field` today, but keeping the
+# contract next to the checks means adding a variant is a data change.
+VARIANT_CONTRACT = {
+    "leak-to-field": {
+        "present": ["550", "452", "rejected", "to_field"],
+        "absent": ["bounced", "bounce_after_5xx"],
+        "untraced": ["mail01", "ticketing"],
+    },
+}

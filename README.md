@@ -125,6 +125,35 @@ kubectl apply -f deploy/k3s/
 `deploy/k3s/60-shop-sim-job.yaml` pre-loads a student VM;
 `deploy/k3s/61-shop-sim-deployment.yaml` runs it live with the control API.
 
+## Evaluating the telemetry
+
+The simulator is only as good as what an investigator can do with the data, so
+there is a black-box harness that checks exactly that: it captures the OTLP
+records, loads them into a queryable warehouse, lets an LLM act as the on-call
+SRE through read-only tools, and has a second model judge both the investigation
+and the dataset. A deterministic oracle runs alongside it for the checks a model
+should not be trusted with.
+
+No collector, no Prometheus/Loki/Tempo and no container runtime are needed.
+
+```bash
+make eval-deps     # PyYAML + pytest
+make eval-oracle   # deterministic checks, no model, no cost
+make eval          # capture + oracle + investigator + judge + report
+```
+
+Results land in `eval/reports/<run-id>/` (`report.md`, `findings.yaml`,
+`oracle.json`). The current inventory of known defects is
+`docs/telemetry-eval-findings.md`; the machine-readable list the harness
+deduplicates against is `eval/oracle/known_issues.yaml`.
+
+Captures are **blind by default**: the `shop_sim.*` identity attributes are
+omitted so the variant cannot be read off a resource. `--simtags` restores them
+for the classroom.
+
+See `eval/README.md` for configuration, budgets, the query surface and the
+output format.
+
 ## Documentation
 
 | File | Contents |
@@ -134,8 +163,15 @@ kubectl apply -f deploy/k3s/
 | `SCENARIO.md` | timeline, per-variant expected signals, traps, student checklist |
 | `docs/exercises.md` | the student handout |
 | `docs/answers.md` | facilitator answer key with queries |
+| `docs/telemetry-eval-findings.md` | known telemetry defects, ranked, for the next round |
+| `eval/README.md` | the black-box evaluation harness |
 
 ## Flags worth knowing
+
+`--capture DIR` writes the OTLP records as JSONL instead of sending them, so the
+telemetry can be evaluated with no collector and no network; `--simtags` keeps the
+`shop_sim.*` identity attributes, which are omitted by default so a black-box
+review cannot read the fault variant off the data. See `eval/README.md`.
 
 `--volume` scales traffic and log volume (default profile `vm` = 1.0,
 `--profile small` = 0.2 for a laptop). `--nasty` opts into the deliberate traps

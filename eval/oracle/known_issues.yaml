@@ -1,0 +1,298 @@
+# Known issues — already documented, do not re-report
+
+# These are the defects that are already known and scheduled for a later round.
+# They exist so the evaluation does not spend a model's budget rediscovering them,
+# and so the next coding round gets a stable list with stable identifiers.
+
+# `status: open` means "known, not yet fixed". `status: fixed` means the check
+# should now pass; the oracle verifies the ones it can (see `oracle_check`).
+
+# The matching is fuzzy: a finding whose title covers an alias below is marked
+# `known` and linked to the identifier. Reword a finding, do not re-file it.
+
+issues:
+  - id: KI-01
+    title: The relay logs "will retry" for a 452 but never records a later attempt
+    category: contradiction
+    severity: high
+    area: mail-relay
+    oracle_check: O-relay-retry-attempt
+    aliases:
+      - A 452 rejection promises a retry that never happens
+      - mail-relay says it will retry but never does
+    note: >
+      transactional.go logs "failed: 452 ... (will retry)" and increments the
+      rejected counter, but no retry attempt and no terminal give-up is emitted.
+      The failure therefore has no follow-through in the data, which makes the
+      relay's error rate look like a dead end instead of a retry loop.
+    fix_hint: >
+      Model relay retries with backoff for transactional mail, or emit a terminal
+      failure after N attempts, and count both outcomes.
+
+  - id: KI-02
+    title: Rejection lines drop the per-recipient address
+    category: wrong_data
+    severity: high
+    area: mail01
+    oracle_check: O-550-recipient-address
+    aliases:
+      - The 550 log line uses a generic recipient instead of the queued address
+      - Per-recipient correlation between queued as and the 550 is impossible
+    note: >
+      The queued-as line carries kunde.NNNNN@domain; the 550 retry line prints
+      to=<kunde@gmx.ch>. The answer key claims a student can match a rejected
+      message back to its queue line, which the data does not support.
+    fix_hint: Use the recipient already chosen for that message in the retry line.
+
+  - id: KI-03
+    title: newsletter.recipients outcomes overlap instead of partitioning
+    category: wrong_data
+    severity: high
+    area: newsletter-worker
+    oracle_check: O-newsletter-counter-overlap
+    aliases:
+      - Campaign outcome counters double count
+      - sent plus delivered plus blocked exceeds the subscriber count
+    note: >
+      sent is a superset of delivered/blocked, so the outcomes sum to roughly
+      twice the campaign size. Any ratio derived from them is wrong.
+    fix_hint: >
+      Emit stage counters (queued, attempted, delivered, blocked) with explicit
+      disjoint semantics, or rename the family so it is not read as a partition.
+
+  - id: KI-04
+    title: Counters decrease, which a cumulative counter must never do
+    category: contradiction
+    severity: high
+    area: metrics
+    oracle_check: O-counter-monotonicity
+    aliases:
+      - node_cpu_seconds_total and imap.login.failures fall when load drops
+      - newsletter.recipients{outcome=blocked} decreases over time
+    note: >
+      node_cpu_seconds_total is CPULoad * story seconds, so it decreases when the
+      load drops after the restart. imap.login.failures is totalIMAP *
+      LoginFailure, so it falls when the failure probability falls.
+      newsletter.recipients{outcome=blocked} is a gauge value in a counter.
+    fix_hint: >
+      Accumulate these in the world state (integrate the increments) instead of
+      recomputing them from the current rate, and use a gauge where a gauge is
+      meant.
+
+  - id: KI-05
+    title: dovecot.imap.login.failures has no login-attempt denominator
+    category: missing_data
+    severity: medium
+    area: mail01
+    oracle_check: O-login-failures-semantics
+    aliases:
+      - Login failures are derived from all IMAP commands, not logins
+      - A failure counter without attempts cannot form a rate
+    note: >
+      The value is total IMAP commands times a failure probability. There is no
+      imap.login.attempts, so an on-call engineer cannot tell whether the failure
+      rate rose or the login volume fell.
+    fix_hint: Add dovecot.imap.login.attempts (and successes) so failures become a ratio.
+
+  - id: KI-06
+    title: Host metrics are not node_exporter-shaped
+    category: unrealistic
+    severity: medium
+    area: mail01
+    oracle_check: O-node-exporter-shape
+    aliases:
+      - process_open_fds is labelled by process name
+      - node_cpu_seconds_total only reports mode=user
+      - The filesystem metric has a single mountpoint
+    note: >
+      node_exporter cannot label process_open_fds by process, reports one series
+      per cpu and per mode, and exposes every filesystem. A student who knows the
+      real exporter will notice immediately, and the series cannot be joined with
+      the cluster's own node_exporter.
+    fix_hint: Model per-cpu/per-mode series, add the other filesystems, and drop or rename the process label.
+
+  - id: KI-07
+    title: process_open_fds falls as the queue backs up
+    category: unrealistic
+    severity: medium
+    area: mail01
+    oracle_check: O-fd-pressure-direction
+    aliases:
+      - File descriptor count decreases while the spool fills
+    note: >
+      FDLimit is 1024 - 300*fullness, so descriptor pressure relaxes exactly when
+      the mail server is in trouble. Real exhaustion rises with queued work.
+    fix_hint: Make open fds grow with the queue and hit a ceiling near the incident peak.
+
+  - id: KI-08
+    title: Resource and scope realism is thin
+    category: semconv
+    severity: medium
+    area: instrumentation
+    oracle_check: ""
+    aliases:
+      - There is no telemetry.sdk resource attribute
+      - service.version is a span attribute instead of a resource attribute
+      - The instrumentation scope is literally shop-sim
+    note: >
+      service.version appears on spans only, so a deploy cannot be joined to a
+      metric change. Without telemetry.sdk.* or a plausible instrumentation scope
+      name, the data does not look like it came from an instrumented service. The
+      restore phase explicitly relies on a new service.version being visible.
+    fix_hint: >
+      Put service.version on the resource, add telemetry.sdk.name/language/version,
+      and use a scope name an SDK would produce.
+
+  - id: KI-09
+    title: The dataset can name its own fault variant
+    category: misleading
+    severity: high
+    area: resources
+    oracle_check: O-no-answer-attributes
+    aliases:
+      - shop_sim.variant is readable on every resource
+      - The data reveals which fault preset is active
+    note: >
+      shop_sim.variant/scenario/seed are attached to every resource. An evaluation
+      agent can read the answer instead of investigating. The harness now captures
+      blind by default (--simtags restores them for the classroom).
+    fix_hint: Already addressed in the harness; keep --simtags off for evaluation runs.
+
+  - id: KI-10
+    title: Sibling HTTP metric families do not share their dimensions
+    category: semconv
+    severity: medium
+    area: shop-web
+    oracle_check: O-semconv-label-consistency
+    aliases:
+      - http.server.request.count lacks http.request.method and server.address
+      - The count and duration families cannot be joined
+    note: >
+      http.server.request.duration carries http.request.method, http.route,
+      http.response.status_code and server.address; the count carries only route
+      and status. A PromQL join on the extra labels silently drops series.
+    fix_hint: Emit the same label set on both families, or drop the extra labels from both.
+
+  - id: KI-11
+    title: Duplicate (series, timestamp) data points
+    category: wrong_data
+    severity: high
+    area: shop-api
+    oracle_check: O-no-duplicate-samples
+    aliases:
+      - Two data points share a series and a timestamp
+      - http.client.request.duration emits several points per scrape for one label set
+    note: >
+      The engine keys client latency by upstream and status, but only emits
+      server.address, so several distinct series collapse into one label set and
+      arrive as multiple points in the same scrape.
+    fix_hint: Add the status (or the missing dimension) to the emitted label set, or aggregate before emitting.
+
+  - id: KI-12
+    title: Child spans can end after their parent
+    category: wrong_data
+    severity: high
+    area: traces
+    oracle_check: O-span-parenting
+    aliases:
+      - SMTP submit extends past the caller span
+      - Impossible span nesting in ordinary mail traces
+    note: >
+      The caller span is clamped with atMost to the tick instant, the child span is
+      not, so a submission can outlive the request that made it.
+    fix_hint: Clamp both spans with the same helper, or derive the child bounds from the clamped parent.
+
+  - id: KI-13
+    title: Documentation promises metrics and signals that do not exist
+    category: missing_data
+    severity: medium
+    area: docs
+    oracle_check: O-promised-metrics-without-emitter
+    aliases:
+      - newsletter.job.duration is documented but never emitted
+      - delivery.build.failures is documented but never emitted
+      - No queue-age metric exists
+      - No error-budget or SLO series exists
+    note: >
+      SCENARIO.md and docs/answers.md discuss these as if they were queryable. The
+      exercise asks for a burn-rate alert that the dataset cannot support.
+    fix_hint: >
+      Either emit them (queue_age_seconds is the one the exercise explicitly wants)
+      or remove the claim from the documentation.
+
+  - id: KI-14
+    title: The helpdesk complains about mail days before it is supposed to notice
+    category: contradiction
+    severity: high
+    area: ticketing
+    oracle_check: O-mail-tickets-wait-for-monday
+    aliases:
+      - Mail tickets appear on Saturday
+      - Customers complain before the Monday detection gap
+    note: >
+      Ticket subjects switch to the mail-complaint set as soon as local delivery is
+      blocked, which happens on Saturday. The story (and the brief) says nobody
+      noticed before Monday, so the helpdesk log contradicts the detection gap.
+    fix_hint: >
+      Gate the mail subject set on the imap-degradation phase, not on LocalBlocked,
+      or give Saturday tickets a different, non-mail subject.
+
+  - id: KI-15
+    title: The restart's relief is shorter than one scrape
+    category: missing_data
+    severity: medium
+    area: scenarios
+    oracle_check: O-restart-relief
+    aliases:
+      - The four-minute false hope cannot be observed at the default window
+    note: >
+      Four story-minutes compress to about eleven wall seconds at --window 45m,
+      less than the 15 s metric interval. The documented teaching point ("p95 back
+      to baseline for four minutes") is unsampleable in the default configuration.
+    fix_hint: >
+      Lengthen the grace window in story time, or document that the restart lesson
+      requires --window 90m.
+
+  - id: KI-16
+    title: The catalog service emits nothing at all
+    category: missing_data
+    severity: medium
+    area: cast
+    oracle_check: O-declared-services-emit
+    aliases:
+      - catalog is declared but has no telemetry
+    note: >
+      catalog appears in the service list and as an upstream label, but never as a
+      service.name on any signal. Either it is a real service with its own golden
+      signals, or it should not be in the cast.
+    fix_hint: Give catalog its own request metrics and spans, or remove it from the service list.
+  - id: KI-17
+    title: The deferred queue gauge and the deferred outcome counter disagree
+    category: contradiction
+    severity: medium
+    area: mail01
+    oracle_check: O-deferred-matches-result
+    aliases:
+      - Deferred gauge and result_total deferred describe different populations
+    note: >
+      postfix.qmgr.messages_deferred counts the blocked newsletter messages, while
+      smtp.delivery.result_total{outcome="deferred"} also counts greylisting and
+      locally deferred mail. Their ratio moves for reasons an operator cannot see
+      from the labels.
+    fix_hint: >
+      Either label the counter by queue/source or make the two describe the same
+      population, so "gauge vs counter" is a real cross-check.
+
+  - id: KI-18
+    title: Rejected sends have no latency signal
+    category: missing_data
+    severity: medium
+    area: mail-relay
+    oracle_check: O-rejected-latency-series
+    aliases:
+      - messaging.client.send.duration only observes accepted mail
+      - A failing relay looks instantaneous
+    note: >
+      The send-duration histogram is only observed for accepted messages, so a
+      relay that rejects everything has an empty latency series and appears fast.
+    fix_hint: Observe the duration for every attempt and label it by smtp.outcome.

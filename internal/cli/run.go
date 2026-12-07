@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/rudisstein/shop-sim/internal/control"
 	"github.com/rudisstein/shop-sim/internal/emit"
 	"github.com/rudisstein/shop-sim/internal/otlp"
+	"github.com/rudisstein/shop-sim/internal/scenario"
 	"github.com/rudisstein/shop-sim/internal/sim"
 )
 
@@ -85,6 +89,8 @@ func RunCommand(name string, args []string, out io.Writer) error {
 		}
 		client, err = otlp.New(ctx, otlp.Config{
 			Endpoint:           o.OTLP,
+			CaptureDir:         o.Capture,
+			SimTags:            o.SimTags,
 			Protocol:           protocol,
 			TLSMode:            o.TLSMode(),
 			CAFile:             o.OTLPCA,
@@ -99,11 +105,15 @@ func RunCommand(name string, args []string, out io.Writer) error {
 			return err
 		}
 		sink = client
-		fmt.Fprintf(out, "  exporting to %s\n", client.Describe())
-		if !client.Secure() && (o.OTLPSkip || o.OTLPCA != "") {
+		if o.Capture != "" {
+			fmt.Fprintf(out, "  capturing to %s (no collector involved)\n", o.Capture)
+		} else {
+			fmt.Fprintf(out, "  exporting to %s\n", client.Describe())
+		}
+		if !client.Secure() && o.Capture == "" && (o.OTLPSkip || o.OTLPCA != "") {
 			fmt.Fprintf(out, "  warning: %s is plaintext, so --otlp-ca/--otlp-skip-verify do nothing\n", o.OTLP)
 		}
-		if client.Secure() && o.OTLPSkip {
+		if o.Capture == "" && client.Secure() && o.OTLPSkip {
 			fmt.Fprintln(out, "  warning: collector certificate is not verified (--otlp-skip-verify)")
 		}
 	}
@@ -139,6 +149,12 @@ func RunCommand(name string, args []string, out io.Writer) error {
 		}()
 	}
 
+	if o.Capture != "" {
+		if err := writeCaptureMeta(o.Capture, rt, name); err != nil {
+			return err
+		}
+	}
+
 	in := sim.Input{
 		Scenario:   rt.Scenario,
 		Resolution: rt.Resolution,
@@ -166,4 +182,86 @@ func RunCommand(name string, args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "done: %s (wall %.1fs)\n", stats, time.Since(start).Seconds())
 	return err
+}
+
+// captureMeta is the sidecar a capture leaves next to the JSONL files. It is the
+// answer key of the run - variant, seed, window and timeline - and is never
+// shown to an evaluation agent, only to the oracle that scores its findings.
+type captureMeta struct {
+	Format      string            `json:"format"`
+	SimVersion  string            `json:"sim_version"`
+	Command     string            `json:"command"`
+	Scenario    string            `json:"scenario"`
+	Variant     string            `json:"variant"`
+	Axes        map[string]string `json:"axes,omitempty"`
+	Seed        uint64            `json:"seed"`
+	Mode        string            `json:"mode"`
+	Window      string            `json:"window,omitempty"`
+	Interval    string            `json:"metric_interval"`
+	Volume      float64           `json:"volume"`
+	Nasty       []string          `json:"nasty,omitempty"`
+	SimTags     bool              `json:"sim_tags"`
+	Started     string            `json:"started"`
+	Phases      []capturePhase    `json:"phases"`
+	Story       string            `json:"story"`
+	StoryActive string            `json:"story_active"`
+}
+
+type capturePhase struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Duration  string `json:"duration"`
+	StoryFrom string `json:"story_from"`
+}
+
+func writeCaptureMeta(dir string, rt *Runtime, command string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("capture: create %s: %w", dir, err)
+	}
+	meta := captureMeta{
+		Format:      "shop-sim-capture-meta-v1",
+		SimVersion:  Version,
+		Command:     command,
+		Scenario:    rt.Scenario.Metadata.Name,
+		Variant:     rt.Resolution.Name(),
+		Axes:        axesMap(rt.Resolution.Axes),
+		Seed:        rt.Seed,
+		Mode:        string(rt.Mode),
+		Interval:    rt.Interval.String(),
+		Volume:      rt.Volume,
+		SimTags:     rt.SimTags,
+		Started:     time.Now().UTC().Format(time.RFC3339),
+		Story:       rt.Timeline.Story.String(),
+		StoryActive: rt.Timeline.Active.String(),
+	}
+	if rt.Window > 0 {
+		meta.Window = rt.Window.String()
+	}
+	for _, seg := range rt.Timeline.Segments {
+		meta.Phases = append(meta.Phases, capturePhase{
+			ID:        seg.Phase.ID,
+			Kind:      string(seg.Phase.Kind),
+			Duration:  seg.Duration().String(),
+			StoryFrom: seg.Start.String(),
+		})
+	}
+	for name := range rt.Nasty {
+		meta.Nasty = append(meta.Nasty, name)
+	}
+	body, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "run.json"), append(body, '\n'), 0o644)
+}
+
+// axesMap renders the effective axes for the capture sidecar.
+func axesMap(a scenario.Axes) map[string]string {
+	out := map[string]string{}
+	for _, pair := range a.Pairs() {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
 }

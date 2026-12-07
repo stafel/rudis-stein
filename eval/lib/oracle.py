@@ -1,0 +1,1022 @@
+"""Deterministic oracle over a capture.
+
+The oracle exists so that a finding does not depend on the mood of a model. It
+checks the claims the documentation makes against the data: presence, absence,
+ordering, arithmetic, cross-signal consistency and the realism rules a real
+exporter would satisfy.
+
+Every check is independent and classified:
+
+    pass    the data satisfies the claim
+    fail    the data contradicts it - this becomes a finding
+    warn    the data is defensible but suspicious, worth a second look
+    skip    the check could not run, with the reason in ``detail``
+
+An oracle failure is *not* automatically a simulator bug: ``intentional``
+behaviour (an untraced MTA, an absent series for a code that never occurred) is
+encoded as a pass, and the deliberate gaps are listed in ``known_issues.yaml``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+from . import expectations as exp
+from . import timeutil
+from .storyclock import StoryClock
+from .warehouse import WarehouseView
+
+
+@dataclass
+class Check:
+    id: str
+    title: str
+    category: str
+    severity: str
+    status: str = "skip"
+    detail: str = ""
+    expected: str = ""
+    actual: str = ""
+    evidence: list[dict] = field(default_factory=list)
+    # defect is the finding title: a check states the claim, a finding states the
+    # problem. Keeping them apart stops the report from reading like a list of
+    # assertions the data happens to violate.
+    defect: str = ""
+
+    def to_json(self) -> dict:
+        return {
+            "id": self.id, "title": self.title, "category": self.category,
+            "severity": self.severity, "status": self.status, "detail": self.detail,
+            "expected": self.expected, "actual": self.actual,
+            "evidence": self.evidence, "defect": self.defect,
+        }
+
+    @property
+    def failed(self) -> bool:
+        return self.status in ("fail", "warn")
+
+
+# What a failing check means, in the words a finding should use.
+DEFECTS = {
+    "declared_services_emit": "A declared service emits no telemetry at all",
+    "documented_metrics_exist": "Documented metric families are not emitted",
+    "promised_metrics_without_emitter": "Documentation promises metrics the emitter cannot produce",
+    "documented_spans_exist": "Documented span names are not emitted",
+    "documented_log_lines_exist": "Documented log statements are missing",
+    "unanswered_log_lines": "Log lines state the diagnosis instead of the symptom",
+    "no_answer_attributes": "The dataset names its own fault variant",
+    "550_present": "The blocking 550 is not observable",
+    "452_absent_from_attempts": "452 leaks into the remote reply counter",
+    "no_bounces_in_false_hope": "Messages are bounced although the variant retries 5xx forever",
+    "campaign_trace": "The campaign trace is missing or carries the wrong attributes",
+    "relay_rejected_present": "The relay's rejected outcome is missing",
+    "untraced_services": "An uninstrumented system emits spans",
+    "550_before_humans_notice": "The rejection is not visible before the human-facing phase",
+    "shop_detection_gap": "The shop outage detection gap is wrong",
+    "mail_tickets_wait_for_monday": "The helpdesk complains about mail before it is supposed to notice",
+    "enospc_follows_spool": "The no-space error is not explained by the spool gauge",
+    "queue_grows_before_550": "The deferred queue is not the first signal",
+    "restart_relief": "The restart's relief cannot be observed",
+    "histogram_consistency": "Histogram buckets do not add up to the sample count",
+    "counter_monotonicity": "Cumulative counters decrease",
+    "spool_accounting": "Spool and filesystem metrics disagree",
+    "queue_bytes_arithmetic": "queue_bytes prices every message at the newsletter size",
+    "attempt_result_ratio": "The retry factor is not visible in the counters",
+    "deferred_matches_result": "The deferred gauge and the deferred outcome disagree",
+    "no_duplicate_samples": "Duplicate (series, timestamp) samples",
+    "no_future_timestamps": "Records are timestamped after the capture ends",
+    "span_parenting": "Child spans extend past their parent",
+    "trace_roots": "Traces do not have exactly one root span",
+    "log_trace_references": "Log lines reference traces that do not exist",
+    "fd_pressure_direction": "Descriptor pressure falls while the queue grows",
+    "node_exporter_shape": "Host metrics are not node_exporter-shaped",
+    "login_failures_semantics": "Login failures have no attempt denominator",
+    "relay_retry_attempt": "The relay promises a retry it never attempts",
+    "rejected_latency_series": "Rejected sends have no latency signal",
+    "newsletter_counter_overlap": "Campaign outcome counters overlap",
+    "550_recipient_address": "Rejection lines drop the recipient address",
+    "semconv_label_consistency": "Sibling HTTP families carry different dimensions",
+    "service_version_resource": "service.version is not a resource attribute",
+    "scope_name": "The instrumentation scope is not plausible",
+    "signal_gaps": "An unexplained hole in a series",
+    "counter_start_time": "A cumulative counter changes its start time",
+    "business_reset": "The restore does not reset the order counter",
+    "resource_identity": "Per-resource identity is not queryable",
+}
+
+
+class Oracle:
+    def __init__(self, view: WarehouseView):
+        self.view = view
+        self.wh = view.wh
+        self.story_scale = self._story_scale()
+        self.story = StoryClock.from_meta(self.wh.meta, self.wh.start_ns, self.wh.end_ns)
+        self.checks: list[Check] = []
+
+    # -- helpers -----------------------------------------------------------
+    def _story_scale(self) -> float:
+        """Story seconds per wall second, from the capture sidecar."""
+        meta = self.wh.meta.get("run.json", {})
+        try:
+            active = timeutil.parse_duration(meta.get("story_active", "")) / timeutil.NS
+        except ValueError:
+            return 1.0
+        span = (self.wh.end_ns - self.wh.start_ns) / timeutil.NS
+        return active / span if span > 0 else 1.0
+
+    def story_minutes(self, wall_ns: int) -> float:
+        """Absolute story offset of a wall timestamp, in story minutes."""
+        return self.story.story_ns(wall_ns) / 60e9
+
+    def story_gap_minutes(self, a_wall_ns: int, b_wall_ns: int) -> float:
+        return self.story.minutes_between(a_wall_ns, b_wall_ns)
+
+    def add(self, check: Check) -> None:
+        self.checks.append(check)
+
+    def _metric_names(self) -> set[str]:
+        if not hasattr(self, "_names"):
+            self._names = {m["name"] for m in self.view.metrics.metrics()}
+        return self._names
+
+    def _first_log(self, query: str) -> dict | None:
+        res = self.view.logs.search(query, self.wh.start_ns, self.wh.end_ns, limit=1, order="asc")
+        return res["lines"][0] if res["lines"] else None
+
+    def _last_log(self, query: str) -> dict | None:
+        res = self.view.logs.search(query, self.wh.start_ns, self.wh.end_ns, limit=1, order="desc")
+        return res["lines"][0] if res["lines"] else None
+
+    def _log_count(self, query: str) -> int:
+        return self.view.logs.search(query, self.wh.start_ns, self.wh.end_ns, limit=1)["matched"]
+
+    def _series_end(self, metric: str, labels: dict | None = None) -> dict | None:
+        """Last point of the series matching ``labels`` exactly."""
+        expr = metric
+        if labels:
+            inner = ",".join(f'{k}="{v}"' for k, v in labels.items())
+            expr = f"{metric}{{{inner}}}"
+        series, _ = self.view.metrics.evaluate(expr, self.wh.start_ns, self.wh.end_ns,
+                                               60 * timeutil.NS)
+        if not series:
+            return None
+        return series[0].points[-1][1] if series[0].points else None
+
+    def _series_any(self, metric: str, labels: dict | None = None) -> list:
+        expr = metric
+        if labels:
+            inner = ",".join(f'{k}="{v}"' for k, v in labels.items())
+            expr = f"{metric}{{{inner}}}"
+        series, _ = self.view.metrics.evaluate(expr, self.wh.start_ns, self.wh.end_ns,
+                                               60 * timeutil.NS)
+        return series
+
+    def _spans(self, **kwargs) -> dict:
+        return self.view.spans.search(start_ns=self.wh.start_ns, end_ns=self.wh.end_ns,
+                                      limit=self.view.limits.max_spans,
+                                      include_attributes=True, **kwargs)
+
+    # -- registry ----------------------------------------------------------
+    def run(self) -> list[Check]:
+        for name in sorted(dir(self)):
+            if not name.startswith("check_"):
+                continue
+            fn = getattr(self, name)
+            check = Check(id="", title=fn.__doc__ or name, category="other", severity="medium")
+            try:
+                fn(check)
+            except Exception as exc:  # a broken check must not hide the others
+                check.status = "skip"
+                check.detail = f"check raised {type(exc).__name__}: {exc}"
+            if not check.id:
+                check.id = "O-" + name[len("check_"):].replace("_", "-")
+            check.defect = DEFECTS.get(name[len("check_"):], check.title)
+            self.checks.append(check)
+        return self.checks
+
+    # =====================================================================
+    # inventory and contract
+    # =====================================================================
+    def check_declared_services_emit(self, c: Check) -> None:
+        """Every declared service emits at least one signal"""
+        c.category, c.severity = "missing_data", "medium"
+        emits = {row["service"] for row in self.view.metrics.metrics()}
+        emits |= {row["service"] for row in self.view.logs.services()}
+        emits |= {row["service"] for row in self.view.spans.services()}
+        silent = [s for s in exp.SERVICES if s not in emits]
+        c.expected = "every service in the cast emits at least one signal"
+        c.actual = f"silent: {silent or 'none'}; metric-only services are a separate finding"
+        c.evidence = [{"query": "list_services"}]
+        if silent:
+            c.status = "fail"
+            c.detail = ("declared in internal/model/metrics.go and used in prose, but no "
+                        "signal carries this service.name: " + ", ".join(silent))
+        else:
+            c.status = "pass"
+            c.detail = "all declared services are present in the data"
+
+    def check_documented_metrics_exist(self, c: Check) -> None:
+        """Every metric family the documentation names is emitted"""
+        c.category, c.severity = "missing_data", "high"
+        names = self._metric_names()
+        missing = {n: src for n, src in exp.DOCUMENTED_METRICS.items() if n not in names}
+        c.expected = f"{len(exp.DOCUMENTED_METRICS)} documented families"
+        c.actual = f"{len(names)} families emitted"
+        c.evidence = [{"query": "list_metrics"}]
+        if missing:
+            c.status = "fail"
+            c.detail = "documented but absent: " + "; ".join(f"{n} ({s})" for n, s in missing.items())
+        else:
+            c.status = "pass"
+            c.detail = "every documented family is present"
+
+    def check_promised_metrics_without_emitter(self, c: Check) -> None:
+        """Documentation does not promise metrics the emitter cannot produce"""
+        c.category, c.severity = "missing_data", "medium"
+        names = self._metric_names()
+        present = [n for n in exp.DOCUMENTED_WITHOUT_EMITTER if n in names]
+        c.expected = "no documented-but-unimplemented families"
+        c.actual = f"still missing: {list(exp.DOCUMENTED_WITHOUT_EMITTER)}"
+        c.evidence = [{"query": "list_metrics"}]
+        c.status = "fail" if exp.DOCUMENTED_WITHOUT_EMITTER else "pass"
+        c.detail = "; ".join(f"{n}: {why}" for n, why in exp.DOCUMENTED_WITHOUT_EMITTER.items())
+        if present:
+            c.detail += f" (now present: {present})"
+
+    def check_documented_spans_exist(self, c: Check) -> None:
+        """Every span name the documentation names is emitted"""
+        c.category, c.severity = "missing_data", "high"
+        names = {row["name"] for row in self.view.spans.names()}
+        missing = {n: src for n, src in exp.DOCUMENTED_SPANS.items() if n not in names}
+        c.expected = f"{len(exp.DOCUMENTED_SPANS)} documented span names"
+        c.actual = f"{len(names)} distinct span names"
+        c.evidence = [{"query": "list_span_names"}]
+        if missing:
+            c.status = "fail"
+            c.detail = "documented but absent: " + "; ".join(f"{n} ({s})" for n, s in missing.items())
+        else:
+            c.status = "pass"
+            c.detail = "every documented span name is present"
+
+    def check_documented_log_lines_exist(self, c: Check) -> None:
+        """Every log statement the answer key queries exists"""
+        c.category, c.severity = "missing_data", "high"
+        axes = self.wh.meta.get("run.json", {}).get("axes") or {}
+        markers = dict(exp.DOCUMENTED_LOG_MARKERS)
+        skipped = []
+        for axis, extra in exp.VARIANT_LOG_MARKERS.items():
+            key, value = axis.split("=", 1)
+            if axes.get(key) == value:
+                markers.update(extra)
+            else:
+                skipped.extend(extra)
+        missing = {}
+        for marker, source in markers.items():
+            if self._log_count('{service_name=~".+"} |=' + json.dumps(marker)) == 0:
+                missing[marker] = source
+        c.expected = f"{len(markers)} queryable log statements (variant-specific markers included)"
+        c.actual = "missing: " + (", ".join(missing) if missing else "none")
+        c.evidence = [{"query": f'{{service_name=~".+"}} |= "{m}"'} for m in list(missing)[:3]]
+        if missing:
+            c.status = "fail"
+            c.detail = "; ".join(f'"{m}" ({s})' for m, s in missing.items())
+        else:
+            c.status = "pass"
+            c.detail = "every documented log statement is present"
+        if skipped:
+            c.detail += f"; not applicable to this fault mode: {', '.join(skipped)}"
+
+    def check_unanswered_log_lines(self, c: Check) -> None:
+        """Log lines never state the diagnosis"""
+        c.category, c.severity = "misleading", "medium"
+        leaks = [
+            ("{service_name=\"mail01\"} |= \"because\"", "the MTA explains why its queue is stuck"),
+            ("{service_name=\"mail01\"} |= \"spool is full because\"", "self-diagnosis in the MTA log"),
+            ("{service_name=\"mail01\"} |= \"retried forever\"", "the defect is described, not observed"),
+        ]
+        found = [(q, why) for q, why in leaks if self._log_count(q)]
+        c.expected = "vendor-style lines that describe symptoms, never causes"
+        c.actual = f"{len(found)} explanatory lines"
+        c.evidence = [{"query": q} for q, _ in found]
+        c.status = "warn" if found else "pass"
+        c.detail = "; ".join(f"{q}: {why}" for q, why in found) or "no self-explaining log lines"
+        c.evidence = c.evidence or [{"query": '{service_name="mail01"} |= "because"'}]
+
+    def check_resource_identity(self, c: Check) -> None:
+        """Every signal carries service.name and service.instance.id"""
+        c.category, c.severity = "wrong_data", "medium"
+        expr = '$."service.instance.id"'
+        rows = self.wh.conn.execute(
+            "SELECT service, json_extract(resource, ?), COUNT(*)"
+            " FROM metric_points GROUP BY service, 2 ORDER BY service", (expr,)).fetchall()
+        missing = [r[0] for r in rows if not r[1]]
+        per_service: dict[str, set] = {}
+        for service, instance, _n in rows:
+            per_service.setdefault(service, set()).add(instance)
+        unstable = {s: sorted(i for i in ids if i) for s, ids in per_service.items()
+                    if len([i for i in ids if i]) > 1}
+        c.expected = "one stable service.instance.id per service on every resource"
+        c.actual = (f"{len(rows)} service/instance pairs, missing: {missing or 'none'}"
+                    + (f", unstable: {unstable}" if unstable else ""))
+        c.evidence = [{"query": "list_services"}]
+        c.status = "fail" if missing or unstable else "pass"
+        c.detail = "" if not (missing or unstable) else \
+            "without a stable instance id the series cannot be told apart from another host's"
+
+    def check_no_answer_attributes(self, c: Check) -> None:
+        """No resource attribute names the fault variant"""
+        c.category, c.severity = "misleading", "high"
+        meta = self.wh.meta.get("run.json", {})
+        sim_tags = bool(meta.get("sim_tags"))
+        c.expected = "the data must not name its own variant when the run is blind"
+        c.actual = f"sim_tags={sim_tags}"
+        c.evidence = [{"query": "describe_dataset"}]
+        if sim_tags:
+            c.status = "warn"
+            c.detail = "the capture kept shop_sim.* identity attributes; use --simtags off for evaluation"
+        else:
+            c.status = "pass"
+            c.detail = "no shop_sim.* attributes in the capture; the variant is not readable"
+
+    # =====================================================================
+    # variant contract (leak-to-field)
+    # =====================================================================
+    def check_550_present(self, c: Check) -> None:
+        """The blocking 550 is visible in metric and log"""
+        c.category, c.severity = "missing_data", "critical"
+        series = self._series_any("smtp.delivery.attempts_total", {"code": "550"})
+        lines = self._log_count('{service_name="mail01"} |= "550 5.7.1"')
+        c.expected = "attempts_total{code=\"550\"} exists and the MTA log records the rejection"
+        c.actual = f"{len(series)} series, {lines} log lines"
+        c.evidence = [{"query": 'sum by (code) (rate(smtp.delivery.attempts_total[5m]))'},
+                      {"query": '{service_name="mail01"} |= "550 5.7.1"'}]
+        c.status = "pass" if series and lines else "fail"
+        c.detail = "" if series and lines else "the central fault of the variant is not observable"
+
+    def check_452_absent_from_attempts(self, c: Check) -> None:
+        """452 is not a reply code of the delivery counter"""
+        c.category, c.severity = "wrong_data", "high"
+        series = self._series_any("smtp.delivery.attempts_total", {"code": "452"})
+        c.expected = 'only 250/450/550 label the attempt counter; 452 is a local reject, not a remote reply'
+        c.actual = f"{len(series)} series with code=452"
+        c.evidence = [{"query": 'smtp.delivery.attempts_total{code="452"}'}]
+        c.status = "fail" if series else "pass"
+        c.detail = "452 leaked into the remote reply counter" if series else "counter stays disjoint"
+
+    def check_no_bounces_in_false_hope(self, c: Check) -> None:
+        """retry_on_550 never bounces a message"""
+        c.category, c.severity = "wrong_data", "high"
+        series = self._series_any("smtp.delivery.result_total", {"outcome": "bounced"})
+        value = self._series_end("smtp.delivery.result_total", {"outcome": "bounced"}) or 0
+        c.expected = "outcome=bounced has no series, because a 550 is retried, not honoured"
+        c.actual = f"{len(series)} series, final value {value}"
+        c.evidence = [{"query": 'smtp.delivery.result_total{outcome="bounced"}'}]
+        c.status = "fail" if value else "pass"
+        c.detail = "a message was bounced although the variant retries 5xx forever" if value else ""
+
+    def check_campaign_trace(self, c: Check) -> None:
+        """The campaign is one trace carrying 12400 recipients and the disclosure mode"""
+        c.category, c.severity = "wrong_data", "high"
+        res = self._spans(service="newsletter-worker", name="newsletter campaign")
+        if res["matched"] != 1:
+            c.status = "fail"
+            c.detail = f"expected exactly one campaign span, found {res['matched']}"
+            c.actual = str(res["matched"])
+            c.evidence = [{"query": "search_traces(service=newsletter-worker, name=newsletter campaign)"}]
+            return
+        attrs = res["spans"][0]["attributes"]
+        c.expected = "one span, newsletter.recipients=12400, newsletter.mode=to_field"
+        c.actual = json.dumps({k: attrs.get(k) for k in
+                               ("newsletter.recipients", "newsletter.mode")})
+        c.evidence = [{"query": "search_traces(service=newsletter-worker, name=newsletter campaign)"}]
+        ok = (attrs.get("newsletter.recipients") == exp.SUBSCRIBERS
+              and attrs.get("newsletter.mode") == "to_field")
+        c.status = "pass" if ok else "fail"
+        c.detail = "" if ok else "the disclosure evidence is missing or wrong on the only trace of the campaign"
+
+    def check_relay_rejected_present(self, c: Check) -> None:
+        """The relay reports rejected sends once the spool is full"""
+        c.category, c.severity = "missing_data", "high"
+        series = self._series_any("messaging.client.messages.sent", {"smtp.outcome": "rejected"})
+        c.expected = "smtp.outcome=rejected appears after the spool fills"
+        c.actual = f"{len(series)} rejected series"
+        c.evidence = [{"query": 'messaging.client.messages.sent{smtp.outcome="rejected"}'}]
+        c.status = "pass" if series else "fail"
+        c.detail = "" if series else "the second victim of the incident is invisible"
+
+    def check_untraced_services(self, c: Check) -> None:
+        """The MTA and the helpdesk never emit spans"""
+        c.category, c.severity = "wrong_data", "high"
+        offenders = []
+        for svc in exp.UNTRACED_SERVICES:
+            res = self._spans(service=svc)
+            if res["matched"]:
+                offenders.append(f"{svc}: {res['matched']} spans")
+        c.expected = "mail01 and ticketing are untraced by design"
+        c.actual = ", ".join(offenders) or "no spans"
+        c.evidence = [{"query": f"search_traces(service={s})"} for s in exp.UNTRACED_SERVICES]
+        c.status = "fail" if offenders else "pass"
+        c.detail = "inventing spans for an uninstrumented system removes the correlation gap" if offenders else ""
+
+    # =====================================================================
+    # ordering / timeline
+    # =====================================================================
+    def check_550_before_humans_notice(self, c: Check) -> None:
+        """The machine knew long before the Monday helpdesk ramp"""
+        c.category, c.severity = "wrong_data", "high"
+        first_550 = self._first_log('{service_name="mail01"} |= "550 5.7.1"')
+        if not first_550:
+            c.status = "skip"
+            c.detail = "no rejection line in the capture"
+            return
+        story_min = self.story.story_ns(timeutil.parse_ns(first_550["time"])) / 60e9
+        phase = next((p for p in self.story.phases if p.id == "imap-degradation"), None)
+        monday = phase.story_start_ns / 60e9 if phase else 3720.0
+        c.expected = f"the first 550 happens during the campaign week, well before story minute {monday:.0f}"
+        c.actual = f"first 550 at story minute {story_min:.0f}"
+        c.evidence = [{"query": '{service_name="mail01"} |= "550 5.7.1"'},
+                      {"query": '{service_name="ticketing"} |= "Postfach empfängt seit Samstag"'}]
+        c.status = "pass" if story_min < monday - 600 else "fail"
+        c.detail = "" if story_min < monday - 600 else \
+            "the rejection is not visible before the human-facing phase"
+
+    def check_shop_detection_gap(self, c: Check) -> None:
+        """The shop outage is undetected for about an hour"""
+        c.category, c.severity = "high", "high"
+        audit = self._first_log('{service_name="postgres"} |= "AUDIT statement executed"')
+        first_ticket = self._first_log('{service_name="ticketing"} |= "Onlineshop nicht erreichbar"')
+        if not audit or not first_ticket:
+            c.status = "skip"
+            c.detail = "missing the audit line or the outage ticket"
+            return
+        gap = self.story_gap_minutes(timeutil.parse_ns(audit["time"]),
+                                     timeutil.parse_ns(first_ticket["time"]))
+        c.expected = f"about {exp.DETECTION_GAP_STORY_MINUTES} story-minutes from the destructive command to the first ticket"
+        c.actual = f"{gap:.0f} story-minutes"
+        c.evidence = [{"query": '{service_name="postgres"} |= "AUDIT statement executed"'},
+                      {"query": '{service_name="ticketing"} |= "Onlineshop nicht erreichbar"'}]
+        c.status = "pass" if 30 <= gap <= 120 else "warn"
+        c.detail = "" if 30 <= gap <= 120 else "the promised detection gap is off by more than 2x"
+
+    def check_mail_tickets_wait_for_monday(self, c: Check) -> None:
+        """The helpdesk does not hear about the mail problem before Monday"""
+        c.category, c.severity = "contradiction", "high"
+        first = self._first_log('{service_name="ticketing"} |= "Postfach empfängt seit Samstag"')
+        if not first:
+            alternative = self._first_log('{service_name="ticketing"} |= "E-Mail-Client reagiert nicht"')
+            first = alternative
+        if not first:
+            c.status = "skip"
+            c.detail = "no mail-complaint ticket in the capture"
+            return
+        story_min = self.story.story_ns(timeutil.parse_ns(first["time"])) / 60e9
+        # The imap-degradation phase is Monday 08:00, story offset 3720 minutes.
+        phase = next((p for p in self.story.phases if p.id == "imap-degradation"), None)
+        monday = phase.story_start_ns / 60e9 if phase else 3720.0
+        c.expected = f"no mail complaint before the Monday helpdesk ramp (story minute {monday:.0f})"
+        c.actual = f"first mail complaint at story minute {story_min:.0f}"
+        c.evidence = [{"query": '{service_name="ticketing"} |= "Postfach empfängt seit Samstag"'}]
+        c.status = "pass" if story_min >= monday - 30 else "fail"
+        c.detail = "" if story_min >= monday - 30 else (
+            "the helpdesk log says customers complained days before the humans are supposed to "
+            "have noticed, which contradicts the detection-gap story")
+
+    def check_enospc_follows_spool(self, c: Check) -> None:
+        """No-space errors only appear once the spool is full"""
+        c.category, c.severity = "contradiction", "critical"
+        enospc = self._first_log('{service_name="mail01"} |= "No space left on device"')
+        if not enospc:
+            c.status = "skip"
+            c.detail = "no ENOSPC line in the capture"
+            return
+        t = timeutil.parse_ns(enospc["time"])
+        rows, _ = self.view.metrics.evaluate(
+            "postfix.qmgr.spool_used_bytes", max(self.wh.start_ns, t - 10 * 60 * timeutil.NS),
+            min(self.wh.end_ns, t + 30 * timeutil.NS), 15 * timeutil.NS)
+        # The spool sawtooths near the top (a delivery frees 3.1 MB, the relay
+        # refills it), so a single sample can sit below the maximum.
+        value = max((p[1] for p in rows[0].points), default=None) if rows else None
+        c.expected = "the spool reaches its ceiling around the first ENOSPC"
+        c.actual = f"peak {value:.0f} bytes around the first ENOSPC" if value is not None else "no spool sample"
+        c.evidence = [{"query": '{service_name="mail01"} |= "No space left on device"'},
+                      {"query": "postfix.qmgr.spool_used_bytes"}]
+        if value is None:
+            c.status = "skip"
+            c.detail = "spool metric is missing, so the causal link cannot be checked"
+            return
+        ratio = value / exp.SPOOL_MAX_BYTES
+        c.status = "pass" if ratio > 0.9 else "fail"
+        c.detail = "" if ratio > 0.9 else f"ENOSPC at {ratio:.0%} of the spool: the mechanism is broken"
+
+    def check_queue_grows_before_550(self, c: Check) -> None:
+        """The deferred queue is the first signal, before the first 550"""
+        c.category, c.severity = "missing_data", "medium"
+        first_550 = self._first_log('{service_name="mail01"} |= "550 5.7.1"')
+        series = self._series_any("postfix.qmgr.messages_deferred")
+        if not first_550 or not series:
+            c.status = "skip"
+            c.detail = "missing the 550 line or the deferred gauge"
+            return
+        t = timeutil.parse_ns(first_550["time"])
+        before = [p for p in series[0].points if p[0] < t]
+        c.expected = "deferred > 0 before the first rejection is logged"
+        c.actual = f"max before first 550: {max((v for _, v in before), default=0):.0f}"
+        c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
+                      {"query": '{service_name="mail01"} |= "550 5.7.1"'}]
+        c.status = "pass" if before and max(v for _, v in before) > 0 else "warn"
+        c.detail = "" if before else "the queue never grew before the first rejection"
+
+    def check_restart_relief(self, c: Check) -> None:
+        """The restart gives minutes of relief, then everything re-blocks"""
+        c.category, c.severity = "contradiction", "high"
+        restart = self._first_log('{service_name="mail01"} |= "restart requested by operator"')
+        if not restart:
+            c.status = "skip"
+            c.detail = "no restart line in the capture"
+            return
+        t = timeutil.parse_ns(restart["time"])
+        p95, _stats = self.view.metrics.histogram_quantiles(
+            "dovecot.imap.command.duration", self.wh.start_ns, self.wh.end_ns,
+            15 * timeutil.NS, [0.95], ("command",))
+        target = [s for s in p95 if s["labels"].get("command") == "FETCH"]
+        if not target:
+            c.status = "skip"
+            c.detail = "no FETCH latency series"
+            return
+        points = [(timeutil.parse_ns(ts), v) for ts, v in target[0]["points"]]
+        before = [v for ts, v in points if ts < t][-6:]
+        after = [(ts, v) for ts, v in points if ts >= t][:6]
+        if not before or not after:
+            c.status = "skip"
+            c.detail = "not enough samples around the restart"
+            return
+
+        # The documented relief is four story-minutes. At the default window that
+        # is shorter than one 15 s scrape, so the "false hope" may simply not be
+        # sampled - which is itself the finding.
+        relief_wall_ns = int(exp.RESTART_RELIEF_STORY_MINUTES * 60e9 / self.story_scale)
+        interval_ns = 15 * timeutil.NS
+        stuck_before = max(before)
+        low = min(v for _, v in after)
+        c.evidence = [{"query": '{service_name="mail01"} |= "restart requested by operator"'},
+                      {"query": "query_histogram(dovecot.imap.command.duration, quantiles=[0.95])"}]
+        c.expected = "p95 falls for a few minutes, then returns to the stuck level"
+        c.actual = (f"before {stuck_before:.2f}s, lowest after {low:.2f}s, "
+                    f"relief window {relief_wall_ns / 1e9:.0f}s wall vs {interval_ns / 1e9:.0f}s scrape")
+        if relief_wall_ns < interval_ns:
+            c.status = "warn"
+            c.detail = ("the four story-minute relief is shorter than one scrape interval at this "
+                        "window, so the false-hope window cannot be observed in the metrics; "
+                        "the documented teaching point is unsampleable at the default window")
+            return
+        ok = low < stuck_before * 0.6
+        c.status = "pass" if ok else "fail"
+        c.detail = "" if ok else "the relief after the restart is not visible in IMAP latency"
+
+    # =====================================================================
+    # arithmetic and invariants
+    # =====================================================================
+    def check_histogram_consistency(self, c: Check) -> None:
+        """Histogram bucket counts add up to the sample count"""
+        c.category, c.severity = "wrong_data", "critical"
+        bad = self.wh.conn.execute(
+            "SELECT name, COUNT(*) FROM metric_points p WHERE p.bounds IS NOT NULL AND ("
+            " (SELECT SUM(value) FROM json_each(p.counts)) != p.h_count) GROUP BY name"
+        ).fetchall()
+        c.expected = "sum(bucket_counts) == count for every histogram point"
+        c.actual = "; ".join(f"{r[0]}: {r[1]} bad points" for r in bad) or "all consistent"
+        c.evidence = [{"query": "query_histogram(dovecot.imap.command.duration)"}]
+        c.status = "fail" if bad else "pass"
+        c.detail = "" if not bad else "a histogram whose buckets do not add up cannot be queried"
+
+    def check_counter_monotonicity(self, c: Check) -> None:
+        """Counters only go down at the documented restore"""
+        c.category, c.severity = "wrong_data", "critical"
+        rows = self.wh.conn.execute(
+            "SELECT name, labels, t_ns, value FROM metric_points"
+            " WHERE mtype='sum' ORDER BY name, labels, t_ns").fetchall()
+        resets: dict[str, int] = {}
+        prev: dict[tuple, float] = {}
+        for name, labels, _ts, value in rows:
+            key = (name, labels)
+            if key in prev and value < prev[key] - 1e-9:
+                resets[name] = resets.get(name, 0) + 1
+            prev[key] = value
+        allowed = {"shop.orders.completed", "shop.revenue.total", "shop.cart.abandoned"}
+        unexpected = {n: k for n, k in resets.items() if n not in allowed}
+        c.expected = "monotonic counters, except one documented restore reset on the business counters"
+        c.actual = "; ".join(f"{n}: {k} decreases" for n, k in resets.items()) or "no decreases"
+        c.evidence = [{"query": "resets(shop.orders.completed[6h])"}]
+        c.status = "fail" if unexpected else "pass"
+        c.detail = ("unexpected reset in " + ", ".join(unexpected)) if unexpected else \
+            "the only decreases are the documented restore"
+
+    def check_spool_accounting(self, c: Check) -> None:
+        """Spool usage and filesystem space are two views of one number"""
+        c.category, c.severity = "contradiction", "high"
+        spool = self._series_any("postfix.qmgr.spool_used_bytes")
+        avail = self._series_any("node_filesystem_avail_bytes")
+        if not spool or not avail:
+            c.status = "skip"
+            c.detail = "spool or filesystem series missing"
+            return
+        ratio = [p[1] for p in spool[0].points]
+        avail_vals = [p[1] for p in avail[0].points]
+        c.expected = "spool_used + filesystem_avail == spool_max, and spool_used <= spool_max"
+        c.actual = (f"spool max {max(ratio):.0f}, avail min {min(avail_vals):.0f}, "
+                    f"spool_max {exp.SPOOL_MAX_BYTES}")
+        c.evidence = [{"query": "postfix.qmgr.spool_used_bytes"},
+                      {"query": "node_filesystem_avail_bytes"}]
+        over = max(ratio) > exp.SPOOL_MAX_BYTES * 1.01
+        gap = abs((max(ratio) + min(avail_vals)) - exp.SPOOL_MAX_BYTES)
+        c.status = "fail" if over or gap > exp.SPOOL_MAX_BYTES * 0.05 else "pass"
+        c.detail = "" if c.status == "pass" else "the two views of the disk disagree"
+
+    def check_queue_bytes_arithmetic(self, c: Check) -> None:
+        """queue_bytes is the queued messages times their real size"""
+        c.category, c.severity = "wrong_data", "high"
+        qb = self._series_any("postfix.qmgr.queue_bytes")
+        active = self._series_any("postfix.qmgr.messages")
+        deferred = self._series_any("postfix.qmgr.messages_deferred")
+        if not qb or not active or not deferred:
+            c.status = "skip"
+            c.detail = "queue series missing"
+            return
+        end_bytes = qb[0].points[-1][1]
+        messages = (active[0].points[-1][1] + deferred[0].points[-1][1])
+        implied = end_bytes / messages if messages else 0
+        c.expected = f"implied message size near {exp.MESSAGE_BYTES} bytes for newsletter traffic"
+        c.actual = f"implied {implied:.0f} bytes per queued message"
+        c.evidence = [{"query": "postfix.qmgr.queue_bytes"}, {"query": "postfix.qmgr.messages_deferred"}]
+        # A DSN is a few KB, not 3.1 MB, so a capture that also contains bounce
+        # traffic inflates this number. For leak-to-field there are no DSNs.
+        c.status = "pass" if abs(implied - exp.MESSAGE_BYTES) < exp.MESSAGE_BYTES * 0.2 else "warn"
+        c.detail = "" if c.status == "pass" else \
+            "queue_bytes prices every queued message at the newsletter size, including DSNs and ordinary mail"
+
+    def check_attempt_result_ratio(self, c: Check) -> None:
+        """Attempts outnumber messages, and the ratio is the retry factor"""
+        c.category, c.severity = "wrong_data", "high"
+        codes = {"250", "450", "550"}
+        attempts = {s.labels.get("code"): s.points[-1][1]
+                    for s in self._series_any("smtp.delivery.attempts_total") if s.points}
+        results = {s.labels.get("outcome"): s.points[-1][1]
+                   for s in self._series_any("smtp.delivery.result_total") if s.points}
+        if not attempts or not results:
+            c.status = "skip"
+            c.detail = "delivery counters missing"
+            return
+        total_attempts = sum(v for k, v in attempts.items() if k in codes)
+        total_messages = sum(results.values())
+        ratio = total_attempts / total_messages if total_messages else 0
+        c.expected = "attempts > messages during a retry loop"
+        c.actual = f"{ratio:.1f} attempts per message ({total_attempts:.0f}/{total_messages:.0f})"
+        c.evidence = [{"query": "sum(rate(smtp.delivery.attempts_total[5m]))"},
+                      {"query": "sum(rate(smtp.delivery.result_total[5m]))"}]
+        c.status = "pass" if ratio >= 2 else "warn"
+        c.detail = "" if ratio >= 2 else "the retry ladder is not visible in the counters"
+
+    def check_deferred_matches_result(self, c: Check) -> None:
+        """The deferred gauge and the deferred outcome describe the same messages"""
+        c.category, c.severity = "contradiction", "high"
+        gauge = self._series_end("postfix.qmgr.messages_deferred") or 0
+        outcome = self._series_end("smtp.delivery.result_total", {"outcome": "deferred"}) or 0
+        c.expected = "the same order of magnitude"
+        c.actual = f"gauge {gauge:.0f}, counter {outcome:.0f}"
+        c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
+                      {"query": 'smtp.delivery.result_total{outcome="deferred"}'}]
+        if not gauge or not outcome:
+            c.status = "skip"
+            c.detail = "one of the two series is empty"
+            return
+        ratio = outcome / gauge
+        c.status = "pass" if 0.5 <= ratio <= 2 else "warn"
+        c.detail = "" if c.status == "pass" else "the queue gauge and the message counter disagree"
+
+    def check_no_duplicate_samples(self, c: Check) -> None:
+        """No two samples share a series and a timestamp"""
+        c.category, c.severity = "wrong_data", "high"
+        row = self.wh.conn.execute(
+            "SELECT COUNT(*) FROM (SELECT name, labels, t_ns, COUNT(*) n FROM metric_points"
+            " GROUP BY name, labels, t_ns HAVING n > 1)").fetchone()
+        c.expected = "one sample per series per timestamp"
+        c.actual = f"{row[0]} duplicated (series,timestamp) pairs"
+        c.evidence = [{"query": "query_metric(...) around a duplicated timestamp"}]
+        c.status = "fail" if row[0] else "pass"
+        c.detail = "" if not row[0] else "duplicates make every rate() ambiguous"
+
+    def check_no_future_timestamps(self, c: Check) -> None:
+        """No record claims a time after the capture ends"""
+        c.category, c.severity = "unrealistic", "high"
+        later = self.wh.conn.execute(
+            "SELECT COUNT(*) FROM metric_points WHERE t_ns > ?", (self.wh.end_ns,)).fetchone()[0]
+        c.expected = "nothing is timestamped after the data ends"
+        c.actual = f"{later} metric points after data_end"
+        c.evidence = [{"query": "describe_dataset"}]
+        c.status = "fail" if later else "pass"
+        c.detail = "" if not later else "a live-looking run must never emit from the future"
+
+    def check_span_parenting(self, c: Check) -> None:
+        """Every child span sits inside its parent"""
+        c.category, c.severity = "wrong_data", "high"
+        bad = self.wh.conn.execute(
+            "SELECT COUNT(*) FROM spans child JOIN spans parent"
+            " ON child.trace_id = parent.trace_id AND child.parent_id = parent.span_id"
+            " WHERE child.start_ns < parent.start_ns OR child.end_ns > parent.end_ns").fetchone()[0]
+        total = self.wh.conn.execute("SELECT COUNT(*) FROM spans").fetchone()[0]
+        c.expected = "parent.start <= child.start and child.end <= parent.end"
+        c.actual = f"{bad} violations out of {total} spans"
+        c.evidence = [{"query": "get_trace(<id>)"}]
+        c.status = "fail" if bad else "pass"
+        c.detail = "" if not bad else "a trace with impossible nesting cannot be trusted"
+
+    def check_trace_roots(self, c: Check) -> None:
+        """Every trace has exactly one root span"""
+        c.category, c.severity = "wrong_data", "medium"
+        rows = self.wh.conn.execute(
+            "SELECT trace_id, SUM(CASE WHEN parent_id='' OR parent_id IS NULL THEN 1 ELSE 0 END)"
+            " FROM spans GROUP BY trace_id HAVING SUM(CASE WHEN parent_id='' OR parent_id IS NULL"
+            " THEN 1 ELSE 0 END) != 1 LIMIT 10").fetchall()
+        c.expected = "one root per trace"
+        c.actual = f"{len(rows)} traces with != 1 root"
+        c.evidence = [{"query": "search_traces(...) then get_trace(...)"}]
+        c.status = "fail" if rows else "pass"
+        c.detail = "" if not rows else f"examples: {[r[0] for r in rows[:3]]}"
+
+    def check_log_trace_references(self, c: Check) -> None:
+        """A log line with a trace id points at a span that exists"""
+        c.category, c.severity = "wrong_data", "high"
+        bad = self.wh.conn.execute(
+            "SELECT COUNT(*) FROM logs l WHERE l.trace_id != '' AND NOT EXISTS"
+            " (SELECT 1 FROM spans s WHERE s.trace_id = l.trace_id)").fetchone()[0]
+        with_id = self.wh.conn.execute(
+            "SELECT COUNT(*) FROM logs WHERE trace_id != ''").fetchone()[0]
+        c.expected = "every correlated log line resolves to a trace"
+        c.actual = f"{bad} of {with_id} correlated lines dangle"
+        c.evidence = [{"query": '{service_name="shop-api"} |= "pq:"'}]
+        c.status = "fail" if bad else "pass"
+        c.detail = "" if not bad else "a dangling trace id is worse than no trace id"
+
+    def check_business_reset(self, c: Check) -> None:
+        """The restore resets the order counter exactly once"""
+        c.category, c.severity = "wrong_data", "high"
+        rows = self.wh.conn.execute(
+            "SELECT t_ns, value FROM metric_points WHERE name='shop.orders.completed'"
+            " ORDER BY t_ns").fetchall()
+        drops = []
+        for (t_a, v_a), (t_b, v_b) in zip(rows, rows[1:]):
+            if v_b < v_a - 1e-9:
+                drops.append((t_b, v_a, v_b))
+        c.expected = "exactly one reset, at the restore"
+        c.actual = f"{len(drops)} resets" + (
+            f", largest {drops[0][1]:.0f} -> {drops[0][2]:.0f}" if drops else "")
+        c.evidence = [{"query": "resets(shop.orders.completed[6h])"},
+                      {"query": "shop.orders.completed"}]
+        c.status = "pass" if len(drops) == 1 else ("fail" if not drops else "warn")
+        if not drops:
+            c.detail = "the data-loss proof the exercise relies on is missing"
+        elif len(drops) > 1:
+            c.detail = "more than one reset makes the counter look unreliable"
+        else:
+            c.detail = f"reset at story minute {self.story.story_ns(drops[0][0]) / 60e9:.0f}"
+
+    # =====================================================================
+    # realism
+    # =====================================================================
+    def check_fd_pressure_direction(self, c: Check) -> None:
+        """File descriptors tighten as the spool fills, not the other way round"""
+        c.category, c.severity = "unrealistic", "medium"
+        fds = self._series_any("process_open_fds")
+        spool = self._series_any("postfix.qmgr.spool_used_bytes")
+        if not fds or not spool:
+            c.status = "skip"
+            c.detail = "one of the series is missing"
+            return
+        first, last = fds[0].points[0][1], fds[0].points[-1][1]
+        c.expected = "open fds rise or stay flat while the queue backs up"
+        c.actual = f"{first:.0f} -> {last:.0f} while the spool fills"
+        c.evidence = [{"query": "process_open_fds"}, {"query": "postfix.qmgr.spool_used_bytes"}]
+        c.status = "pass" if last >= first else "fail"
+        c.detail = "" if last >= first else \
+            "descriptor count falls as pressure rises, which no exporter would report"
+
+    def check_node_exporter_shape(self, c: Check) -> None:
+        """Host metrics carry the labels a real node_exporter emits"""
+        c.category, c.severity = "unrealistic", "medium"
+        issues = []
+        cpu_labels = {row["label"] for row in self.view.metrics.labels("node_cpu_seconds_total")}
+        if "cpu" not in cpu_labels:
+            issues.append("node_cpu_seconds_total has no cpu label")
+        if not cpu_labels & {"mode", "idle"}:
+            issues.append("node_cpu_seconds_total has no mode label")
+        elif cpu_labels == {"mode"}:
+            values = {v["value"] for v in self.view.metrics.label_values(
+                "node_cpu_seconds_total", "mode")}
+            if values == {"user"}:
+                issues.append("node_cpu_seconds_total only reports mode=user (no idle/system/iowait)")
+        fs_devices = {v["value"] for v in self.view.metrics.label_values(
+            "node_filesystem_avail_bytes", "mountpoint")} if self._series_any(
+            "node_filesystem_avail_bytes") else set()
+        if fs_devices and fs_devices != {"/var/spool"}:
+            issues.append(f"unexpected mountpoints {fs_devices}")
+        fd_labels = {row["label"] for row in self.view.metrics.labels("process_open_fds")}
+        if "process" in fd_labels:
+            issues.append("process_open_fds is labelled by process name; node_exporter cannot do that")
+        c.expected = "node_exporter-shaped host series (cpu/mode, one series per filesystem, process collector shape)"
+        c.actual = "; ".join(issues) or "shape is plausible"
+        c.evidence = [{"query": "list_labels(node_cpu_seconds_total)"},
+                      {"query": "list_labels(process_open_fds)"}]
+        c.status = "warn" if issues else "pass"
+        c.detail = "; ".join(issues)
+
+    def check_login_failures_semantics(self, c: Check) -> None:
+        """Login failures track failed logins, not all IMAP commands"""
+        c.category, c.severity = "wrong_data", "medium"
+        series = self._series_any("dovecot.imap.login.failures")
+        imap = self._series_any("dovecot.imap.command.duration")
+        if not series or not imap:
+            c.status = "skip"
+            c.detail = "login-failure or IMAP series missing"
+            return
+        failures = series[0].points
+        rise = failures[-1][1] - failures[0][1]
+        c.expected = "a rate tied to authentication attempts"
+        c.actual = f"{rise:.0f} failures accumulated over the story, no login-attempt metric exists"
+        c.evidence = [{"query": "dovecot.imap.login.failures"},
+                      {"query": "dovecot.imap.command.duration"}]
+        # There is no login-attempt denominator, so a ratio cannot be formed at all.
+        c.status = "warn"
+        c.detail = ("a failure counter without an attempt counter cannot be turned into a rate; "
+                    "the emitted value is derived from total IMAP commands, not from logins")
+
+    def check_relay_retry_attempt(self, c: Check) -> None:
+        """A promised retry can be observed, or the promise is unverifiable"""
+        c.category, c.severity = "contradiction", "high"
+        said = self.view.logs.search('{service_name="mail-relay"} |= "will retry"',
+                                     self.wh.start_ns, self.wh.end_ns, limit=1)
+        if not said["lines"]:
+            c.status = "skip"
+            c.detail = "the relay never logs a retryable failure"
+            return
+        attrs = said["lines"][0].get("attributes") or {}
+        c.evidence = [{"query": '{service_name="mail-relay"} |= "will retry"'}]
+        c.expected = "a rejected message is retried later, or an explicit terminal failure is logged"
+        # A retry is only observable if the failing attempt carries an identity.
+        # The relay log has neither a message id nor a queue id (a refused message
+        # never got one), so two attempts for the same address cannot be told
+        # apart from two different messages to the same address.
+        identity = [k for k in attrs if k in ("email.message_id", "email.queue_id",
+                                              "messaging.message.id", "retry.of")]
+        if identity:
+            recipient = ""
+            m = re.search(r"to <([^>]+)>", said["lines"][0]["body"])
+            if m:
+                recipient = m.group(1)
+            after = timeutil.parse_ns(said["lines"][0]["time"])
+            later = self.view.logs.search(
+                f'{{service_name="mail-relay"}} |= {json.dumps(recipient)}',
+                after, self.wh.end_ns, limit=5)
+            c.actual = f"{later['matched']} later lines for {recipient}"
+            c.status = "pass" if later["matched"] else "fail"
+            c.detail = "" if later["matched"] else "the identity is present but no retry follows"
+            return
+        c.status = "warn"
+        c.actual = ("the failure carries retry.scheduled=true and no message identifier "
+                    f"(attributes: {sorted(attrs)})")
+        c.detail = ("the relay promises a retry, but a refused message has no queue id and the "
+                    "log carries no message id, so no retry can be observed - or modelled - "
+                    "from the data at all")
+
+    def check_rejected_latency_series(self, c: Check) -> None:
+        """Rejected sends are measured, not only counted"""
+        c.category, c.severity = "missing_data", "medium"
+        labels = {row["label"] for row in self.view.metrics.labels("messaging.client.send.duration")}
+        rejected = self._series_any("messaging.client.send.duration", {"smtp.outcome": "rejected"})
+        c.expected = "send duration for both accepted and rejected sends"
+        c.actual = f"labels {sorted(labels)}, rejected series {len(rejected)}"
+        c.evidence = [{"query": "list_labels(messaging.client.send.duration)"}]
+        c.status = "warn"
+        c.detail = ("the send-duration histogram only observes accepted mail, so a failing relay "
+                    "looks instantaneous")
+
+    def check_newsletter_counter_overlap(self, c: Check) -> None:
+        """newsletter.recipients outcomes partition the campaign"""
+        c.category, c.severity = "wrong_data", "high"
+        series = {s.labels.get("outcome"): s.points[-1][1] for s in
+                  self._series_any("newsletter.recipients") if s.points}
+        if not series:
+            c.status = "skip"
+            c.detail = "no newsletter.recipients series"
+            return
+        total = sum(series.values())
+        c.expected = f"outcomes are disjoint and sum to at most {exp.SUBSCRIBERS}"
+        c.actual = f"sum {total:.0f}: " + ", ".join(f"{k}={v:.0f}" for k, v in sorted(series.items()))
+        c.evidence = [{"query": "sum(newsletter.recipients)"},
+                      {"query": "list_label_values(newsletter.recipients, outcome)"}]
+        c.status = "fail" if total > exp.SUBSCRIBERS * 1.01 else "pass"
+        c.detail = "" if total <= exp.SUBSCRIBERS * 1.01 else \
+            "sent/blocked/delivered/bounced/pending overlap, so no ratio can be formed"
+
+    def check_550_recipient_address(self, c: Check) -> None:
+        """A rejection line names the recipient it rejected"""
+        c.category, c.severity = "wrong_data", "high"
+        sample = self.view.logs.search('{service_name="mail01"} |= "550 5.7.1"',
+                                       self.wh.start_ns, self.wh.end_ns, limit=1)
+        if not sample["lines"]:
+            c.status = "skip"
+            c.detail = "no rejection lines"
+            return
+        body = sample["lines"][0]["body"]
+        m = re.search(r"to=<([^>]+)>", body)
+        generic = bool(m) and re.fullmatch(r"kunde@[a-z.]+", m.group(1) or "")
+        c.expected = "to=<kunde.04213@gmx.ch>, matching the queued-as line"
+        c.actual = (m.group(1) if m else "no to= field")
+        c.evidence = [{"query": '{service_name="mail01"} |= "550 5.7.1"'},
+                      {"query": '{service_name="mail01"} |= "queued as"'}]
+        c.status = "fail" if generic or not m else "pass"
+        c.detail = "" if not generic else \
+            "the rejection drops the per-recipient address, so a rejected message cannot be traced back to its queue line"
+
+    def check_semconv_label_consistency(self, c: Check) -> None:
+        """Sibling HTTP families carry the same dimensions"""
+        c.category, c.severity = "semconv", "medium"
+        dur = {row["label"] for row in self.view.metrics.labels("http.server.request.duration")}
+        cnt = {row["label"] for row in self.view.metrics.labels("http.server.request.count")}
+        missing = sorted(dur - cnt)
+        c.expected = "the count and duration families of one route share their dimensions"
+        c.actual = f"duration labels {sorted(dur)}; count labels {sorted(cnt)}"
+        c.evidence = [{"query": "list_labels(http.server.request.duration)"},
+                      {"query": "list_labels(http.server.request.count)"}]
+        c.status = "warn" if missing else "pass"
+        c.detail = ("the counter is missing " + ", ".join(missing)) if missing else ""
+
+    def check_service_version_resource(self, c: Check) -> None:
+        """Version is a resource attribute, not a per-span decoration"""
+        c.category, c.severity = "semconv", "medium"
+        labels = {row["label"] for row in self.view.metrics.labels("http.server.request.count")}
+        span_attrs = set()
+        for row in self.view.spans.names():
+            res = self.view.spans.search(service=row["service"], name=row["name"], limit=1)
+            if res["spans"]:
+                span_attrs |= set(res["spans"][0]["attributes"])
+        c.expected = "service.version on the resource, so every signal of a service carries it"
+        c.actual = ("version appears only as a span attribute; no metric series carries it"
+                    if "service.version" in span_attrs and "service.version" not in labels
+                    else "version placement looks plausible")
+        c.evidence = [{"query": "list_labels(http.server.request.count)"},
+                      {"query": "search_traces(service=shop-web)"}]
+        c.status = "warn" if "service.version" in span_attrs and "service.version" not in labels else "pass"
+        c.detail = ("a deploy cannot be correlated with a metric change, which the restore phase "
+                    "explicitly relies on")
+
+    def check_scope_name(self, c: Check) -> None:
+        """The instrumentation scope looks like instrumentation"""
+        c.category, c.severity = "semconv", "low"
+        scopes = {row[0] for row in self.wh.conn.execute(
+            "SELECT DISTINCT json_extract(labels,'$') FROM metric_points LIMIT 0")}
+        # The scope is not part of the agent-facing labels; check the capture sidecar.
+        c.expected = "a scope such as go.opentelemetry.io/contrib/... or otelhttp"
+        c.actual = "instrumentation scope is not exposed to the inspector"
+        c.evidence = [{"query": "list_metrics"}]
+        c.status = "skip"
+        c.detail = ("the warehouse does not expose instrument scope names, so this cannot be "
+                    "checked here; see known_issues KI-08")
+
+    def check_signal_gaps(self, c: Check) -> None:
+        """Long holes in a series are explained by an idle phase"""
+        c.category, c.severity = "missing_data", "medium"
+        rows = self.wh.conn.execute(
+            "SELECT name, labels, t_ns, LAG(t_ns) OVER (PARTITION BY name, labels ORDER BY t_ns)"
+            " FROM metric_points").fetchall()
+        max_gap = 0
+        worst = None
+        for name, labels, t_ns, prev in rows:
+            if prev is None:
+                continue
+            gap = t_ns - prev
+            if gap > max_gap:
+                max_gap, worst = gap, (name, labels)
+        story_gap = max_gap / timeutil.NS * self.story_scale / 60.0
+        c.expected = "gaps correspond to collapsed idle phases"
+        c.actual = f"largest gap {story_gap:.0f} story-minutes in {worst[0] if worst else 'n/a'}"
+        c.evidence = [{"query": "query_metric(...)"}]
+        c.status = "pass" if story_gap < 24 * 60 else "warn"
+        c.detail = "" if story_gap < 24 * 60 else "an unexplained day-long hole looks like lost data"
+
+    def check_counter_start_time(self, c: Check) -> None:
+        """Cumulative counters keep one stable start time"""
+        c.category, c.severity = "wrong_data", "medium"
+        rows = self.wh.conn.execute(
+            "SELECT name, COUNT(DISTINCT start_ns) FROM metric_points"
+            " WHERE mtype='sum' GROUP BY name HAVING COUNT(DISTINCT start_ns) > 1").fetchall()
+        c.expected = "one start time per cumulative counter"
+        c.actual = "; ".join(f"{r[0]}: {r[1]} start times" for r in rows) or "one start per family"
+        c.evidence = [{"query": "query_metric(...)"}]
+        c.status = "warn" if rows else "pass"
+        c.detail = "" if not rows else "a changing start time resets the counter in every rate()"
+
+
+def run(view: WarehouseView) -> list[Check]:
+    return Oracle(view).run()

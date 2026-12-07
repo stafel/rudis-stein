@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from lib import findings as F
+from lib import oracle
+from lib.llm import Usage
+from lib.tools import ToolError, Toolbox, schema
+from lib.warehouse import WarehouseView
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+# ---------------------------------------------------------------- findings
+def test_similarity_matches_reworded_titles():
+    a = "The relay promises a retry it never attempts"
+    b = "relay logs will retry but never retries the message"
+    assert F.similarity(a, b) > 0.2
+    assert F.similarity("disk full", "spool exhausted") < 0.2
+
+
+def test_known_issue_matching_links_an_alias():
+    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    match = known.match("The relay logs will retry for a 452 but never records a later attempt")
+    assert match is not None
+    assert match["id"] == "KI-01"
+
+
+def test_merge_collapses_duplicates_and_keeps_sources():
+    a = F.Finding(id="", title="Rejection lines drop the recipient address",
+                  category="wrong_data", severity="high", sources=["oracle"])
+    b = F.Finding(id="", title="The 550 line drops the recipient address",
+                  category="wrong_data", severity="critical", sources=["investigator"])
+    merged = F.merge([a, b])
+    assert len(merged) == 1
+    assert merged[0].sources == ["investigator", "oracle"]
+    assert merged[0].severity == "critical"
+    assert merged[0].id == "F-001"
+
+
+def test_verdicts_mark_findings_known_and_rejected():
+    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    finding = F.Finding(id="", title="Campaign outcome counters overlap",
+                        category="wrong_data", severity="high", sources=["oracle"])
+    payload = {"finding_verdicts": [
+        {"title": "Campaign outcome counters overlap", "verdict": "known",
+         "known_issue": "KI-03", "approved_severity": "critical"},
+    ]}
+    out = F.apply_verdicts([finding], payload, known)
+    assert out[0].status == "known"
+    assert out[0].known_issue == "KI-03"
+    assert out[0].severity == "critical"
+
+
+def test_new_findings_from_the_judge_are_added():
+    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    payload = {"new_findings": [{
+        "title": "A brand new defect nobody saw", "category": "other",
+        "severity": "low", "evidence": [{"query": "x", "observation": "y"}],
+    }]}
+    out = F.apply_verdicts([], payload, known)
+    assert len(out) == 1
+    assert out[0].sources == ["judge"]
+    assert out[0].status == "open"
+
+
+# ------------------------------------------------------------------ oracle
+def test_oracle_runs_and_is_stable(warehouse_view: WarehouseView):
+    checks = oracle.run(warehouse_view)
+    assert len(checks) > 20
+    ids = [c.id for c in checks]
+    assert len(ids) == len(set(ids))
+    assert all(c.status in ("pass", "fail", "warn", "skip") for c in checks)
+    again = oracle.run(warehouse_view)
+    assert [c.id for c in again] == ids
+
+
+def test_oracle_flags_duplicate_samples(warehouse_view: WarehouseView):
+    # The fixture has no duplicates; add two samples with the same series and time.
+    wh = warehouse_view.wh
+    row = wh.conn.execute(
+        "SELECT service,name,norm_name,unit,mtype,temporality,labels,start_ns,t_ns,value"
+        " FROM metric_points LIMIT 1").fetchone()
+    wh.conn.execute(
+        "INSERT INTO metric_points (service,name,norm_name,unit,mtype,temporality,labels,"
+        "start_ns,t_ns,value) VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+    wh.conn.commit()
+    checks = {c.id: c for c in oracle.run(warehouse_view)}
+    assert checks["O-no-duplicate-samples"].status == "fail"
+
+
+def test_oracle_accepts_the_documented_campaign_trace(warehouse_view: WarehouseView):
+    checks = {c.id: c for c in oracle.run(warehouse_view)}
+    assert checks["O-campaign-trace"].status == "pass"
+
+
+# ------------------------------------------------------------------- tools
+def test_tool_schema_is_openai_shaped():
+    for tool in schema():
+        assert tool["type"] == "function"
+        fn = tool["function"]
+        assert fn["name"] and fn["description"]
+        assert fn["parameters"]["type"] == "object"
+
+
+def test_toolbox_rejects_unknown_tools(warehouse_view: WarehouseView):
+    box = Toolbox(warehouse_view, warehouse_view.limits)
+    with pytest.raises(ToolError) as exc:
+        box.call("drop_database", {})
+    assert "unknown tool" in str(exc.value)
+
+
+def test_toolbox_rejects_bad_arguments(warehouse_view: WarehouseView):
+    box = Toolbox(warehouse_view, warehouse_view.limits)
+    with pytest.raises(ToolError) as exc:
+        box.call("query_logs", {"query": "{service_name="})
+    assert "query_logs" in str(exc.value)
+
+
+def test_toolbox_truncates_long_results(warehouse_view: WarehouseView):
+    box = Toolbox(warehouse_view, warehouse_view.limits, max_result_chars=120)
+    out = box.call("describe_dataset", {})
+    assert "TRUNCATED" in out
+
+
+def test_toolbox_relative_time_anchors_on_data_end(warehouse_view: WarehouseView):
+    box = Toolbox(warehouse_view, warehouse_view.limits)
+    result = json.loads(box.call("query_logs", {"query": '{service_name=~".+"}',
+                                                "start": "-120s", "limit": 5}))
+    assert result["matched"] >= 1
+
+
+# ---------------------------------------------------------------- capture
+def test_capture_loader_reports_bounds(warehouse_view: WarehouseView):
+    assert warehouse_view.wh.end_ns > warehouse_view.wh.start_ns
+    assert warehouse_view.wh.meta["run.json"]["variant"] == "leak-to-field"

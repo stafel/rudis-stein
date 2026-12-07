@@ -85,7 +85,7 @@ func newClient(t *testing.T, endpoint string) *Client {
 	t.Helper()
 	c, err := New(context.Background(), Config{
 		Endpoint: endpoint, Scenario: "newsletter-leak", Variant: "leak-to-field",
-		Seed: 20241201,
+		Seed: 20241201, SimTags: true,
 	})
 	if err != nil {
 		t.Fatalf("dial: %v", err)

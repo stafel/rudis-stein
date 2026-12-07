@@ -67,6 +67,15 @@ type Config struct {
 	Variant     string
 	Seed        uint64
 	Environment string
+	// SimTags keeps the shop_sim.* identity attributes on every resource. It is
+	// off by default: an evaluation agent must not be able to read the variant
+	// off a resource attribute instead of investigating the data. `--simtags`
+	// turns it back on for the classroom.
+	SimTags bool
+	// CaptureDir, when set, records the OTLP requests as JSONL instead of
+	// sending them. A capture needs no collector, no network and no stack, and
+	// holds exactly the messages a backend would have received.
+	CaptureDir string
 }
 
 // Client implements emit.Sink over OTLP.
@@ -92,6 +101,18 @@ type Client struct {
 
 // New prepares the exporter for the endpoint.
 func New(ctx context.Context, cfg Config) (*Client, error) {
+	// Capture mode is deliberately first: it must work with no endpoint at all,
+	// so that the evaluator runs on a machine with no container runtime and no
+	// collector.
+	if cfg.CaptureDir != "" {
+		ex, err := newCaptureExporter(cfg.CaptureDir)
+		if err != nil {
+			return nil, err
+		}
+		c := &Client{cfg: cfg, resources: buildResources(cfg), active: ex}
+		return c, nil
+	}
+
 	ep, err := ParseEndpointFor(cfg.Endpoint, cfg.TLSMode, cfg.Protocol)
 	if err != nil {
 		return nil, err
@@ -272,12 +293,17 @@ func buildResources(cfg Config) map[string]*resourcepb.Resource {
 	if env == "" {
 		env = "otel-lab"
 	}
-	base := []*commonpb.KeyValue{
-		kv("deployment.environment.name", env),
-		kv("shop_sim.synthetic", true),
-		kv("shop_sim.scenario", cfg.Scenario),
-		kv("shop_sim.variant", cfg.Variant),
-		kv("shop_sim.seed", int64(cfg.Seed)),
+	base := []*commonpb.KeyValue{kv("deployment.environment.name", env)}
+	if cfg.SimTags {
+		// The identity block is what tells a classroom that the data is
+		// synthetic. It also names the variant, which is why an evaluation run
+		// leaves it off: the checker has to derive the fault from the signals.
+		base = append(base,
+			kv("shop_sim.synthetic", true),
+			kv("shop_sim.scenario", cfg.Scenario),
+			kv("shop_sim.variant", cfg.Variant),
+			kv("shop_sim.seed", int64(cfg.Seed)),
+		)
 	}
 
 	resources := make(map[string]*resourcepb.Resource, len(model.Services()))
@@ -563,6 +589,11 @@ func spanStatus(s emit.Span) *tracepb.Status {
 
 func (c *Client) classify(signal string, err error) error {
 	base := fmt.Errorf("otlp %s: %w", signal, err)
+	if c.cfg.CaptureDir != "" {
+		// A capture failure is a filesystem error; the TLS/transport hints below
+		// would only mislead.
+		return base
+	}
 	if st, ok := status.FromError(err); ok &&
 		(st.Code() == codes.Unavailable || st.Code() == codes.ResourceExhausted ||
 			st.Code() == codes.DeadlineExceeded) {

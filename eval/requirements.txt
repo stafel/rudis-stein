@@ -1,0 +1,5 @@
+# The harness needs only PyYAML at runtime; pytest runs the tests.
+# No OpenTelemetry, Prometheus or HTTP client: the capture is plain JSONL and
+# the model client uses urllib.
+PyYAML>=6.0
+pytest>=8.0

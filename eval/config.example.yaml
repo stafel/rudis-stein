@@ -1,0 +1,76 @@
+# Example configuration for the telemetry evaluation harness.
+#
+# Copy to eval/config.yaml and fill in the endpoint. Nothing secret has to live
+# here: if `api_key_env` names a set variable, that value wins, and the plain
+# `api_key` is only a convenience for a local endpoint that does not need one.
+#
+# Environment overrides (highest precedence):
+#   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
+#   JUDGE_BASE_URL / JUDGE_API_KEY / JUDGE_MODEL
+#   EVAL_MAX_WALL_SECONDS / EVAL_MAX_TOTAL_TOKENS / EVAL_MAX_TOOL_CALLS
+
+llm:
+  # Any OpenAI-compatible /chat/completions endpoint:
+  #   DeepSeek   https://api.deepseek.com/v1
+  #   Mistral    https://api.mistral.ai/v1
+  #   OpenAI     https://api.openai.com/v1
+  #   Ollama     http://localhost:11434/v1      (local, no key)
+  #   vLLM       http://localhost:8000/v1       (local, no key)
+  base_url: ""
+  model: ""
+  api_key: ""
+  api_key_env: LLM_API_KEY
+  temperature: 0.2
+  max_output_tokens: 4000
+  timeout_s: 180
+  # auto (probe function calling, fall back to JSON), true, false
+  supports_tools: auto
+
+judge:
+  enabled: true
+  # Empty base_url/model inherit the investigator's endpoint.
+  base_url: ""
+  model: ""
+  api_key: ""
+  api_key_env: JUDGE_API_KEY
+  temperature: 0.0
+  max_output_tokens: 4000
+  timeout_s: 180
+
+budgets:
+  # Wall clock for the investigator, including tool time.
+  max_wall_seconds: 1800
+  # Prompt + completion tokens across the whole investigation.
+  max_total_tokens: 400000
+  # Hard stop on repeated queries.
+  max_tool_calls: 120
+  max_steps: 40
+  max_output_tokens: 4000
+  # A tool result is truncated at this many characters (and says so).
+  max_tool_result_chars: 16000
+
+capture:
+  variant: leak-to-field
+  window: 45m
+  seed: 20241201
+  # vm = full volume (about 290k log lines), small = 0.2 (about 70k)
+  profile: vm
+  # Blind by default: no shop_sim.* attributes, so the variant cannot be read off
+  # the resource. Turn on only to inspect the trace of a classroom run.
+  sim_tags: false
+  binary: bin/shop-sim
+  extra_args: []
+
+tools:
+  # Sized for a model's context, not for a dashboard. Series over the cap are
+  # dropped (and counted), series longer than the point cap are downsampled with
+  # their endpoints kept.
+  max_series: 8
+  max_points_per_series: 45
+  max_log_lines: 120
+  max_spans: 50
+  max_trace_spans: 400
+
+brief: eval/briefs/leak-to-field.md
+out_dir: eval/reports
+keep_warehouse: true
