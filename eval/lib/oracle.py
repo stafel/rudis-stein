@@ -911,13 +911,27 @@ class Oracle:
             c.detail = "no newsletter.recipients series"
             return
         total = sum(series.values())
-        c.expected = f"outcomes are disjoint and sum to at most {exp.SUBSCRIBERS}"
-        c.actual = f"sum {total:.0f}: " + ", ".join(f"{k}={v:.0f}" for k, v in sorted(series.items()))
+        pending_series = self._series_any("newsletter.campaign.pending")
+        pending = pending_series[0].points[-1][1] if pending_series and pending_series[0].points else 0.0
+        c.expected = (f"outcomes are terminal and disjoint, and with the pending gauge they "
+                      f"add up to {exp.SUBSCRIBERS}")
+        c.actual = (f"sum {total:.0f} + pending {pending:.0f}: "
+                    + ", ".join(f"{k}={v:.0f}" for k, v in sorted(series.items())))
         c.evidence = [{"query": "sum(newsletter.recipients)"},
+                      {"query": "newsletter.campaign.pending"},
                       {"query": "list_label_values(newsletter.recipients, outcome)"}]
-        c.status = "fail" if total > exp.SUBSCRIBERS * 1.01 else "pass"
-        c.detail = "" if total <= exp.SUBSCRIBERS * 1.01 else \
-            "sent/blocked/delivered/bounced/pending overlap, so no ratio can be formed"
+        if total > exp.SUBSCRIBERS * 1.01:
+            c.status = "fail"
+            c.detail = ("the outcomes overlap, so no ratio can be formed: a stage counter is "
+                        "being published alongside the terminal fates")
+        elif pending_series and pending <= 0.5 and \
+                abs(total - exp.SUBSCRIBERS) > exp.SUBSCRIBERS * 0.01:
+            # The campaign is over (nothing pending) but the fates do not add up to
+            # it: some messages are missing from the family.
+            c.status = "warn"
+            c.detail = "the campaign is complete but its outcomes do not add up to it"
+        else:
+            c.status = "pass"
 
     def check_550_recipient_address(self, c: Check) -> None:
         """A rejection line names the recipient it rejected"""

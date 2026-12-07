@@ -1212,15 +1212,20 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	)
 
 	// --- newsletter -----------------------------------------------------------
-	// A counter family carries one instrument type, so the outcome counters hold
-	// only values that can never fall. `pending` is the work the worker still has
-	// to hand over: it falls to zero every time a campaign completes, so it is a
-	// gauge and gets its own name instead of sharing the counter family.
+	// The outcomes are terminal fates, not stages, so they partition the campaign:
+	// delivered + blocked + bounced + pending == subscribers. A `sent` outcome -
+	// how many messages were handed over - was a superset of the other three and
+	// made the family sum to twice the campaign size, so it is gone: the number is
+	// still on the campaign span and derivable as subscribers - pending.
+	//
+	// `pending` is the work the worker still has to hand over. It falls to zero
+	// every time a campaign completes, so it is a gauge with its own name: a
+	// counter family carries exactly one instrument, and a value that falls does
+	// not belong in it.
 	outcomes := []struct {
 		name  string
 		value float64
 	}{
-		{"sent", cur.Recipients[recipSent]},
 		{"blocked", cur.Recipients[recipBlocked]},
 		{"delivered", cur.Recipients[recipDelivered]},
 		{"bounced", cur.Recipients[recipBounced]},

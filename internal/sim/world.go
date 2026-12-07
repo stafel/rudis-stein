@@ -84,10 +84,10 @@ const (
 // DeliveryOutcomes are the label values for smtp.delivery.result_total.
 var DeliveryOutcomes = [numOutcomes]string{"delivered", "deferred", "bounced"}
 
-// Recipient outcome indexes.
+// Recipient outcome indexes. These are terminal fates plus the work that is
+// still pending, so the four partition the campaign.
 const (
-	recipSent = iota
-	recipBlocked
+	recipBlocked = iota
 	recipDelivered
 	recipBounced
 	recipPending
@@ -276,10 +276,17 @@ func (w *World) integrate() {
 		bounced    float64
 		deferred   float64
 		perm550    float64
-		tickets    float64
-		orders     float64
-		revenue    float64
-		carts      float64
+		// Terminal campaign outcomes. They are counted where the fate is decided,
+		// not derived from a queue depth, so they partition the campaign:
+		// delivered + blocked + bounced + pending == subscribers. A queue depth
+		// cannot serve that purpose: it is how much is stuck *now*, and drops to
+		// zero once the relay honours the 550 and generates the bounce.
+		campBlocked float64
+		campBounced float64
+		tickets     float64
+		orders      float64
+		revenue     float64
+		carts       float64
 
 		// newly blocked messages per step, needed for the retry ladder
 		newBlocked = make([]float64, len(w.samples))
@@ -343,12 +350,16 @@ func (w *World) integrate() {
 		case scenario.MTAFaultRetryOn550:
 			// The bug: a permanent error does not remove the message.
 			perm550 += retriesThisStep
+			if i > 0 {
+				campBlocked += newBlocked[i] - newBlocked[i-1]
+			}
 		case scenario.MTAFaultBounceAfter5xx:
 			// Correct behaviour: the message leaves the queue, a bounce is generated,
 			// and the bounce itself arrives as new inbound mail (backscatter).
 			if blockedQueued > 0 {
 				perm550 += blockedQueued
 				bounced += blockedQueued
+				campBounced += blockedQueued
 				inbound += blockedQueued
 				queued -= blockedQueued
 				blockedQueued = 0
@@ -525,10 +536,9 @@ func (w *World) integrate() {
 		s.Outcomes[outcomeDeferred] = deferred
 		s.Outcomes[outcomeBounced] = bounced
 
-		s.Recipients[recipSent] = float64(f.Subscribers) - campaignLeft
-		s.Recipients[recipBlocked] = blockedQueued
+		s.Recipients[recipBlocked] = campBlocked
 		s.Recipients[recipDelivered] = delivered
-		s.Recipients[recipBounced] = bounced
+		s.Recipients[recipBounced] = campBounced
 		s.Recipients[recipPending] = campaignLeft
 
 		w.samples[i] = s
