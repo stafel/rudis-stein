@@ -431,8 +431,10 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				Attrs: emit.Attrs("db.system", "postgresql", "db.operation.name", "SELECT"),
 			})
 			upstream := []string{"catalog", "cart", "postgres"}[e.rng.Intn(3, append(key(idx), "up")...)]
-			slo := curStatus(status)
-			ck := upstream + "|" + slo
+			// The grouping key is upstream * status code, and the emitted label set
+			// has to be exactly as fine as the key. A coarse class here would be a
+			// second, independent dimension on the wire.
+			ck := upstream + "|" + status
 			ch, ok := ev.clientDur[ck]
 			if !ok {
 				ch = emit.NewHistogram(httpBuckets())
@@ -1135,12 +1137,17 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 
+	// Client latency is keyed internally by upstream *and* status, so both have
+	// to reach the wire: emitting only the address collapsed three distinct
+	// series into one label set and produced several points per timestamp, which
+	// no Prometheus would accept and which hid the 5xx dimension of the latency.
 	for _, key := range sortedKeys(ev.clientDur) {
-		upstream, _, _ := cut3(key)
+		upstream, status, _ := cut3(key)
 		out = append(out, emit.Metric{
 			Service: model.ServiceShopAPI, Name: "http.client.request.duration",
 			Unit: "s", Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
-			Attrs:     map[string]string{"server.address": upstream + ".internal"},
+			Attrs: map[string]string{"server.address": upstream + ".internal",
+				"http.response.status_code": status},
 			Histogram: ev.clientDur[key],
 		})
 	}
@@ -1491,18 +1498,6 @@ func sessionState(r *rng.Source, sec int64, idx string) string {
 
 func smtpBuckets() []float64 {
 	return []float64{0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 13, 21, 34, 60}
-}
-
-// curStatus maps an HTTP status to the coarse bucket used in latency labels.
-func curStatus(status string) string {
-	switch status {
-	case "500":
-		return "5xx"
-	case "404":
-		return "4xx"
-	default:
-		return "2xx"
-	}
 }
 
 func httpBuckets() []float64 {

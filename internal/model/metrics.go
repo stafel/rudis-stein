@@ -138,7 +138,7 @@ func Families() []Family {
 		{
 			Name: "http.client.request.duration", Service: ServiceShopAPI, Instrument: Histogram,
 			Unit: "s", Buckets: httpBuckets(), Cardinality: 9,
-			Doc: "shop-api to catalog/cart/postgres",
+			Doc: "shop-api to catalog/cart/postgres, by upstream and response status",
 		},
 		{
 			Name: "db.client.query.duration", Service: ServicePostgres, Instrument: Histogram,
