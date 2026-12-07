@@ -429,14 +429,23 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		ev.spans = append(ev.spans, root)
 
 		if status == "500" {
+			// A 500 needs a log line that explains it, but the explanation has to
+			// match the state of the shop. A panic is the signature of the
+			// destructive DELETE: emitting it during a healthy period fills the log
+			// with crash noise and pre-empts the one signal that marks the outage,
+			// so the sporadic failures get a mundane, unrelated cause instead.
+			body, errType := failureText(e.rng, sec, idx), "UpstreamError"
+			if !snap.ShopUp {
+				body, errType = panicLine(snap, e.rng, sec, idx), "PanicError"
+			}
 			ev.logs = append(ev.logs, emit.Log{
 				Service:  model.ServiceShopAPI,
 				Time:     e.atMost(start, time.Duration(latency*300)*time.Millisecond),
 				Severity: "ERROR",
-				Body:     panicLine(snap, e.rng, sec, idx),
+				Body:     body,
 				Attrs: emit.Attrs(
 					"http.route", route,
-					"error.type", "PanicError",
+					"error.type", errType,
 					"service.version", "v1.3.9",
 				),
 				TraceID: traceID, SpanID: rootID,
@@ -2022,6 +2031,19 @@ func panicText(r *rng.Source, at time.Duration) string {
 		`http: superfluous response.WriteHeader call`,
 	}
 	return lines[r.Intn(len(lines), "panic", strconv.FormatInt(int64(at/time.Minute), 10))]
+}
+
+// failureText is what a healthy shop's occasional 500 looks like: a dependency
+// that timed out, a connection that was reset, an upstream that answered 503.
+// None of it names the incident, because during a healthy period there is none.
+func failureText(r *rng.Source, sec int64, idx string) string {
+	lines := []string{
+		`upstream catalog: context deadline exceeded after 2000ms`,
+		`GET /api/v1/cart: connection reset by peer`,
+		`upstream cart responded 503 Service Unavailable`,
+		`postgres: pq: canceling statement due to statement timeout`,
+	}
+	return lines[r.Intn(len(lines), "failure", strconv.FormatInt(sec, 10), idx)]
 }
 
 func panicLine(snap Snapshot, r *rng.Source, sec int64, idx string) string {

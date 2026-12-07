@@ -137,3 +137,68 @@ func TestRestartReliefOutlastsAScrape(t *testing.T) {
 		t.Fatalf("the relief lasts %.0fs of wall time at --window 45m: shorter than two scrapes", wall)
 	}
 }
+
+// crashSignatures are the log lines that belong to the destructive-DELETE
+// outage. Emitted during a healthy period they are pure noise: they page
+// somebody for an incident that has not happened, and they dilute the one
+// signal that marks the outage when it does.
+var crashSignatures = []string{
+	"panic:",
+	"pq: terminating connection due to administrator command",
+	"pq: syntax error",
+	"FATAL: password authentication failed",
+}
+
+func isCrashSignature(body string) bool {
+	for _, sig := range crashSignatures {
+		if strings.Contains(body, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCrashSignaturesOnlyFollowTheDestructiveCommand pins the order the story
+// depends on: the audit line for the developer's DELETE comes first, then the
+// shop breaks, then shop-api logs panics and dead connections. A panic before
+// that line would contradict the root cause.
+func TestCrashSignaturesOnlyFollowTheDestructiveCommand(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	var audit time.Time
+	for _, l := range rec.logs {
+		if strings.Contains(l.Body, "AUDIT statement executed") {
+			audit = l.Time
+			break
+		}
+	}
+	if audit.IsZero() {
+		t.Fatal("no audit line for the destructive command")
+	}
+
+	crashes := 0
+	for _, l := range rec.logs {
+		if !isCrashSignature(l.Body) {
+			continue
+		}
+		if l.Time.Before(audit) {
+			t.Fatalf("crash signature before the destructive command: %q at %s (audit at %s)",
+				l.Body, l.Time.Format("15:04:05"), audit.Format("15:04:05"))
+		}
+		crashes++
+	}
+	if crashes == 0 {
+		t.Fatal("the outage produced no crash signature at all")
+	}
+
+	// The healthy period still logs its rare failures, so a 500 is never silent.
+	healthy := 0
+	for _, l := range rec.logs {
+		if l.Service == "shop-api" && l.Severity == "ERROR" && l.Time.Before(audit) {
+			healthy++
+		}
+	}
+	if healthy == 0 {
+		t.Fatal("no shop-api error line at all during the healthy period: a 500 would be silent")
+	}
+}
