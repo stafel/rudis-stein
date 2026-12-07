@@ -740,8 +740,10 @@ class Oracle:
         """No two samples share a series and a timestamp"""
         c.category, c.severity = "wrong_data", "high"
         row = self.wh.conn.execute(
-            "SELECT COUNT(*) FROM (SELECT name, labels, t_ns, COUNT(*) n FROM metric_points"
-            " GROUP BY name, labels, t_ns HAVING n > 1)").fetchone()
+            # service is part of the series identity (Prometheus: job/instance),
+            # so two tiers reporting the same route are not duplicates.
+            "SELECT COUNT(*) FROM (SELECT service, name, labels, t_ns, COUNT(*) n"
+            " FROM metric_points GROUP BY service, name, labels, t_ns HAVING n > 1)").fetchone()
         c.expected = "one sample per series per timestamp"
         c.actual = f"{row[0]} duplicated (series,timestamp) pairs"
         c.evidence = [{"query": "query_metric(...) around a duplicated timestamp"}]

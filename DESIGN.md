@@ -298,7 +298,7 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 
 | Family | Shape | Deliberate characteristics |
 |---|---|---|
-| HTTP server (shop) | `http.server.request.duration` histogram + `http.server.request.count` | OTel semconv, `http.route`, `http.response.status_code`; 100% 5xx during outage |
+| HTTP server (shop) | `http.server.request.duration` histogram + `http.server.request.count` | OTel semconv, `http.route`, `http.response.status_code`; 100% 5xx during outage; exported by every HTTP tier (`shop-web`, `shop-api`, `catalog`, `cart`) so a responder can locate the break |
 | Business | `shop.orders.completed`, `shop.revenue.total`, `shop.cart.abandoned` | go to zero at the outage; data-loss window visible after restore |
 | DB | `db.client.connections.usage{state}`, query duration histogram | pool exhaustion is *derived* from error+retry rate, not scripted |
 | Mail queue (MTA) | `postfix.qmgr.messages`, `postfix.qmgr.messages_deferred`, `postfix.qmgr.queue_bytes`, `postfix.qmgr.queue_age_seconds` | Postfix-style names, no OTel semconv; `messages` is the whole queue (`postqueue -p`), `deferred` a subset, and the age is what distinguishes a slow queue from a stuck one |

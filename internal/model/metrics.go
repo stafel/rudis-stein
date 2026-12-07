@@ -78,6 +78,10 @@ type Family struct {
 	Name string
 	// Service is the owning service.name.
 	Service string
+	// Also lists the other services that export the same family. Every tier of
+	// the shop speaks the same semconv pair, which is what lets a responder walk
+	// from shop-web down to catalog without leaving the metrics.
+	Also []string
 	// Instrument is the OTLP instrument kind.
 	Instrument Instrument
 	// Unit follows the OTel UCUM recommendations where possible.
@@ -128,12 +132,14 @@ func Families() []Family {
 		{
 			Name: "http.server.request.duration", Service: ServiceShopWeb, Instrument: Histogram,
 			Unit: "s", Buckets: httpBuckets(), Cardinality: 32,
-			Doc: "OTel semconv; the 5xx cliff lives here",
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
+			Doc:  "OTel semconv; the 5xx cliff lives here",
 		},
 		{
 			Name: "http.server.request.count", Service: ServiceShopWeb, Instrument: Counter,
 			Unit: "{request}", Cardinality: 32,
-			Doc: "request counter, status label makes the outage obvious",
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
+			Doc:  "request counter, status label makes the outage obvious",
 		},
 		{
 			Name: "http.client.request.duration", Service: ServiceShopAPI, Instrument: Histogram,

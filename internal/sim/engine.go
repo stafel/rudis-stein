@@ -52,17 +52,18 @@ func (s Stats) String() string {
 // signal, because backdated samples must reach the backend in order.
 func Run(ctx context.Context, in Input, sink emit.Sink) (Stats, error) {
 	e := &engine{
-		in:       in,
-		sc:       in.Scenario,
-		res:      in.Resolution,
-		rng:      rng.New(in.Seed),
-		world:    NewWorld(in.Scenario, in.Resolution, in.Timeline),
-		clock:    in.Clock,
-		volume:   in.Volume,
-		nasty:    in.Nasty,
-		cumHTTP:  map[string]float64{},
-		cumRelay: map[string]float64{},
-		workers:  1,
+		in:        in,
+		sc:        in.Scenario,
+		res:       in.Resolution,
+		rng:       rng.New(in.Seed),
+		world:     NewWorld(in.Scenario, in.Resolution, in.Timeline),
+		clock:     in.Clock,
+		volume:    in.Volume,
+		nasty:     in.Nasty,
+		cumHTTP:   map[string]float64{},
+		cumServer: map[string]float64{},
+		cumRelay:  map[string]float64{},
+		workers:   1,
 	}
 	return e.run(ctx, sink)
 }
@@ -79,7 +80,8 @@ type engine struct {
 	workers int
 
 	// cumulative counters for metrics that are derived from events
-	cumHTTP map[string]float64
+	cumHTTP   map[string]float64
+	cumServer map[string]float64
 
 	// Authentication attempts and failures are counted per mailbox session, so the
 	// two share a denominator and neither is derived from a total x probability,
@@ -150,6 +152,8 @@ type tickEvents struct {
 	dbDur       map[string]*emit.Histogram
 	imapDur     map[string]*emit.Histogram
 	smtpDur     map[string]*emit.Histogram
+	serverDur   map[string]*emit.Histogram // service|route|status
+	serverCount map[string]float64         // service|route|status
 	relayCount  map[string]float64         // email kind|outcome
 	relayDur    map[string]*emit.Histogram // email kind|outcome
 	logs        []emit.Log
@@ -166,6 +170,8 @@ func newTickEvents() *tickEvents {
 		dbDur:       map[string]*emit.Histogram{},
 		imapDur:     map[string]*emit.Histogram{},
 		smtpDur:     map[string]*emit.Histogram{},
+		serverDur:   map[string]*emit.Histogram{},
+		serverCount: map[string]float64{},
 		relayCount:  map[string]float64{},
 		relayDur:    map[string]*emit.Histogram{},
 	}
@@ -427,15 +433,19 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 
 		// one client span on shop-api, one on postgres
 		apiStart := e.atMost(start, time.Duration(latency*100*float64(time.Millisecond)))
+		apiEnd := end.Add(-time.Duration(latency * 60 * float64(time.Millisecond)))
 		apiID := e.rng.Bytes(8, "span", strconv.FormatInt(sec, 10), idx, "api")
 		ev.spans = append(ev.spans, emit.Span{
 			Service: model.ServiceShopAPI, Name: "handle " + route,
 			TraceID: traceID, SpanID: apiID, ParentSpanID: rootID,
-			Kind: emit.KindServer, Start: apiStart,
-			End:    end.Add(-time.Duration(latency * 60 * float64(time.Millisecond))),
+			Kind: emit.KindServer, Start: apiStart, End: apiEnd,
 			Status: root.Status, StatusMsg: root.StatusMsg,
 			Attrs: emit.Attrs("http.route", route, "service.version", "v1.3.9"),
 		})
+		// The API tier exports its own golden signals. Without them the outage is
+		// only visible downstream (orders stop) or upstream (shop-web 5xx), and a
+		// responder cannot tell whether shop-api, postgres or a deploy broke.
+		e.observeServer(model.ServiceShopAPI, route, status, apiStart, apiEnd, ev)
 		if e.rng.Chance(0.6, append(key(idx), "db")...) {
 			dbStart := e.atMost(apiStart, time.Duration(latency*40*float64(time.Millisecond)))
 			dbEnd := dbStart.Add(time.Duration(latency * 210 * float64(time.Millisecond)))
@@ -447,6 +457,14 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				Attrs: emit.Attrs("db.system", "postgresql", "db.operation.name", "SELECT"),
 			})
 			upstream := []string{"catalog", "cart", "postgres"}[e.rng.Intn(3, append(key(idx), "up")...)]
+			// The HTTP callee reports the same transaction from its own side: that
+			// is what a real deployment looks like, and it is what makes "catalog
+			// has no telemetry at all" impossible to say about this capture.
+			// postgres is not an HTTP service; its own signal is the query
+			// histogram, which the DB block already emits.
+			if upstream != model.ServicePostgres {
+				e.observeServer(upstream, route, status, dbStart, dbEnd, ev)
+			}
 			// The grouping key is upstream * status code, and the emitted label set
 			// has to be exactly as fine as the key. A coarse class here would be a
 			// second, independent dimension on the wire.
@@ -805,6 +823,38 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "mailbox", box, "imap.command", "LOGOUT"),
 			})
 		}
+	}
+}
+
+// observeServer records one server-side transaction for a service in the cast.
+// Every service that answers a request exports the same semconv pair, which is
+// what lets a responder walk from shop-web down to catalog without leaving the
+// metrics.
+func (e *engine) observeServer(service, route, status string, start, end time.Time, ev *tickEvents) {
+	if end.Before(start) {
+		end = start
+	}
+	key := service + "|" + route + "|" + status
+	h, ok := ev.serverDur[key]
+	if !ok {
+		h = emit.NewHistogram(httpBuckets())
+		ev.serverDur[key] = h
+	}
+	h.Observe(end.Sub(start).Seconds())
+	ev.serverCount[key]++
+}
+
+// serverAddress is the host a service answers on, which is what a server-side
+// histogram reports. Two tiers of one request must not share it, or their series
+// would be indistinguishable.
+func (e *engine) serverAddress(service string) string {
+	switch service {
+	case model.ServiceShopWeb:
+		return e.sc.Cast.ShopFQDN
+	case model.ServiceShopAPI:
+		return "api." + e.sc.Cast.ShopFQDN
+	default:
+		return service + ".internal"
 	}
 }
 
@@ -1245,6 +1295,37 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// to reach the wire: emitting only the address collapsed three distinct
 	// series into one label set and produced several points per timestamp, which
 	// no Prometheus would accept and which hid the 5xx dimension of the latency.
+	// The same pair, exported by every tier that handles the request: shop-api and
+	// the services it calls. Identical label sets, so the two can be joined.
+	for _, key := range sortedKeys(ev.serverDur) {
+		service, route, status, _ := cut4(key)
+		attrs := map[string]string{
+			"http.request.method":       methodForRoute(route),
+			"http.route":                route,
+			"http.response.status_code": status,
+			"server.address":            e.serverAddress(service),
+		}
+		out = append(out, emit.Metric{
+			Service: service, Name: "http.server.request.duration", Unit: "s",
+			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
+			Attrs: attrs, Histogram: ev.serverDur[key],
+		})
+	}
+	for _, key := range sortedKeys(ev.serverCount) {
+		service, route, status, _ := cut4(key)
+		e.cumServer[key] += ev.serverCount[key]
+		out = append(out, emit.Metric{
+			Service: service, Name: "http.server.request.count", Unit: "{request}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumServer[key],
+			Attrs: map[string]string{
+				"http.request.method":       methodForRoute(route),
+				"http.route":                route,
+				"http.response.status_code": status,
+				"server.address":            e.serverAddress(service),
+			},
+		})
+	}
+
 	for _, key := range sortedKeys(ev.clientDur) {
 		upstream, status, _ := cut3(key)
 		out = append(out, emit.Metric{
@@ -1683,6 +1764,13 @@ func cut3(key string) (string, string, string) {
 		}
 	}
 	return a, b, c
+}
+
+// cut4 splits a four-part key "a|b|c|d"; the last part may itself contain bars.
+func cut4(key string) (string, string, string, string) {
+	a, b, rest := cut3(key)
+	c, d, _ := cut3(rest)
+	return a, b, c, d
 }
 
 func sortedKeys[V any](m map[string]V) []string {

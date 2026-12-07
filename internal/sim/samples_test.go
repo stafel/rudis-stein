@@ -18,13 +18,16 @@ func TestOneSamplePerSeriesPerTimestamp(t *testing.T) {
 		rec, _ := runScenario(t, runConfig{variant: variant})
 
 		type key struct {
-			name  string
-			attrs string
-			at    int64
+			// The resource is part of a series' identity: Prometheus gets it from
+			// job/instance, the warehouse from the service column.
+			service string
+			name    string
+			attrs   string
+			at      int64
 		}
 		seen := map[key]int{}
 		for _, m := range rec.metrics {
-			k := key{m.Name, attrString(m.Attrs), m.Time.UnixNano()}
+			k := key{m.Service, m.Name, attrString(m.Attrs), m.Time.UnixNano()}
 			seen[k]++
 			if seen[k] > 1 {
 				t.Fatalf("%s: %s%s has %d samples at %s; the internal key is finer "+

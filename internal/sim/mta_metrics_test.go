@@ -96,6 +96,11 @@ func TestRegistryCoversEveryEmittedFamily(t *testing.T) {
 	known := map[string]string{}
 	for _, f := range model.Families() {
 		known[f.Service+"\x00"+f.Name] = string(f.Instrument) + "/" + f.Unit
+		// A family can be exported by more than one service: every tier of the
+		// shop speaks the same semconv pair, and that is the point of it.
+		for _, also := range f.Also {
+			known[also+"\x00"+f.Name] = string(f.Instrument) + "/" + f.Unit
+		}
 	}
 
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
