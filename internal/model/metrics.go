@@ -252,9 +252,30 @@ func Families() []Family {
 			Doc: "IMAP latency; FETCH p95 x20 on Monday",
 		},
 		{
+			// Attempts first: a failure counter without a denominator cannot be
+			// turned into a rate, so the pair is drawn together from the same
+			// mailbox sessions.
+			Name: "dovecot.imap.login.attempts", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{attempt}", Cardinality: 2,
+			Doc: "IMAP authentication attempts, one per mailbox session",
+		},
+		{
 			Name: "dovecot.imap.login.failures", Service: ServiceMail01, Instrument: Counter,
 			Unit: "{failure}", Cardinality: 2,
-			Doc: "login failures on Monday morning",
+			Doc: "login failures on Monday morning; failures/attempts is the rate",
+		},
+		{
+			// The headline symptom is "no new mail since Saturday". Without a
+			// received counter and a delivered counter it is only inferable from a
+			// queue that does not move, which is a much weaker signal.
+			Name: "postfix.smtpd.messages_received_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{message}", Cardinality: 2,
+			Doc: "messages the MTA accepted for delivery, campaign and ordinary mail together",
+		},
+		{
+			Name: "postfix.local.deliveries_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "{message}", Cardinality: 2,
+			Doc: "messages written to a mailbox; stops on Saturday and never recovers",
 		},
 		{
 			Name: "node_filesystem_avail_bytes", Service: ServiceMail01, Instrument: Gauge,

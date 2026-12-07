@@ -81,10 +81,11 @@ type engine struct {
 	// cumulative counters for metrics that are derived from events
 	cumHTTP map[string]float64
 
-	// Login failures are counted per IMAP command instead of being derived from
-	// the command total: a counter recomputed as total x probability falls when
-	// the probability falls, which turns every rate() into garbage.
-	cumLoginFailures float64
+	// Authentication attempts and failures are counted per mailbox session, so the
+	// two share a denominator and neither is derived from a total x probability,
+	// which would fall whenever the probability fell.
+	loginAttempts float64
+	loginFailures float64
 
 	// checkout reporting: the hourly report accumulates over every story
 	// minute, including collapsed idle ones, and restarts after each report.
@@ -767,15 +768,40 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "local", "mailbox", box),
 		})
 
-		// A mailbox client logging in and out, frequent enough to be boring.
-		if e.rng.Chance(0.25, key("imap")...) {
+	}
+
+	// Mailbox clients reconnect constantly, and every session authenticates. One
+	// session is one attempt, so attempts and failures are drawn here from the
+	// same population: a failure counter without a denominator cannot be turned
+	// into a rate, and drawing failures per IMAP command made the number say
+	// nothing about logins at all.
+	//
+	// Sessions are counted per mailbox, not per log line: the counters must not
+	// depend on --volume, only the records do.
+	span := e.stepSpan(at)
+	for _, box := range boxes {
+		sessions := poisson(0.7, e.rng, "sess", stamp, box)
+		for k := 0; k < sessions; k++ {
+			e.loginAttempts++
+			failed := e.rng.Chance(cur.LoginFailure, "login", stamp, box, strconv.Itoa(k))
+			if failed {
+				e.loginFailures++
+			}
+			if !e.rng.Chance(e.logScale(), "slog", stamp, box, strconv.Itoa(k)) {
+				continue
+			}
 			user := box[:strings.Index(box, "@")]
+			when := e.eventTime(at, worldStep, e.rng, "imapsess", minute, box+strconv.Itoa(k))
+			sev, body := "INFO", fmt.Sprintf("dovecot[3312]: imap(%s)<2%03d><%s>: Disconnected: Logged out in=%d out=%d",
+				user, e.rng.Intn(900, "ipid", stamp, box, strconv.Itoa(k)), e.queueID(at, int(minute)*17+k),
+				200+e.rng.Intn(4000, "in", stamp, box, strconv.Itoa(k)), 3000+e.rng.Intn(90000, "outb", stamp, box, strconv.Itoa(k)))
+			if failed {
+				sev = "WARN"
+				body = fmt.Sprintf("dovecot[3312]: imap-login: Disconnected: Aborted login (auth failed, 1 attempts): user=<%s>, method=PLAIN, rip=10.71.4.%d, lip=%s",
+					user, 10+e.rng.Intn(200, "rip", stamp, box, strconv.Itoa(k)), e.sc.Cast.MailHost)
+			}
 			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.atMost(when, after(0.5)),
-				Severity: "INFO",
-				Body: fmt.Sprintf("dovecot[3312]: imap(%s)<2%03d><%s>: Disconnected: Logged out in=%d out=%d",
-					user, e.rng.Intn(900, key("ipid")...), e.queueID(at, int(minute)*17+i),
-					200+e.rng.Intn(4000, key("in")...), 3000+e.rng.Intn(90000, key("outb")...)),
+				Service: m, Time: e.atMost(when, span/2), Severity: sev, Body: body,
 				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "mailbox", box, "imap.command", "LOGOUT"),
 			})
 		}
@@ -1177,13 +1203,6 @@ func (e *engine) imapEvents(at time.Duration, ev *tickEvents) {
 			ev.imapDur[cmd] = h
 		}
 		h.Observe(latency)
-		// An authentication attempt that fails is a whole event, so the failure
-		// counter is advanced by a draw rather than by multiplying a probability
-		// into a total. Multiplying is what made the series fall when the failure
-		// probability fell, which no cumulative counter may do.
-		if e.rng.Chance(snap.LoginFailure, "imapfail", strconv.FormatInt(sec, 10), strconv.Itoa(i)) {
-			e.cumLoginFailures++
-		}
 	}
 }
 
@@ -1411,12 +1430,24 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Histogram: ev.imapDur[cmd],
 		})
 	}
-	out = append(out, emit.Metric{
-		Service: model.ServiceMail01, Name: "dovecot.imap.login.failures", Unit: "{failure}",
-		Instrument: model.Counter, Time: ts, Start: e.runStart,
-		Value: e.cumLoginFailures,
-		Attrs: map[string]string{"host.name": e.sc.Cast.MailHost},
-	})
+	out = append(out,
+		emit.Metric{Service: model.ServiceMail01, Name: "dovecot.imap.login.attempts", Unit: "{attempt}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.loginAttempts,
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "dovecot.imap.login.failures", Unit: "{failure}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.loginFailures,
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+
+		// What arrived and what reached a mailbox. The incident's headline symptom
+		// is that delivery stops while mail keeps arriving, and without these two
+		// that is only inferable from a queue that does not move.
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total", Unit: "{message}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Inbound,
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.local.deliveries_total", Unit: "{message}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.LocalDelivered,
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+	)
 
 	// --- node -----------------------------------------------------------------
 	// node_exporter metric names, and the lab cluster runs a real node_exporter.

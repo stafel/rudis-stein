@@ -873,24 +873,32 @@ class Oracle:
         c.detail = "; ".join(issues)
 
     def check_login_failures_semantics(self, c: Check) -> None:
-        """Login failures track failed logins, not all IMAP commands"""
+        """Login failures are a share of authentication attempts"""
         c.category, c.severity = "wrong_data", "medium"
-        series = self._series_any("dovecot.imap.login.failures")
-        imap = self._series_any("dovecot.imap.command.duration")
-        if not series or not imap:
+        failures = self._series_any("dovecot.imap.login.failures")
+        attempts = self._series_any("dovecot.imap.login.attempts")
+        if not failures:
             c.status = "skip"
-            c.detail = "login-failure or IMAP series missing"
+            c.detail = "login-failure series missing"
             return
-        failures = series[0].points
-        rise = failures[-1][1] - failures[0][1]
-        c.expected = "a rate tied to authentication attempts"
-        c.actual = f"{rise:.0f} failures accumulated over the story, no login-attempt metric exists"
+        rise = failures[0].points[-1][1] - failures[0].points[0][1]
         c.evidence = [{"query": "dovecot.imap.login.failures"},
-                      {"query": "dovecot.imap.command.duration"}]
-        # There is no login-attempt denominator, so a ratio cannot be formed at all.
-        c.status = "warn"
-        c.detail = ("a failure counter without an attempt counter cannot be turned into a rate; "
-                    "the emitted value is derived from total IMAP commands, not from logins")
+                      {"query": "dovecot.imap.login.attempts"}]
+        c.expected = "a rate tied to authentication attempts"
+        if not attempts:
+            c.actual = f"{rise:.0f} failures accumulated over the story, no login-attempt metric exists"
+            c.status = "warn"
+            c.detail = ("a failure counter without an attempt counter cannot be turned into a "
+                        "rate; the emitted value is derived from total IMAP commands, not logins")
+            return
+        total_attempts = attempts[0].points[-1][1]
+        share = rise / total_attempts if total_attempts else 0
+        c.actual = f"{rise:.0f} failures of {total_attempts:.0f} attempts ({share:.1%})"
+        # A plausible share: a mail server whose logins fail more than half the
+        # time is a credential-stuffing incident, not a disk-full story.
+        c.status = "pass" if 0 < share < 0.5 and rise > 0 else "fail"
+        c.detail = "" if c.status == "pass" else (
+            "the failure count and the attempt count do not form a believable rate")
 
     def check_relay_retry_attempt(self, c: Check) -> None:
         """A promised retry can be observed, or the promise is unverifiable"""

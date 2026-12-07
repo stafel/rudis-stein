@@ -134,6 +134,7 @@ type Snapshot struct {
 	LoginFailure    float64
 	CampaignLeft    float64
 	Inbound         float64 // cumulative messages handed to the MTA
+	LocalDelivered  float64 // cumulative messages written to a mailbox
 	Sends           float64 // cumulative SMTP transactions started
 	DeliveredTotal  float64 // cumulative
 	BouncedTotal    float64 // cumulative
@@ -333,6 +334,10 @@ func (w *World) integrate() {
 		orders      float64
 		revenue     float64
 		carts       float64
+		// localDelivered counts mail that reached a mailbox. The headline symptom
+		// of the incident is that it stops, and without it the only evidence is
+		// the absence of something.
+		localDelivered float64
 
 		// newly blocked messages per step, needed for the retry ladder
 		newBlocked = make([]float64, len(w.samples))
@@ -468,6 +473,7 @@ func (w *World) integrate() {
 			deferred += rate * dt
 		} else {
 			inbound += rate * dt
+			localDelivered += rate * dt
 		}
 
 		// ---- spool ----------------------------------------------------------------------
@@ -597,6 +603,7 @@ func (w *World) integrate() {
 		s.MailNoticed = w.mailIsNoticed(story)
 		s.CampaignLeft = campaignLeft
 		s.Inbound = inbound
+		s.LocalDelivered = localDelivered
 		s.Sends = sends
 		s.DeliveredTotal = delivered
 		s.BouncedTotal = bounced
