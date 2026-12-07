@@ -174,5 +174,18 @@ including budget exhaustion), the findings merge, and a contract test that keeps
   `pattern`/`json` parsers.
 - The judge does not query the data; it reasons over the investigator's report
   and the oracle's findings. That keeps its cost bounded and its role clear.
+- **The judge needs room to answer.** The verdict is a large JSON object and a
+  reasoning model spends most of its output getting to it, so the cap is 24k
+  tokens and the timeout 900 s (`judge.max_output_tokens` / `judge.timeout_s`).
+  A verdict that times out or parses as nothing is retried once with an excerpt
+  of the answer and a request for a compact object, because by then the
+  investigation is already paid for and an unclassified run teaches nothing.
+  `judge.json` records `errors` and the usage of every attempt.
+- **Two captures, one story.** `eval/config.redherrings.yaml` runs the same
+  incident with the trap enabled (`--nasty redherrings`), which adds metrics that
+  correlate with the incident without explaining it. Compare it against the clean
+  run: the useful number is `agent_error` in the judge's verdicts, the count of
+  claims the investigator had the evidence to disprove. Results of both are in
+  `docs/telemetry-eval-findings.md`.
 - One capture is one run. Cross-variant comparison (for example
-  `leak-to-field` vs `clean-run` as a false-positive test) is the next step.
+  `leak-to-field` vs `clean-run` as a false-positive test) is still the next step.

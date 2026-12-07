@@ -528,7 +528,9 @@ outage. A conventional multi-window rule (1 h *and* 5 m windows both above 14.4)
 pages quickly without flapping. Doing the same by hand for SMTP: the healthy ratio
 is ~0, so any threshold above the noise fires immediately at the first 550.
 
-**D. The four alerts.**
+**D. The four alerts.** (All four are known to fire on this dataset, at the times
+in `docs/telemetry-eval-findings.md`; the preventive one fires ~60 s before the
+availability one, which is the ordering the exercise is about.)
 
 1. **Mail queue age** — fires Saturday, days before a human notices:
    ```promql
@@ -562,6 +564,12 @@ failure counter for it. It has one: `postfix_local_status_total{status}` partiti
 the fates, so the ratio is a division. Counting only successes (an earlier
 version of this dataset did) makes delivery stopping a flatline that says nothing
 about why, which is not something a student can alert on.
+
+One more gap a good group will find: the *disclosure* has no metric. It is real and
+recorded elsewhere (`newsletter.mode=to_field`, `newsletter.recipients=12400`), but
+only as span attributes, so a rule cannot select it. A group that says "I can prove
+the leak from the trace but I cannot alert on the next one" is right on both counts
+— see KI-24 in `docs/telemetry-eval-findings.md`.
 
 **F. Proving it fires.** Grafana alert rules evaluate at "now", and the capture is
 a finished replay, so a rule only fires while data is still arriving. Pinning the

@@ -415,3 +415,91 @@ issues:
     fix_hint: >
       Every counter the engine has ever reported is exported on every scrape with
       its last value, which is what cumulative temporality means.
+
+  # ---------------------------------------------------------------------------
+  # Third pass (2026-12-08): what the clean and red-herring runs produced. These
+  # are open, with the evidence that justifies each one.
+  # ---------------------------------------------------------------------------
+
+  - id: KI-24
+    status: open
+    title: The newsletter disclosure is not alertable, only visible on a span
+    category: missing_data
+    severity: medium
+    area: newsletter-worker
+    oracle_check: ""
+    aliases:
+      - No metric for newsletter header size or To-field recipient count
+      - The To-header privacy leak exists only in a log line
+      - The disclosure mode is a span attribute and never a metric
+    note: >
+      newsletter.mode=to_field and newsletter.recipients=12400 exist only as span
+      attributes: no metric series carries either, so no threshold rule can fire on
+      a bulk To: header. The data is present - an investigator that queried logs
+      only concluded the opposite - but "refuse a campaign addressed to more than N
+      recipients" is unimplementable, and that is the preventive half of the
+      privacy exercise.
+    fix_hint: >
+      Export something a rule can select, e.g. a newsletter.header.recipients gauge
+      or newsletter.mode as a label on newsletter.recipients.
+
+  - id: KI-25
+    status: open
+    title: postgres emits two log lines for the whole story
+    category: missing_data
+    severity: medium
+    area: postgres
+    oracle_check: ""
+    aliases:
+      - postgres has no statement log, lock holder or slow-query signal
+      - The shop outage aftermath cannot be read from the database log
+    note: >
+      The only postgres lines are the audit line for the DELETE and the restore
+      notice. A bulk DELETE that takes locks and then leaves every connection
+      resetting should leave something behind: no statement log, no lock holder, no
+      slow query. Attribution is fine - the audit line is the trigger - but the
+      aftermath is silent.
+    fix_hint: >
+      A few duration/statement lines at the outage onset and one lock-wait line at
+      the DELETE.
+
+  - id: KI-26
+    status: open
+    title: process_open_fds is quantised and ramps too smoothly to be a measurement
+    category: unrealistic
+    severity: low
+    area: mail01
+    oracle_check: O-fd-pressure-direction
+    aliases:
+      - Descriptor usage climbs 180 to 1020 in a straight line as the spool fills
+      - process_open_fds takes only a handful of distinct values
+    note: >
+      The direction is right and must not regress: descriptor pressure rises with
+      queued work. The smoothness is the problem - 17 distinct values across 180
+      samples, 180 -> 240 -> 1020 and then pinned, reads as scripted rather than
+      measured.
+    fix_hint: >
+      Add jitter and a sawtooth (a delivery closes descriptors) while keeping the
+      trend and the ceiling near the limit.
+
+  - id: KI-27
+    status: open
+    title: The compressed replay's own artefacts are reported as defects every run
+    category: other
+    severity: low
+    area: harness
+    oracle_check: ""
+    aliases:
+      - queue_age_seconds jumps impossibly between samples
+      - Collapsed idle phases produce sample gaps that look like missing data
+      - The dataset is a compressed replay and the durations are scaled
+      - The dataset is a compressed replay; quiet periods are collapsed
+      - Compressed replay so absolute durations are not real
+    note: >
+      Not a dataset defect: the brief already says ordering and shape are meaningful
+      while absolute durations are scaled, and the judge has rejected this in every
+      run. It still consumes investigator attention each time, so it is listed here
+      to be matched and marked known rather than re-investigated.
+    fix_hint: >
+      Harness-side only: keep this entry so the finding is classified rather than
+      refiled. The clean F-006 and hostile F-005/F-008 are instances of it.
