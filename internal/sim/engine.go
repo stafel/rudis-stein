@@ -61,7 +61,6 @@ func Run(ctx context.Context, in Input, sink emit.Sink) (Stats, error) {
 		volume:   in.Volume,
 		nasty:    in.Nasty,
 		cumHTTP:  map[string]float64{},
-		cumIMAP:  map[string]float64{},
 		cumRelay: map[string]float64{},
 		workers:  1,
 	}
@@ -81,7 +80,11 @@ type engine struct {
 
 	// cumulative counters for metrics that are derived from events
 	cumHTTP map[string]float64
-	cumIMAP map[string]float64
+
+	// Login failures are counted per IMAP command instead of being derived from
+	// the command total: a counter recomputed as total x probability falls when
+	// the probability falls, which turns every rate() into garbage.
+	cumLoginFailures float64
 
 	// checkout reporting: the hourly report accumulates over every story
 	// minute, including collapsed idle ones, and restarts after each report.
@@ -1087,7 +1090,13 @@ func (e *engine) imapEvents(at time.Duration, ev *tickEvents) {
 			ev.imapDur[cmd] = h
 		}
 		h.Observe(latency)
-		e.cumIMAP[cmd]++
+		// An authentication attempt that fails is a whole event, so the failure
+		// counter is advanced by a draw rather than by multiplying a probability
+		// into a total. Multiplying is what made the series fall when the failure
+		// probability fell, which no cumulative counter may do.
+		if e.rng.Chance(snap.LoginFailure, "imapfail", strconv.FormatInt(sec, 10), strconv.Itoa(i)) {
+			e.cumLoginFailures++
+		}
 	}
 }
 
@@ -1196,6 +1205,10 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	)
 
 	// --- newsletter -----------------------------------------------------------
+	// A counter family carries one instrument type, so the outcome counters hold
+	// only values that can never fall. `pending` is the work the worker still has
+	// to hand over: it falls to zero every time a campaign completes, so it is a
+	// gauge and gets its own name instead of sharing the counter family.
 	outcomes := []struct {
 		name  string
 		value float64
@@ -1204,7 +1217,6 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		{"blocked", cur.Recipients[recipBlocked]},
 		{"delivered", cur.Recipients[recipDelivered]},
 		{"bounced", cur.Recipients[recipBounced]},
-		{"pending", cur.Recipients[recipPending]},
 	}
 	for _, o := range outcomes {
 		out = append(out, emit.Metric{
@@ -1213,6 +1225,11 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: map[string]string{"outcome": o.name, "newsletter.id": e.sc.Cast.NewsletterID},
 		})
 	}
+	out = append(out, emit.Metric{
+		Service: model.ServiceNewsletter, Name: "newsletter.campaign.pending", Unit: "{recipient}",
+		Instrument: model.Gauge, Time: ts, Value: cur.Recipients[recipPending],
+		Attrs: map[string]string{"newsletter.id": e.sc.Cast.NewsletterID},
+	})
 
 	// --- relay: the shop's ordinary mail --------------------------------------
 	for _, key := range sortedKeys(ev.relayCount) {
@@ -1287,14 +1304,10 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Histogram: ev.imapDur[cmd],
 		})
 	}
-	totalIMAP := 0.0
-	for _, v := range e.cumIMAP {
-		totalIMAP += v
-	}
 	out = append(out, emit.Metric{
 		Service: model.ServiceMail01, Name: "dovecot.imap.login.failures", Unit: "{failure}",
 		Instrument: model.Counter, Time: ts, Start: e.runStart,
-		Value: totalIMAP * cur.LoginFailure,
+		Value: e.cumLoginFailures,
 		Attrs: map[string]string{"host.name": e.sc.Cast.MailHost},
 	})
 
@@ -1314,7 +1327,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: map[string]string{"process": "postfix/qmgr", "host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "node_cpu_seconds_total", Unit: "s",
 			Instrument: model.Counter, Time: ts, Start: e.runStart,
-			Value: cur.CPULoad * story.Seconds(), // story time, so the counter is mode independent
+			Value: cur.CPUSeconds,
 			Attrs: map[string]string{"mode": "user", "host.name": e.sc.Cast.MailHost}},
 	)
 

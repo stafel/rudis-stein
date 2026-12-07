@@ -171,7 +171,15 @@ func Families() []Family {
 		{
 			Name: "newsletter.recipients", Service: ServiceNewsletter, Instrument: Counter,
 			Unit: "{recipient}", Cardinality: 6,
-			Doc: "campaign fan-out by outcome",
+			Doc: "campaign fan-out by outcome; every outcome is monotone",
+		},
+		{
+			// The queue of work the worker has not handed to the MTA yet. It falls
+			// to zero at the end of every campaign, so it is a gauge: publishing it
+			// as an outcome of the counter family made that family decrease.
+			Name: "newsletter.campaign.pending", Service: ServiceNewsletter, Instrument: Gauge,
+			Unit: "{recipient}", Cardinality: 2,
+			Doc: "recipients the running campaign has not handed to the MTA yet",
 		},
 		{
 			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,

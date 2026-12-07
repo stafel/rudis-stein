@@ -128,7 +128,8 @@ type Snapshot struct {
 	// Node level
 	FilesystemAvail int64
 	FDLimit         int
-	CPULoad         float64
+	CPULoad         float64 // cores busy at this instant
+	CPUSeconds      float64 // cumulative CPU seconds, integrated over story time
 
 	// Tickets
 	TicketRate float64 // per minute at this instant
@@ -268,16 +269,17 @@ func (w *World) integrate() {
 		localBlocked  bool
 
 		// cumulative counters
-		sends     float64
-		inbound   float64
-		delivered float64
-		bounced   float64
-		deferred  float64
-		perm550   float64
-		tickets   float64
-		orders    float64
-		revenue   float64
-		carts     float64
+		cpuSeconds float64
+		sends      float64
+		inbound    float64
+		delivered  float64
+		bounced    float64
+		deferred   float64
+		perm550    float64
+		tickets    float64
+		orders     float64
+		revenue    float64
+		carts      float64
 
 		// newly blocked messages per step, needed for the retry ladder
 		newBlocked = make([]float64, len(w.samples))
@@ -484,6 +486,11 @@ func (w *World) integrate() {
 		if localBlocked {
 			s.CPULoad += 0.8
 		}
+		// CPU seconds are a cumulative counter, so they are integrated here, per
+		// story step, exactly like every other counter. Publishing load x elapsed
+		// time instead made the counter fall when the load fell after the restart.
+		cpuSeconds += s.CPULoad * dt
+		s.CPUSeconds = cpuSeconds
 
 		// ---- snapshot ---------------------------------------------------------------------
 		inFlight := 0

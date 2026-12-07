@@ -37,6 +37,7 @@ DOCUMENTED_METRICS = {
     "shop.revenue.total": "docs/answers §7",
     "shop.cart.abandoned": "DESIGN §7",
     "newsletter.recipients": "SCENARIO §4",
+    "newsletter.campaign.pending": "DESIGN §7 (a gauge: it falls to zero when a campaign ends)",
     "newsletter.campaign.duration": "DESIGN §7",
     "messaging.client.messages.sent": "DESIGN §7",
     "messaging.client.send.duration": "DESIGN §7",
