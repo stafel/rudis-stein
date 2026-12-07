@@ -63,6 +63,12 @@ budgets:
   answer_tool_result_chars: 1500
 
 capture:
+  # Extra flags passed through to `shop-sim load`. They change what the capture
+  # contains, for example:
+  #   extra_args: ["--nasty", "redherrings"]
+  # which adds the metrics that correlate with the incident without explaining
+  # it. Off by default: an unconfigured run must not imply those signals exist.
+  extra_args: []
   variant: leak-to-field
   window: 45m
   seed: 20241201
@@ -72,7 +78,6 @@ capture:
   # the resource. Turn on only to inspect the trace of a classroom run.
   sim_tags: false
   binary: bin/shop-sim
-  extra_args: []
 
 tools:
   # Sized for a model's context, not for a dashboard. Series over the cap are

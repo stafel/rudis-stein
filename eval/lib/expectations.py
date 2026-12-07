@@ -73,6 +73,18 @@ DOCUMENTED_METRICS = {
 # Families the documentation promises that the emitter does not produce. Kept as
 # a separate list so the oracle reports "documented but absent" instead of simply
 # not checking. Emptying this list is a fix; deleting it is a regression.
+# Red herrings: emitted only with --nasty redherrings, and deliberately absent
+# from the documented contract. The oracle must not demand them, and a capture
+# that lacks them is correct rather than incomplete.
+OPT_IN_METRICS = {
+    "db.locks.waiting": "correlates with the DELETE, clears in seconds",
+    "db.locks.waited_total": "same, cumulative",
+    "node_load1": "tracks the spool, recovers at the restart",
+    "node_memory_available_bytes": "page cache growth, no OOM",
+    "node_network_receive_bytes_total": "a consequence of the mail stopping",
+    "shop.cache.hit_ratio": "falls with 5xx because errors miss the cache",
+}
+
 DOCUMENTED_WITHOUT_EMITTER = {
 }
 

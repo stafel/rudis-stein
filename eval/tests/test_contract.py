@@ -38,9 +38,24 @@ def test_every_documented_metric_is_declared_in_the_go_model():
 
 
 def test_every_declared_metric_is_documented():
+    """Every family is either part of the contract or an opt-in red herring."""
     documented = set(exp.DOCUMENTED_METRICS)
+    opt_in = set(exp.OPT_IN_METRICS)
     declared = _go_metrics()
-    assert declared <= documented, f"declared but undocumented: {declared - documented}"
+    assert declared <= documented | opt_in, f"declared but undocumented: {declared - documented - opt_in}"
+
+
+def test_opt_in_metrics_are_declared_and_not_demanded():
+    """A red herring must exist in the model but must never be required by the oracle.
+
+    The oracle checks that every documented family is present, so promoting one of
+    these into the documented contract would turn 'off by default' into a
+    permanent failure.
+    """
+    declared = _go_metrics()
+    opt_in = set(exp.OPT_IN_METRICS)
+    assert opt_in <= declared, f"opt-in but not declared: {opt_in - declared}"
+    assert not (opt_in & set(exp.DOCUMENTED_METRICS)), "a red herring is in the documented contract"
 
 
 def test_service_list_matches_the_go_model():

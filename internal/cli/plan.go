@@ -223,7 +223,8 @@ common flags:
                          (off by default, so an evaluation run cannot read its own
                          fault variant off the data)
   --volume F             traffic multiplier (default: profile vm = 1.0)
-  --nasty LIST           opt-in traps: cardinality, spam, uncorrelated, noisy-events, all
+  --nasty LIST           opt-in traps: cardinality, spam, uncorrelated, noisy-events,
+                         redherrings, all
 
 `)
 	fmt.Fprint(out, scenario.AxisHelp())

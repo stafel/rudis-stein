@@ -313,6 +313,31 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | Traces | HTTP server span → client span → DB span; `newsletter-worker` batch job span with `mail-relay` SMTP client spans under it; `delivery` pipeline traces (successful deploy, failed rebuild, failed rollback) | one trace carries `newsletter.recipients=12400` and `newsletter.mode`; every submission is `OK` because the MTA answered 250, so the trace proves the messages left and never arrived |
 | Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output, relay send failures | logs explain what metrics only hint at |
 
+### Opt-in traps
+
+`--nasty` adds deliberate defects and, used carefully, deliberate *temptations*.
+They are off by default: a capture that always carried them would teach the wrong
+shape of dataset.
+
+| Trap | What it adds | Why it is opt-in |
+|---|---|---|
+| `cardinality` | one series per request id | a cardinality bomb costs a real cluster real money |
+| `spam` | chatty middleware DEBUG lines | volume, not meaning |
+| `uncorrelated` | logs with the trace id stripped | breaks the join that makes the lesson possible |
+| `noisy-events` | duplicate lifecycle records | same |
+| `redherrings` | `db.locks.*`, `node_load1`, `node_memory_available_bytes`, `node_network_receive_bytes_total`, `shop.cache.hit_ratio`, and a `DELETE` latency series | changes what signals *exist*, so leaving it on would imply those signals are part of the dataset |
+
+Every red herring correlates with the incident and fails to explain it, and each
+is resolvable from the data that is always present:
+
+| Red herring | The wrong conclusion | How it is ruled out |
+|---|---|---|
+| `db.locks.waiting` / `waited_total` | "a long transaction, kill the session" | it spikes with the `DELETE` and is zero again within the minute; the shop is down for hours after |
+| `db.client.query.duration{db.operation.name="DELETE"}` | "the delete took 41 ms, it was harmless" | `db.client.rows_affected_total{db.operation.name="DELETE"}` shows 12 400 rows in that statement |
+| `node_load1`, `node_memory_available_bytes` | "the mail VM is undersized, scale it up" | the spike belongs to the restart's queue rewrite and is gone afterwards; `messages_deferred` never moves |
+| `node_network_receive_bytes_total` | "a network problem" | it flattens *after* the spool fills, not before: a consequence in the wrong order to be a cause |
+| `shop.cache.hit_ratio` | "a cache eviction caused the 5xx" | it falls with the 5xx and returns the instant they stop - an effect that follows its cause instead of leading it |
+
 Log text is written as the system would write it, not as the postmortem would:
 
 | Service | What it says | What it never says |

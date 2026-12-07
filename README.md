@@ -175,7 +175,15 @@ review cannot read the fault variant off the data. See `eval/README.md`.
 
 `--volume` scales traffic and log volume (default profile `vm` = 1.0,
 `--profile small` = 0.2 for a laptop). `--nasty` opts into the deliberate traps
-(`cardinality`, `spam`, `uncorrelated`, `noisy-events`, or `all`), which are off
-by default because they hurt a shared cluster. `--phase`, `--from`, `--to` jump
+(`cardinality`, `spam`, `uncorrelated`, `noisy-events`, `redherrings`, or `all`),
+which are off by default because they hurt a shared cluster.
+
+`redherrings` is the one trap that changes the *shape* of the dataset rather than
+its volume: it adds metrics that correlate with the incident without explaining
+it (lock waits, host load, cache hit ratio, received bytes). They are absent
+entirely unless asked for, because a capture that always carried them would teach
+a student to read noise as signal. Every one of them is resolvable from the data
+that is always present - each moves back, or moves later, than the thing it
+appears to explain. `--phase`, `--from`, `--to` jump
 into a part of the story; `--keep-idle` keeps the nights instead of collapsing
 them.

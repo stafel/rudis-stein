@@ -139,13 +139,18 @@ type Runtime struct {
 }
 
 // NastyAll lists every trap, for `--nasty all`.
-var NastyAll = []string{"cardinality", "spam", "uncorrelated", "noisy-events"}
+var NastyAll = []string{"cardinality", "spam", "uncorrelated", "noisy-events", "redherrings"}
 
 const (
 	NastyCardinality  = "cardinality"
 	NastySpam         = "spam"
 	NastyUncorrelated = "uncorrelated"
 	NastyNoisyEvents  = "noisy-events"
+	// NastyRedHerrings adds metrics that correlate with the incident but do not
+	// explain it. They are off by default and absent entirely when unset: a
+	// capture that always carried them would teach the wrong shape of dataset,
+	// and a student would learn to read noise as signal.
+	NastyRedHerrings = "redherrings"
 )
 
 // Resolve validates the options and builds the runtime.

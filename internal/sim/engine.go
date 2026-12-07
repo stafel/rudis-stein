@@ -86,6 +86,9 @@ type engine struct {
 	// computed from; a cumulative counter cannot be windowed.
 	sloBuckets          map[time.Duration]*sloBucket
 	cumPipelineFailures float64
+	// Red-herring state, only touched when --nasty redherrings is on.
+	lockWaits float64
+	netBytes  float64
 
 	// Authentication attempts and failures are counted per mailbox session, so the
 	// two share a denominator and neither is derived from a total x probability,
@@ -264,6 +267,9 @@ func (e *engine) expandMinutes(storyEnd time.Duration, ev *tickEvents) {
 		}
 		ts := e.clock.Timestamp(at)
 
+		if e.nasty[nastyRedHerrings] {
+			e.accountNetwork(cur)
+		}
 		e.traceEvents(at, ts, cur, ev)
 		e.mailLogs(at, ts, cur, prev, ev)
 		e.transactionalMail(at, ts, cur, prev, ev)
@@ -1594,6 +1600,13 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		}
 	}
 
+	// Opt-in traps are named as literals here for the same reason as the rest of
+	// the trap set: this package is imported by the CLI, so it cannot import it
+	// back to share a constant.
+	if e.nasty[nastyRedHerrings] {
+		out = append(out, e.redHerrings(ts, cur)...)
+	}
+
 	// A connection is a whole connection, and the two series partition the pool:
 	// rounding them separately would make used+idle one connection short of the
 	// maximum, so the idle side is the remainder.
@@ -1860,6 +1873,105 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	)
 
 	return wholeCounts(out)
+}
+
+// accountNetwork advances the red-herring receive counter one story minute. It
+// runs per story minute, not per tick, so the total does not depend on how the
+// story was compressed. The MTA stops accepting at RCPT once the spool is full,
+// so the counter flattens *after* the queue started growing: a consequence, and
+// one whose order a student can check.
+func (e *engine) accountNetwork(cur Snapshot) {
+	if cur.SpoolFull {
+		e.netBytes += 60 // rejected at RCPT: almost nothing is received
+		return
+	}
+	e.netBytes += 6100 // inbound mail and IMAP traffic
+}
+
+// nastyRedHerrings is the trap name shared with the --nasty flag.
+const nastyRedHerrings = "redherrings"
+
+// redHerrings emits the opt-in metrics that correlate with the incident without
+// explaining it. Every one of them is resolvable from the data that is always
+// present, which is the point: a student who alerts on any of them pages for the
+// wrong reason, and can prove it afterwards.
+func (e *engine) redHerrings(ts time.Time, cur Snapshot) []emit.Metric {
+	out := make([]emit.Metric, 0, 8)
+
+	// Locks: a bulk DELETE takes locks, so they spike with it and clear at once.
+	waiting := 0.0
+	if e.world.dbCommandAt >= 0 && cur.Story >= e.world.dbCommandAt &&
+		cur.Story < e.world.dbCommandAt+2*time.Minute {
+		waiting = 12
+		e.lockWaits += 12
+	}
+	if !cur.ShopUp {
+		waiting = 1
+		e.lockWaits += 0.4
+	}
+	out = append(out,
+		emit.Metric{Service: model.ServicePostgres, Name: "db.locks.waiting", Unit: "{lock}",
+			Instrument: model.Gauge, Time: ts, Value: waiting,
+			Attrs: map[string]string{"db.system": "postgresql", "lock.mode": "RowExclusiveLock"}},
+		emit.Metric{Service: model.ServicePostgres, Name: "db.locks.waited_total", Unit: "{lock}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.lockWaits,
+			Attrs: map[string]string{"db.system": "postgresql", "lock.mode": "RowExclusiveLock"}},
+	)
+
+	// The DELETE itself: the fastest query in the incident window, which is
+	// exactly why it looks harmless next to a 4 s IMAP fetch.
+	if e.world.dbCommandAt >= 0 && cur.Story >= e.world.dbCommandAt {
+		h := emit.NewHistogram(dbBuckets())
+		h.Observe(0.041)
+		out = append(out, emit.Metric{
+			Service: model.ServicePostgres, Name: "db.client.query.duration",
+			Unit: "s", Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
+			Attrs:     map[string]string{"db.operation.name": "DELETE", "db.system": "postgresql"},
+			Histogram: h,
+		})
+	}
+
+	// Host pressure on the mail server. The spike is real and it is the *restart*
+	// that causes it: rewriting the queue is CPU- and page-cache-heavy for the
+	// minutes the rewrite runs. That is what makes it resolvable - it is
+	// transient, and the queue it was supposed to fix is unchanged afterwards.
+	relief := graceRestart(cur.Story, e.world.restartAt, e.world.res.Axes.Recovery)
+	load := 0.4
+	memAvail := int64(21 * 1024 * 1024 * 1024)
+	if cur.SpoolFull {
+		load = 0.7
+	}
+	if relief {
+		load = 3.6
+		memAvail = 6 * 1024 * 1024 * 1024
+	}
+	out = append(out,
+		emit.Metric{Service: model.ServiceMail01, Name: "node_load1", Unit: "1",
+			Instrument: model.Gauge, Time: ts, Value: load,
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "node_memory_available_bytes", Unit: "By",
+			Instrument: model.Gauge, Time: ts, Value: float64(memAvail),
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "node_network_receive_bytes_total", Unit: "By",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.netBytes,
+			Attrs: map[string]string{"device": "eth0", "host.name": e.sc.Cast.MailHost}},
+	)
+
+	// The cache: a failed request never reaches it, so the hit ratio follows the
+	// 5xx rate and returns the moment the 5xx stop. It is an effect that moves
+	// with its cause rather than before it - the opposite of a leading indicator.
+	hitRatio := 0.94
+	if !cur.ShopUp {
+		hitRatio = 0.68
+	} else if cur.SpoolFull {
+		hitRatio = 0.91
+	}
+	out = append(out, emit.Metric{
+		Service: model.ServiceShopWeb, Name: "shop.cache.hit_ratio", Unit: "1",
+		Instrument: model.Gauge, Time: ts, Value: hitRatio,
+		Attrs: map[string]string{"cache": "varnish", "host.name": e.sc.Cast.ShopFQDN},
+	})
+	return out
 }
 
 // wholeCounts rounds counters of discrete things down to whole units.

@@ -392,6 +392,57 @@ func Families() []Family {
 	}
 }
 
+// OptInFamilies are the red herrings: metrics that correlate with the incident
+// without explaining it. They are emitted only when --nasty redherrings is set,
+// and are deliberately *not* in the documented contract - a capture that always
+// carried them would teach the wrong shape of dataset, and a student would learn
+// to read noise as signal. Each one has a resolution in the remaining data.
+func OptInFamilies() []Family {
+	return []Family{
+		{
+			// Correlates: a bulk DELETE takes locks. Resolves: they clear within
+			// seconds, hours before the shop comes back.
+			Name: "db.locks.waiting", Service: ServicePostgres, Instrument: Gauge,
+			Unit: "{lock}", Cardinality: 3,
+			Doc: "red herring: lock waits spike with the DELETE and clear immediately",
+		},
+		{
+			Name: "db.locks.waited_total", Service: ServicePostgres, Instrument: Counter,
+			Unit: "{lock}", Cardinality: 3,
+			Doc: "red herring: cumulative lock waits; correlates, does not explain",
+		},
+		{
+			// Correlates: the VM is busier while it rewrites the spool. Resolves:
+			// load recovers at the restart, the mail does not.
+			Name: "node_load1", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "1", Cardinality: 2,
+			Doc: "red herring: host load tracks the spool and recovers, mail does not",
+		},
+		{
+			// Correlates: the page cache grows with the spool. Resolves: there is
+			// no OOM, no swap, and memory returns at the restart.
+			Name: "node_memory_available_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 2,
+			Doc: "red herring: available memory falls with the spool (page cache)",
+		},
+		{
+			// Correlates: less inbound mail means fewer bytes. Resolves: it is a
+			// consequence of the outage, not its cause.
+			Name: "node_network_receive_bytes_total", Service: ServiceMail01, Instrument: Counter,
+			Unit: "By", Cardinality: 2,
+			Doc: "red herring: received bytes plateau because the mail stopped",
+		},
+		{
+			// Correlates: the hit ratio collapses during the outage. Resolves: it
+			// collapses because 5xx never reach the cache, and recovers the instant
+			// 5xx stops - the cause moves with the effect, not before it.
+			Name: "shop.cache.hit_ratio", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "1", Cardinality: 2,
+			Doc: "red herring: cache hit ratio falls with the 5xx rate, as a consequence",
+		},
+	}
+}
+
 // SeriesPerScrape is the number of distinct series the simulation can produce,
 // and therefore the upper bound of OTLP data points in one scrape.
 func SeriesPerScrape() int {
