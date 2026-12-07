@@ -91,6 +91,20 @@ func (e *engine) batchJobTrace(at time.Duration, ts time.Time, cur Snapshot, ev 
 		end = ts
 	}
 
+	// The job reports its own duration as a metric too: how long the campaign
+	// takes is the number that tells an operator the worker is stuck, and it is
+	// the series SCENARIO §4 promises for the deploy phase.
+	jobOutcome := "ok"
+	if e.world.campaignDoneAt() < 0 {
+		jobOutcome = "blocked" // the spool stopped the worker before it finished
+	}
+	h, ok := ev.jobDur["NL-2024-11|"+jobOutcome]
+	if !ok {
+		h = emit.NewHistogram(pipelineBuckets())
+		ev.jobDur["NL-2024-11|"+jobOutcome] = h
+	}
+	h.Observe(end.Sub(ts).Seconds())
+
 	e.campaign = &campaignTrace{traceID: traceID, spanID: spanID, end: end}
 	ev.spans = append(ev.spans, emit.Span{
 		Service: model.ServiceNewsletter, Name: "newsletter campaign",
@@ -277,6 +291,19 @@ func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickE
 			status = emit.StatusError
 			msg = s.msg
 		}
+	}
+
+	// The pipeline reports itself in metrics as well as in a trace: a CI system a
+	// responder can alert on, not only one they can open after the fact.
+	dur := ts.Sub(start).Seconds()
+	h, ok := ev.pipelineDur["result"]
+	if !ok {
+		h = emit.NewHistogram(pipelineBuckets())
+		ev.pipelineDur["result"] = h
+	}
+	h.Observe(dur)
+	if status == emit.StatusError {
+		ev.pipelineFailures++
 	}
 
 	ev.spans = append(ev.spans, emit.Span{

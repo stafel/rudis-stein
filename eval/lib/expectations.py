@@ -38,6 +38,10 @@ DOCUMENTED_METRICS = {
     "shop.cart.abandoned": "DESIGN §7",
     "newsletter.recipients": "SCENARIO §4",
     "newsletter.campaign.pending": "DESIGN §7 (a gauge: it falls to zero when a campaign ends)",
+    "newsletter.job.duration": "SCENARIO §4 (deploy phase) promises it",
+    "delivery.build.failures": "SCENARIO §4 (artifact-rescue) promises it",
+    "delivery.pipeline.duration": "DESIGN §7",
+    "slo.error_budget.remaining": "SCENARIO §4 (outage-noticed: the burn-rate alarm fires)",
     "newsletter.campaign.duration": "DESIGN §7",
     "messaging.client.messages.sent": "DESIGN §7",
     "messaging.client.send.duration": "DESIGN §7",
@@ -63,9 +67,6 @@ DOCUMENTED_METRICS = {
 # a separate list so the oracle reports "documented but absent" instead of simply
 # not checking. Emptying this list is a fix; deleting it is a regression.
 DOCUMENTED_WITHOUT_EMITTER = {
-    "newsletter.job.duration": "SCENARIO §4 (deploy phase) names it; no emitter exists",
-    "delivery.build.failures": "SCENARIO §4 (artifact-rescue) names it; no emitter exists",
-    "slo.error_budget.remaining": "docs/answers §9 discusses burn rate; no SLO series exists",
 }
 
 DOCUMENTED_SPANS = {

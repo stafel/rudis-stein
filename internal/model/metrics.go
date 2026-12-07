@@ -147,6 +147,26 @@ func Families() []Family {
 			Doc: "shop-api to catalog/cart/postgres, by upstream and response status",
 		},
 		{
+			// The CI system is a service too: a failed deploy is an alert, not only
+			// a trace somebody opens after the fact.
+			Name: "delivery.build.failures", Service: ServiceDelivery, Instrument: Counter,
+			Unit: "{pipeline}", Cardinality: 2,
+			Doc: "failed pipelines; the rollback that could not be built or pulled",
+		},
+		{
+			Name: "delivery.pipeline.duration", Service: ServiceDelivery, Instrument: Histogram,
+			Unit: "s", Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1800, 3600},
+			Cardinality: 2,
+			Doc: "pipeline duration by result",
+		},
+		{
+			// The SLO the shop is judged on. A burn-rate alert is the signal an SRE
+			// team reacts to first, and the story says one fires during the outage.
+			Name: "slo.error_budget.remaining", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "1", Cardinality: 2,
+			Doc: "remaining share of the availability budget; 0 means the SLO is blown",
+		},
+		{
 			Name: "db.client.query.duration", Service: ServicePostgres, Instrument: Histogram,
 			Unit: "s", Buckets: dbBuckets(), Cardinality: 12,
 			Doc: "query latency per operation",
@@ -191,6 +211,15 @@ func Families() []Family {
 			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,
 			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
 			Doc: "one SMTP transaction per recipient",
+		},
+		{
+			// How long the batch job took, and whether it finished. During the
+			// incident the answer is "it never did, the spool blocked it", which is
+			// the number an operator acts on.
+			Name: "newsletter.job.duration", Service: ServiceNewsletter, Instrument: Histogram,
+			Unit: "s", Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1800, 3600},
+			Cardinality: 2,
+			Doc: "batch job duration by outcome; blocked means the spool stopped the worker",
 		},
 		{
 			// The relay is a service in its own right, so it carries its own

@@ -80,8 +80,9 @@ type engine struct {
 	workers int
 
 	// cumulative counters for metrics that are derived from events
-	cumHTTP   map[string]float64
-	cumServer map[string]float64
+	cumHTTP             map[string]float64
+	cumServer           map[string]float64
+	cumPipelineFailures float64
 
 	// Authentication attempts and failures are counted per mailbox session, so the
 	// two share a denominator and neither is derived from a total x probability,
@@ -144,20 +145,23 @@ type retryMail struct {
 
 // tickEvents accumulates everything produced inside one tick.
 type tickEvents struct {
-	httpDur     map[string]*emit.Histogram // route|status
-	httpCount   map[string]float64
-	httpLat     map[string]float64
-	clientDur   map[string]*emit.Histogram // upstream|status
-	campaignDur map[string]*emit.Histogram // outcome
-	dbDur       map[string]*emit.Histogram
-	imapDur     map[string]*emit.Histogram
-	smtpDur     map[string]*emit.Histogram
-	serverDur   map[string]*emit.Histogram // service|route|status
-	serverCount map[string]float64         // service|route|status
-	relayCount  map[string]float64         // email kind|outcome
-	relayDur    map[string]*emit.Histogram // email kind|outcome
-	logs        []emit.Log
-	spans       []emit.Span
+	httpDur          map[string]*emit.Histogram // route|status
+	httpCount        map[string]float64
+	httpLat          map[string]float64
+	clientDur        map[string]*emit.Histogram // upstream|status
+	campaignDur      map[string]*emit.Histogram // outcome
+	dbDur            map[string]*emit.Histogram
+	imapDur          map[string]*emit.Histogram
+	smtpDur          map[string]*emit.Histogram
+	serverDur        map[string]*emit.Histogram // service|route|status
+	serverCount      map[string]float64         // service|route|status
+	pipelineDur      map[string]*emit.Histogram // pipeline result
+	pipelineFailures float64                    // cumulative failed pipelines
+	jobDur           map[string]*emit.Histogram // newsletter job|outcome
+	relayCount       map[string]float64         // email kind|outcome
+	relayDur         map[string]*emit.Histogram // email kind|outcome
+	logs             []emit.Log
+	spans            []emit.Span
 }
 
 func newTickEvents() *tickEvents {
@@ -172,6 +176,8 @@ func newTickEvents() *tickEvents {
 		smtpDur:     map[string]*emit.Histogram{},
 		serverDur:   map[string]*emit.Histogram{},
 		serverCount: map[string]float64{},
+		pipelineDur: map[string]*emit.Histogram{},
+		jobDur:      map[string]*emit.Histogram{},
 		relayCount:  map[string]float64{},
 		relayDur:    map[string]*emit.Histogram{},
 	}
@@ -844,6 +850,39 @@ func (e *engine) observeServer(service, route, status string, start, end time.Ti
 	ev.serverCount[key]++
 }
 
+// errorBudget derives the shop's availability SLO from the request counters the
+// engine already accumulates: a burn-rate alert is the one thing an SRE team
+// reacts to before a customer does, and the story says one fires. Without the
+// series the claim in SCENARIO is unanswerable.
+func (e *engine) errorBudget(ts time.Time) (emit.Metric, bool) {
+	var total, errors float64
+	for key, v := range e.cumHTTP {
+		_, status, _ := cut3(key)
+		total += v
+		if len(status) == 3 && status[0] == '5' {
+			errors += v
+		}
+	}
+	if total < 100 {
+		return emit.Metric{}, false
+	}
+	const target = 0.999 // 99.9 % availability: one failed request in a thousand
+	share := errors / total
+	remaining := 1 - share/(1-target)
+	if remaining < 0 {
+		remaining = 0
+	}
+	if remaining > 1 {
+		remaining = 1
+	}
+	return emit.Metric{
+		Service: model.ServiceShopWeb, Name: "slo.error_budget.remaining", Unit: "1",
+		Instrument: model.Gauge, Time: ts, Value: remaining,
+		Attrs: map[string]string{"slo": "shop-availability", "target": "99.9",
+			"window": "30d", "host.name": e.sc.Cast.ShopFQDN},
+	}, true
+}
+
 // serverAttrs is the dimension set of every server-side HTTP family, so the
 // count and the duration of a service can always be joined.
 func (e *engine) serverAttrs(service, route, status string) map[string]string {
@@ -1300,6 +1339,9 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: e.serverAttrs(model.ServiceShopWeb, route, status),
 		})
 	}
+	if m, ok := e.errorBudget(ts); ok {
+		out = append(out, m)
+	}
 
 	// Client latency is keyed internally by upstream *and* status, so both have
 	// to reach the wire: emitting only the address collapsed three distinct
@@ -1322,6 +1364,35 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Service: service, Name: "http.server.request.count", Unit: "{request}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumServer[key],
 			Attrs: e.serverAttrs(service, route, status),
+		})
+	}
+
+	// The batch job and the pipelines report themselves: a CI/CD system and a
+	// batch worker are services an operator alerts on, not only things they open
+	// afterwards. SCENARIO §4 promises both families.
+	for _, key := range sortedKeys(ev.jobDur) {
+		job, outcome, _ := cut3(key)
+		out = append(out, emit.Metric{
+			Service: model.ServiceNewsletter, Name: "newsletter.job.duration", Unit: "s",
+			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
+			Attrs:     map[string]string{"newsletter.id": job, "outcome": outcome},
+			Histogram: ev.jobDur[key],
+		})
+	}
+	for _, key := range sortedKeys(ev.pipelineDur) {
+		out = append(out, emit.Metric{
+			Service: model.ServiceDelivery, Name: "delivery.pipeline.duration", Unit: "s",
+			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
+			Attrs:     map[string]string{"delivery.result": key},
+			Histogram: ev.pipelineDur[key],
+		})
+	}
+	e.cumPipelineFailures += ev.pipelineFailures
+	if e.cumPipelineFailures > 0 {
+		out = append(out, emit.Metric{
+			Service: model.ServiceDelivery, Name: "delivery.build.failures", Unit: "{pipeline}",
+			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumPipelineFailures,
+			Attrs: map[string]string{"delivery.stage": "deploy"},
 		})
 	}
 
@@ -1800,6 +1871,12 @@ func httpBuckets() []float64 {
 
 func dbBuckets() []float64 {
 	return []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+}
+
+// pipelineBuckets covers a CI pipeline: a few story seconds in a compressed
+// replay, minutes at 1x, and no pipeline that takes an hour.
+func pipelineBuckets() []float64 {
+	return []float64{5, 15, 30, 60, 120, 300, 600, 1800, 3600}
 }
 
 func imapBuckets() []float64 {
