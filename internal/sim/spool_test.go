@@ -2,6 +2,7 @@ package sim
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/rudisstein/shop-sim/internal/emit"
@@ -130,5 +131,54 @@ func TestRestartDipIsNotARoundFraction(t *testing.T) {
 	}
 	if !dipped {
 		t.Fatal("the restart produced no relief at all")
+	}
+}
+
+// TestENOSPCLinesNameTheFilesystemTheyFailedOn is the join between the two
+// signals. Postfix logs the path it could not write, and the filesystem gauge is
+// labelled by mountpoint; if the log names no path, a reader has to guess which
+// of the host's filesystems is full - and the one that fills is not the one with
+// the most free space.
+func TestENOSPCLinesNameTheFilesystemTheyFailedOn(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	mounts := map[string]bool{}
+	for _, m := range rec.metrics {
+		if m.Name == "node_filesystem_avail_bytes" {
+			mounts[m.Attrs["mountpoint"]] = true
+		}
+	}
+	if len(mounts) < 2 {
+		t.Fatalf("only %d filesystems reported: %v", len(mounts), mounts)
+	}
+
+	checked := 0
+	for _, l := range rec.logs {
+		if !strings.Contains(l.Body, "No space left on device") {
+			continue
+		}
+		path, ok := attrOf(l, "filesystem.path")
+		if !ok {
+			t.Fatalf("ENOSPC line names no path: %q", l.Body)
+		}
+		p, _ := path.(string)
+		if !strings.Contains(l.Body, p) {
+			t.Fatalf("the path attribute (%q) is not in the line: %q", p, l.Body)
+		}
+		// The path has to resolve to one of the reported mountpoints, or the join
+		// is guesswork.
+		matched := false
+		for mnt := range mounts {
+			if strings.HasPrefix(p, mnt) {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("path %q belongs to none of the reported mountpoints %v", p, mounts)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("no ENOSPC line in the capture")
 	}
 }

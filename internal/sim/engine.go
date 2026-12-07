@@ -642,18 +642,24 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 		}
 	}
 
-	// Local delivery starving.
+	// Local delivery starving. Postfix names the file it could not create, so the
+	// line carries the path as well as the error: that path is the mountpoint the
+	// filesystem gauge uses, which is the join the incident turns on.
 	if cur.LocalBlocked && !prev.LocalBlocked {
 		ev.logs = append(ev.logs, emit.Log{
 			Service: m, Time: ts, Severity: "ERROR",
-			Body:  fmt.Sprintf("local[3312]: fatal: %s: No space left on device", e.sc.Cast.MailHost),
-			Attrs: emit.Attrs("queue", "local", "host.name", e.sc.Cast.MailHost),
+			Body: fmt.Sprintf("local[3312]: fatal: %s: create %s/%s/security@%s: No space left on device",
+				e.sc.Cast.MailHost, spoolPath, "A3/1F2B", e.sc.Cast.MailHost),
+			Attrs: emit.Attrs("queue", "local", "host.name", e.sc.Cast.MailHost,
+				"filesystem.path", spoolPath),
 		})
 		for _, box := range e.sc.Cast.LocalMailboxes {
 			ev.logs = append(ev.logs, emit.Log{
 				Service: m, Time: ts, Severity: "WARN",
-				Body:  fmt.Sprintf("local[3312]: to=<%s>, status=deferred (writing message: No space left on device)", box),
-				Attrs: emit.Attrs("queue", "local", "mailbox", box, "host.name", e.sc.Cast.MailHost),
+				Body: fmt.Sprintf("local[3312]: to=<%s>, status=deferred (writing message: No space left on device at %s/%s)",
+					box, spoolPath, "A3"),
+				Attrs: emit.Attrs("queue", "local", "mailbox", box, "host.name", e.sc.Cast.MailHost,
+					"filesystem.path", spoolPath),
 			})
 		}
 	}
@@ -802,9 +808,10 @@ func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *t
 		if cur.LocalBlocked {
 			ev.logs = append(ev.logs, emit.Log{
 				Service: m, Time: e.atMost(when, after(0.3)), Severity: "WARN",
-				Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=4.3.0, status=deferred (writing message: No space left on device)",
+				Body: fmt.Sprintf("postfix/local[3%03d]: %s: to=<%s>, relay=local, delay=0.31, delays=0.3/0.01/0/0, dsn=4.3.0, status=deferred (writing message: No space left on device at "+spoolPath+"/0F)",
 					e.rng.Intn(900, key("lpid")...), queueID, box),
-				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "deferred", "mailbox", box),
+				Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "deferred", "mailbox", box,
+					"filesystem.path", spoolPath),
 			})
 			continue
 		}
@@ -1892,6 +1899,13 @@ func (e *engine) accountNetwork(cur Snapshot) {
 	}
 	e.netBytes += 6100 // inbound mail and IMAP traffic
 }
+
+// spoolPath is where Postfix writes its queue. Naming it in the ENOSPC lines is
+// what makes the log-to-metric join discoverable: the same string is the
+// `mountpoint` label of node_filesystem_avail_bytes, so a student who greps the
+// error finds the gauge that agrees with it instead of one of the other
+// filesystems on the host.
+const spoolPath = "/var/spool/postfix"
 
 // nastyRedHerrings is the trap name shared with the --nasty flag.
 const nastyRedHerrings = "redherrings"
