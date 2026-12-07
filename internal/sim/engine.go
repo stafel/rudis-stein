@@ -1491,7 +1491,31 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			})
 		}
 	}
+	// One outcome per message, plus the queue it is sitting in. The `queue` label
+	// is what makes the counter comparable with the gauge: the deferred gauge
+	// counts the messages a permanent error stopped, so those are counted under
+	// queue="deferred" instead of being mixed with greylisting and local defers.
 	for i, outcome := range DeliveryOutcomes {
+		if i == outcomeDeferred {
+			for _, q := range []struct {
+				queue string
+				value float64
+			}{
+				{"deferred", cur.Outcomes[i]},
+				{"incoming", cur.DeferredTransient},
+			} {
+				if q.value <= 0 {
+					continue
+				}
+				out = append(out, emit.Metric{
+					Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
+					Instrument: model.Counter, Time: ts, Start: e.runStart, Value: q.value,
+					Attrs: map[string]string{"outcome": outcome, "queue": q.queue,
+						"host.name": e.sc.Cast.MailHost},
+				})
+			}
+			continue
+		}
 		if v := cur.Outcomes[i]; v > 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",

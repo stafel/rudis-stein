@@ -146,17 +146,21 @@ type Snapshot struct {
 	// realise mail is missing. The ticket subjects are gated on it, not on
 	// LocalBlocked: the machines knew on Saturday, the humans only noticed on
 	// Monday, and that gap is the incident's central teaching point.
-	MailNoticed     bool
-	IMAPLatency     float64
-	LoginFailure    float64
-	CampaignLeft    float64
-	Inbound         float64 // cumulative messages handed to the MTA
-	LocalDelivered  float64 // cumulative messages written to a mailbox
-	Sends           float64 // cumulative SMTP transactions started
-	DeliveredTotal  float64 // cumulative
-	BouncedTotal    float64 // cumulative
-	DeferredTotal   float64 // cumulative
-	PermanentErrors float64 // cumulative 550 answers
+	MailNoticed    bool
+	IMAPLatency    float64
+	LoginFailure   float64
+	CampaignLeft   float64
+	Inbound        float64 // cumulative messages handed to the MTA
+	LocalDelivered float64 // cumulative messages written to a mailbox
+	Sends          float64 // cumulative SMTP transactions started
+	DeliveredTotal float64 // cumulative
+	BouncedTotal   float64 // cumulative
+	DeferredTotal  float64 // cumulative
+	// DeferredTransient is the greylisting and local-defer population: also
+	// outcome="deferred" in Postfix, but a different set of messages from the ones
+	// the queue gauge counts.
+	DeferredTransient float64
+	PermanentErrors   float64 // cumulative 550 answers
 
 	// Node level
 	FilesystemAvail int64
@@ -348,6 +352,11 @@ func (w *World) integrate() {
 		bounced    float64
 		deferred   float64
 		perm550    float64
+		// deferredStuck counts the messages that are in the deferred queue because a
+		// permanent error stopped them. It is the population the queue gauge
+		// describes, so the two can be put next to each other; greylisting and
+		// local defers are a different population and stay separate.
+		deferredStuck float64
 		// Terminal campaign outcomes. They are counted where the fate is decided,
 		// not derived from a queue depth, so they partition the campaign:
 		// delivered + blocked + bounced + pending == subscribers. A queue depth
@@ -451,7 +460,9 @@ func (w *World) integrate() {
 			// The bug: a permanent error does not remove the message.
 			perm550 += retriesThisStep
 			if i > 0 {
-				campBlocked += newBlocked[i] - newBlocked[i-1]
+				stuck := newBlocked[i] - newBlocked[i-1]
+				campBlocked += stuck
+				deferredStuck += stuck
 			}
 		case scenario.MTAFaultBounceAfter5xx:
 			// Correct behaviour: the message leaves the queue, a bounce is generated,
@@ -671,7 +682,11 @@ func (w *World) integrate() {
 		s.Replies[replyPermFail] = perm550
 
 		s.Outcomes[outcomeDelivered] = delivered
-		s.Outcomes[outcomeDeferred] = deferred
+		// A message's fate: the deferred outcome is the one a permanent error
+		// fixed, which is the population the queue gauge counts. Greylisting and
+		// local defers are transient and reported separately.
+		s.Outcomes[outcomeDeferred] = deferredStuck
+		s.DeferredTransient = deferred
 		s.Outcomes[outcomeBounced] = bounced
 
 		s.Recipients[recipBlocked] = campBlocked

@@ -723,11 +723,14 @@ class Oracle:
         """The deferred gauge and the deferred outcome describe the same messages"""
         c.category, c.severity = "contradiction", "high"
         gauge = self._series_end("postfix.qmgr.messages_deferred") or 0
-        outcome = self._series_end("smtp.delivery.result_total", {"outcome": "deferred"}) or 0
+        # Only the queue="deferred" series describes the same population as the
+        # gauge; greylisting and local defers are counted under queue="incoming".
+        outcome = self._series_end("smtp.delivery.result_total",
+                                   {"outcome": "deferred", "queue": "deferred"}) or 0
         c.expected = "the same order of magnitude"
         c.actual = f"gauge {gauge:.0f}, counter {outcome:.0f}"
         c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
-                      {"query": 'smtp.delivery.result_total{outcome="deferred"}'}]
+                      {"query": 'smtp.delivery.result_total{outcome="deferred",queue="deferred"}'}]
         if not gauge or not outcome:
             c.status = "skip"
             c.detail = "one of the two series is empty"

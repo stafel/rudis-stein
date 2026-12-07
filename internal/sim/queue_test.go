@@ -95,3 +95,29 @@ func TestHostMetricsLookLikeNodeExporter(t *testing.T) {
 		t.Fatalf("filesystems %v: the spool and the rest of the host have to be there", mounts)
 	}
 }
+
+// TestDeferredCounterMatchesTheGauge keeps the cross-check honest: the deferred
+// queue gauge and the deferred outcome counter have to describe the same
+// messages, or comparing them says nothing. Greylisting and local defers are the
+// same word in Postfix but a different population, so they carry their own queue.
+func TestDeferredCounterMatchesTheGauge(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	gauge, _ := lastValue(rec, "postfix.qmgr.messages_deferred", nil)
+	stuck, ok := lastValue(rec, "smtp.delivery.result_total",
+		map[string]string{"outcome": "deferred", "queue": "deferred"})
+	if !ok {
+		t.Fatal("result_total{outcome=deferred} carries no queue label")
+	}
+	if gauge <= 0 || stuck <= 0 {
+		t.Fatalf("gauge %.0f, counter %.0f", gauge, stuck)
+	}
+	if ratio := stuck / gauge; ratio < 0.9 || ratio > 1.1 {
+		t.Fatalf("gauge %.0f and counter %.0f disagree by %.0f%%", gauge, stuck, (ratio-1)*100)
+	}
+	// The transient population is separate and must not be silently dropped.
+	if _, ok := lastValue(rec, "smtp.delivery.result_total",
+		map[string]string{"outcome": "deferred", "queue": "incoming"}); !ok {
+		t.Fatal("the greylisting and local-defer population vanished from the counter")
+	}
+}
