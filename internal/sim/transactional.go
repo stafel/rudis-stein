@@ -89,6 +89,11 @@ func (e *engine) transactionalMail(at time.Duration, ts time.Time, cur, prev Sna
 // relay's own warning when the send fails, the metric observation and - at the
 // configured sampling rate - the caller's span with the relay's client span
 // under it.
+//
+// A refused message is not a dead end: it enters the relay's retry queue, where
+// it is attempted again with backoff until it is accepted or the relay gives up.
+// Every attempt carries the message id, which is what makes the loop observable
+// instead of a promise in a log line.
 func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents, kind string) {
 	tx := transactionalKind(kind)
 	seq := e.txSent
@@ -111,19 +116,22 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 	}
 	ev.relayCount[kind+"|"+outcome]++
 
+	messageID := e.messageID(seq)
 	if rejected {
 		ev.logs = append(ev.logs, emit.Log{
 			Service: model.ServiceMail01, Time: when, Severity: "WARN",
 			Body: fmt.Sprintf("postfix/smtpd[2%03d]: NOQUEUE: reject: RCPT from mail-relay.rudisauto.ch[10.71.4.9]: %s; from=<shop@%s> to=<%s> proto=ESMTP helo=<mail-relay.rudisauto.ch>",
 				e.rng.Intn(900, key("pid")...), insufficientStorage, e.sc.Cast.ShopFQDN, recipient),
 			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "rejected",
-				"mail.recipient.address", recipient, "smtp.status_code", "452"),
+				"mail.recipient.address", recipient, "smtp.status_code", "452",
+				"email.message_id", messageID),
 		})
-		ev.logs = append(ev.logs, emit.Log{
-			Service: model.ServiceMailRelay, Time: e.atMost(when, span/20), Severity: "WARN",
-			Body: fmt.Sprintf("send %s to <%s> failed: %s (will retry)", kind, recipient, insufficientStorage),
-			Attrs: emit.Attrs("email.kind", kind, "mail.recipient.address", recipient,
-				"smtp.status_code", "452", "retry.scheduled", true),
+		e.relayAttempt(at, when, kind, recipient, messageID, 1, false, ev)
+		// The refusal is transient, so the message waits in the relay's queue.
+		e.retries = append(e.retries, retryMail{
+			kind: kind, recipient: recipient, messageID: messageID,
+			sizeBytes: tx.sizeBytes, attempt: 1,
+			nextAt: at + relayBackoff[0],
 		})
 	} else {
 		ev.logs = append(ev.logs, emit.Log{
@@ -131,19 +139,130 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 			Body: fmt.Sprintf("postfix/qmgr[2211]: %s: from=<shop@%s> to=<%s> size=%d nrcpt=1 (queue active)",
 				queueID, e.sc.Cast.ShopFQDN, recipient, tx.sizeBytes),
 			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "active",
-				"mail.recipient.address", recipient, "message.size_bytes", tx.sizeBytes),
+				"mail.recipient.address", recipient, "message.size_bytes", tx.sizeBytes,
+				"email.message_id", messageID),
 		})
-		h, ok := ev.relayDur[kind]
-		if !ok {
-			h = emit.NewHistogram(smtpBuckets())
-			ev.relayDur[kind] = h
-		}
-		// A 5 KB message is a fast transaction: the 3.1 MB DATA phase is what
-		// takes seconds, and that is the campaign, not this.
-		h.Observe(e.rng.LogNorm(0.42, 0.5, 0.05, 15, key("dur")...))
+		e.relayAttempt(at, when, kind, recipient, messageID, 1, true, ev)
 	}
 
 	e.transactionalTrace(at, when, tx, queueID, recipient, rejected, ev)
+}
+
+// messageID is the RFC 5322 Message-ID the relay keeps for a message across its
+// attempts. It is what lets two attempts be recognised as the same message, which
+// a bare recipient address cannot do.
+func (e *engine) messageID(seq int) string {
+	return fmt.Sprintf("%s.%s@%s", e.sc.Cast.NewsletterID, hexID(e.rng.Bytes(6, "msgid", strconv.Itoa(seq))),
+		e.sc.Cast.ShopFQDN)
+}
+
+// relayBackoff is how long the relay waits before the next attempt. It mirrors
+// the MTA's own ladder closely enough that the two logs read as one incident,
+// and it is short enough that a message is given up on within the story.
+var relayBackoff = []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour, 4 * time.Hour}
+
+// relayAttempt records one attempt of the relay's retry loop: the relay's own
+// log line, the send-duration observation and the outcome counter.
+//
+// The duration is observed for refused attempts too. A histogram that only sees
+// accepted mail makes a relay that rejects everything look instantaneous, which
+// is the opposite of what the incident looks like.
+func (e *engine) relayAttempt(at time.Duration, when time.Time, kind, recipient, messageID string,
+	attempt int, accepted bool, ev *tickEvents) {
+	outcome := model.SMTPRejected
+	if accepted {
+		outcome = model.SMTPAccepted
+	}
+	ev.relayCount[kind+"|"+outcome]++
+
+	key := []string{"tx", messageID, strconv.Itoa(attempt)}
+	attrs := emit.Attrs("email.kind", kind, "mail.recipient.address", recipient,
+		"email.message_id", messageID, "retry.attempt", attempt)
+	if accepted {
+		// A 5 KB message is a fast transaction: the 3.1 MB DATA phase is what
+		// takes seconds, and that is the campaign, not this.
+		h, ok := ev.relayDur[kind+"|"+outcome]
+		if !ok {
+			h = emit.NewHistogram(smtpBuckets())
+			ev.relayDur[kind+"|"+outcome] = h
+		}
+		h.Observe(e.rng.LogNorm(0.42, 0.5, 0.05, 15, append(key, "dur")...))
+		ev.logs = append(ev.logs, emit.Log{
+			Service: model.ServiceMailRelay, Time: e.atMost(when, e.stepSpan(at)/20), Severity: "INFO",
+			Body: fmt.Sprintf("send %s to <%s> accepted by %s after %d attempt(s) (message %s)",
+				kind, recipient, e.sc.Cast.MailHost, attempt, messageID),
+			Attrs: append(attrs, emit.Attr{Key: "smtp.outcome", Val: outcome}),
+		})
+		return
+	}
+
+	// A refusal is answered in milliseconds: the MTA rejects at RCPT, long before
+	// the DATA phase.
+	h, ok := ev.relayDur[kind+"|"+outcome]
+	if !ok {
+		h = emit.NewHistogram(smtpBuckets())
+		ev.relayDur[kind+"|"+outcome] = h
+	}
+	h.Observe(e.rng.LogNorm(0.05, 0.6, 0.005, 5, append(key, "dur")...))
+	ev.logs = append(ev.logs, emit.Log{
+		Service: model.ServiceMailRelay, Time: e.atMost(when, e.stepSpan(at)/20), Severity: "WARN",
+		Body: fmt.Sprintf("send %s to <%s> failed: %s (will retry) attempt %d message %s",
+			kind, recipient, insufficientStorage, attempt, messageID),
+		Attrs: append(attrs,
+			emit.Attr{Key: "smtp.status_code", Val: "452"},
+			emit.Attr{Key: "smtp.outcome", Val: outcome},
+			emit.Attr{Key: "retry.scheduled", Val: true}),
+	})
+}
+
+// giveUpAttempt ends the loop for a message the relay could not deliver. A
+// failure without a terminal line would leave the reader unable to tell an
+// abandoned message from a retry that is still scheduled.
+func (e *engine) giveUpAttempt(at time.Duration, when time.Time, kind, recipient, messageID string,
+	attempt int, ev *tickEvents) {
+	ev.relayCount[kind+"|"+model.SMTPRejected]++
+	ev.logs = append(ev.logs, emit.Log{
+		Service: model.ServiceMailRelay, Time: e.atMost(when, e.stepSpan(at)/20), Severity: "ERROR",
+		Body: fmt.Sprintf("send %s to <%s> failed: %s after %d attempts, giving up (message %s)",
+			kind, recipient, insufficientStorage, attempt, messageID),
+		Attrs: emit.Attrs("email.kind", kind, "mail.recipient.address", recipient,
+			"email.message_id", messageID, "retry.attempt", attempt,
+			"smtp.status_code", "452", "smtp.outcome", model.SMTPRejected,
+			"retry.scheduled", false, "retry.exhausted", true),
+	})
+}
+
+// processRetries runs the relay's queue for this story minute: an attempt is made
+// for every message whose backoff has expired. A message succeeds as soon as the
+// MTA can store it again - which is exactly what the restart's four minutes of
+// relief do - and is given up on once the attempts are exhausted.
+func (e *engine) processRetries(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
+	if len(e.retries) == 0 {
+		return
+	}
+	span := e.stepSpan(at)
+	kept := e.retries[:0]
+	for _, r := range e.retries {
+		if at < r.nextAt {
+			kept = append(kept, r)
+			continue
+		}
+		r.attempt++
+		spread := time.Duration(float64(span) * e.rng.Float("txretry", r.messageID, strconv.Itoa(r.attempt)))
+		when := ts.Add(spread)
+		if !cur.SpoolFull {
+			e.relayAttempt(at, when, r.kind, r.recipient, r.messageID, r.attempt, true, ev)
+			continue
+		}
+		if r.attempt > len(relayBackoff) {
+			e.giveUpAttempt(at, when, r.kind, r.recipient, r.messageID, r.attempt, ev)
+			continue
+		}
+		e.relayAttempt(at, when, r.kind, r.recipient, r.messageID, r.attempt, false, ev)
+		r.nextAt = at + relayBackoff[r.attempt-1]
+		kept = append(kept, r)
+	}
+	e.retries = kept
 }
 
 // transactionalTrace emits the two spans of an ordinary mail: the caller's

@@ -110,6 +110,10 @@ type engine struct {
 	pendingNotifications float64
 	txSent               int
 	cumRelay             map[string]float64
+	// retries is the relay's own queue: messages the MTA refused with a 4xx and
+	// that are waiting for their next attempt. Without it "will retry" is a
+	// promise the data never keeps.
+	retries []retryMail
 
 	// story-time cursors, so that every second and every minute is processed
 	// exactly once regardless of how ticks are spaced
@@ -125,6 +129,16 @@ type engine struct {
 	stats    Stats
 }
 
+// retryMail is one message waiting in the relay's retry queue.
+type retryMail struct {
+	kind      string
+	recipient string
+	messageID string
+	sizeBytes int64
+	attempt   int
+	nextAt    time.Duration // story instant of the next attempt
+}
+
 // tickEvents accumulates everything produced inside one tick.
 type tickEvents struct {
 	httpDur     map[string]*emit.Histogram // route|status
@@ -136,7 +150,7 @@ type tickEvents struct {
 	imapDur     map[string]*emit.Histogram
 	smtpDur     map[string]*emit.Histogram
 	relayCount  map[string]float64         // email kind|outcome
-	relayDur    map[string]*emit.Histogram // email kind
+	relayDur    map[string]*emit.Histogram // email kind|outcome
 	logs        []emit.Log
 	spans       []emit.Span
 }
@@ -237,6 +251,7 @@ func (e *engine) expandMinutes(storyEnd time.Duration, ev *tickEvents) {
 		e.traceEvents(at, ts, cur, ev)
 		e.mailLogs(at, ts, cur, prev, ev)
 		e.transactionalMail(at, ts, cur, prev, ev)
+		e.processRetries(at, ts, cur, ev)
 		e.ticketLogs(at, ts, cur, prev, ev)
 		e.checkoutLogs(at, ts, cur, report, hasReport, ev)
 		e.lifecycleLogs(at, ts, cur, ev)
@@ -1327,12 +1342,17 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			},
 		})
 	}
-	for _, kind := range sortedKeys(ev.relayDur) {
+	for _, key := range sortedKeys(ev.relayDur) {
+		kind, outcome, _ := cut3(key)
 		out = append(out, emit.Metric{
 			Service: model.ServiceMailRelay, Name: "messaging.client.send.duration", Unit: "s",
 			Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
-			Attrs:     map[string]string{"messaging.email.kind": kind, "server.address": e.sc.Cast.MailHost},
-			Histogram: ev.relayDur[kind],
+			Attrs: map[string]string{
+				"messaging.email.kind": kind,
+				"smtp.outcome":         outcome,
+				"server.address":       e.sc.Cast.MailHost,
+			},
+			Histogram: ev.relayDur[key],
 		})
 	}
 

@@ -897,9 +897,10 @@ class Oracle:
         c.expected = "send duration for both accepted and rejected sends"
         c.actual = f"labels {sorted(labels)}, rejected series {len(rejected)}"
         c.evidence = [{"query": "list_labels(messaging.client.send.duration)"}]
-        c.status = "warn"
-        c.detail = ("the send-duration histogram only observes accepted mail, so a failing relay "
-                    "looks instantaneous")
+        c.status = "pass" if rejected else "warn"
+        c.detail = "" if rejected else (
+            "the send-duration histogram only observes accepted mail, so a failing relay "
+            "looks instantaneous")
 
     def check_newsletter_counter_overlap(self, c: Check) -> None:
         """newsletter.recipients outcomes partition the campaign"""

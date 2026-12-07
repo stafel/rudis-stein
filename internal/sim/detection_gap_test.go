@@ -69,7 +69,7 @@ func TestMailIsNoticedOnlyOnMonday(t *testing.T) {
 	if w.At(blockedAt).MailNoticed {
 		t.Fatal("the helpdesk noticed mail at the same time the machines did")
 	}
-	if w.At(campaign+30*time.Minute).MailNoticed {
+	if w.At(campaign + 30*time.Minute).MailNoticed {
 		t.Fatal("the helpdesk noticed the mail problem during the campaign")
 	}
 	if !w.At(monday + 10*time.Minute).MailNoticed {

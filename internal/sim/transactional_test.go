@@ -136,6 +136,14 @@ func TestOrdinaryMailGets452WhenTheSpoolIsFull(t *testing.T) {
 		switch l.Service {
 		case model.ServiceMailRelay:
 			relayWarn++
+			if l.Severity == "ERROR" {
+				// The terminal line of the retry loop: the relay stopped trying,
+				// and it has to say so instead of leaving the reader guessing.
+				if v, ok := attrOf(l, "retry.exhausted"); !ok || v != true {
+					t.Fatalf("the relay gave up without saying so: %q", l.Body)
+				}
+				continue
+			}
 			if l.Severity != "WARN" {
 				t.Fatalf("relay 452 logged as %s", l.Severity)
 			}
