@@ -623,7 +623,9 @@ class Oracle:
         """Spool usage and filesystem space are two views of one number"""
         c.category, c.severity = "contradiction", "high"
         spool = self._series_any("postfix.qmgr.spool_used_bytes")
-        avail = self._series_any("node_filesystem_avail_bytes")
+        # The spool is one mountpoint among several now; the check is about the
+        # filesystem the queue lives on.
+        avail = self._series_any("node_filesystem_avail_bytes", {"mountpoint": "/var/spool"})
         if not spool or not avail:
             c.status = "skip"
             c.detail = "spool or filesystem series missing"
@@ -634,7 +636,7 @@ class Oracle:
         c.actual = (f"spool max {max(ratio):.0f}, avail min {min(avail_vals):.0f}, "
                     f"spool_max {exp.SPOOL_MAX_BYTES}")
         c.evidence = [{"query": "postfix.qmgr.spool_used_bytes"},
-                      {"query": "node_filesystem_avail_bytes"}]
+                      {"query": 'node_filesystem_avail_bytes{mountpoint="/var/spool"}'}]
         over = max(ratio) > exp.SPOOL_MAX_BYTES * 1.01
         gap = abs((max(ratio) + min(avail_vals)) - exp.SPOOL_MAX_BYTES)
         c.status = "fail" if over or gap > exp.SPOOL_MAX_BYTES * 0.05 else "pass"

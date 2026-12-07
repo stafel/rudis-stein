@@ -2,6 +2,8 @@ package sim
 
 import (
 	"testing"
+
+	"github.com/rudisstein/shop-sim/internal/model"
 )
 
 // TestQueueHeadlineIsNotZero keeps the worst misleading signal out of the
@@ -119,5 +121,58 @@ func TestDeferredCounterMatchesTheGauge(t *testing.T) {
 	if _, ok := lastValue(rec, "smtp.delivery.result_total",
 		map[string]string{"outcome": "deferred", "queue": "incoming"}); !ok {
 		t.Fatal("the greylisting and local-defer population vanished from the counter")
+	}
+}
+
+// TestCountersKeepReportingAfterTheirLastEvent is what a cumulative instrument
+// does: once a series exists it is exported on every scrape, with the same value
+// if nothing happened. A counter that vanishes is indistinguishable from "no
+// traffic" or a dropped scrape, and rate() across the gap is meaningless.
+func TestCountersKeepReportingAfterTheirLastEvent(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	// The scrape instants of the run, from the metric stream itself.
+	ticks := map[int64]bool{}
+	for _, m := range rec.metrics {
+		ticks[m.Time.UnixNano()] = true
+	}
+	if len(ticks) < 100 {
+		t.Fatalf("only %d ticks, the test proves nothing", len(ticks))
+	}
+
+	seen := map[string]map[int64]bool{}
+	var order []string
+	for _, m := range rec.metrics {
+		if m.Instrument != model.Counter {
+			continue
+		}
+		key := m.Name + "|" + attrString(m.Attrs)
+		if seen[key] == nil {
+			seen[key] = map[int64]bool{}
+			order = append(order, key)
+		}
+		seen[key][m.Time.UnixNano()] = true
+	}
+	for _, key := range order {
+		var firstTick, lastTick int64
+		for ts := range seen[key] {
+			if firstTick == 0 || ts < firstTick {
+				firstTick = ts
+			}
+			if ts > lastTick {
+				lastTick = ts
+			}
+		}
+		expected := 0
+		for ts := range ticks {
+			if ts >= firstTick && ts <= lastTick {
+				expected++
+			}
+		}
+		if len(seen[key]) != expected {
+			t.Fatalf("%s has %d of %d samples between its first and last point: "+
+				"the series stops reporting after its last event",
+				key, len(seen[key]), expected)
+		}
 	}
 }

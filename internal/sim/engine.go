@@ -1330,8 +1330,10 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 	for _, key := range sortedKeys(ev.httpCount) {
-		route, status, _ := cut3(key)
 		e.cumHTTP[key] += ev.httpCount[key]
+	}
+	for _, key := range sortedKeys(e.cumHTTP) {
+		route, status, _ := cut3(key)
 		out = append(out, emit.Metric{
 			Service: model.ServiceShopWeb, Name: "http.server.request.count",
 			Unit: "{request}", Instrument: model.Counter,
@@ -1358,8 +1360,10 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 	for _, key := range sortedKeys(ev.serverCount) {
-		service, route, status, _ := cut4(key)
 		e.cumServer[key] += ev.serverCount[key]
+	}
+	for _, key := range sortedKeys(e.cumServer) {
+		service, route, status, _ := cut4(key)
 		out = append(out, emit.Metric{
 			Service: service, Name: "http.server.request.count", Unit: "{request}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumServer[key],
@@ -1499,9 +1503,15 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	})
 
 	// --- relay: the shop's ordinary mail --------------------------------------
+	// Every series the relay has ever reported is exported on every scrape, the
+	// way a cumulative instrument behaves. A counter that disappears while its
+	// sibling keeps going is indistinguishable from "no traffic" or from a
+	// dropped scrape, and it makes rate() reset.
 	for _, key := range sortedKeys(ev.relayCount) {
-		kind, outcome, _ := cut3(key)
 		e.cumRelay[key] += ev.relayCount[key]
+	}
+	for _, key := range sortedKeys(e.cumRelay) {
+		kind, outcome, _ := cut3(key)
 		out = append(out, emit.Metric{
 			Service: model.ServiceMailRelay, Name: "messaging.client.messages.sent", Unit: "{message}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: e.cumRelay[key],
@@ -1554,7 +1564,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// without unbounded cardinality, and which domains refused the mail is a
 	// question for the log.
 	for i, code := range ReplyCodes {
-		if v := cur.Replies[i]; v > 0 {
+		if v := cur.Replies[i]; v >= 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.attempts_total", Unit: "{attempt}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
@@ -1575,9 +1585,6 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 				{"deferred", cur.Outcomes[i]},
 				{"incoming", cur.DeferredTransient},
 			} {
-				if q.value <= 0 {
-					continue
-				}
 				out = append(out, emit.Metric{
 					Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 					Instrument: model.Counter, Time: ts, Start: e.runStart, Value: q.value,
@@ -1587,7 +1594,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			}
 			continue
 		}
-		if v := cur.Outcomes[i]; v > 0 {
+		if v := cur.Outcomes[i]; v >= 0 {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "smtp.delivery.result_total", Unit: "{message}",
 				Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
