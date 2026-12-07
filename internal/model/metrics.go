@@ -162,9 +162,11 @@ func Families() []Family {
 		{
 			// The SLO the shop is judged on. A burn-rate alert is the signal an SRE
 			// team reacts to first, and the story says one fires during the outage.
+			// The 99.9 % objective has to sit above the healthy 5xx baseline, or the
+			// series is 0 before the incident and cannot report anything.
 			Name: "slo.error_budget.remaining", Service: ServiceShopWeb, Instrument: Gauge,
 			Unit: "1", Cardinality: 2,
-			Doc: "remaining share of the availability budget; 0 means the SLO is blown",
+			Doc: "share of the 30-day availability budget left; ~1 healthy, 0 once the outage spends it",
 		},
 		{
 			Name: "db.client.query.duration", Service: ServicePostgres, Instrument: Histogram,

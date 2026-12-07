@@ -52,3 +52,52 @@ func TestPromisedButAbsentFamiliesExist(t *testing.T) {
 	}
 	_ = model.ServiceDelivery
 }
+
+// TestErrorBudgetSeparatesHealthyFromBurning is the property the series exists
+// for. A budget that is already empty before anything happens is a dead signal:
+// it cannot tell a quiet period from an outage, so no burn-rate alarm could
+// ever fire on it. Two things make it alive: the healthy 5xx baseline sits well
+// inside the objective, and the share is measured over a window rather than
+// cumulatively from the first sample.
+func TestErrorBudgetSeparatesHealthyFromBurning(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	budget := findSeries(rec, "slo.error_budget.remaining", nil)
+	if len(budget) < 10 {
+		t.Fatalf("error budget emitted %d points", len(budget))
+	}
+	values := make([]float64, len(budget))
+	for i, m := range budget {
+		values[i] = m.Value
+	}
+	peak := values[0]
+	for _, v := range values {
+		if v > peak {
+			peak = v
+		}
+	}
+	if peak < 0.9 {
+		t.Fatalf("the budget never gets above %.2f: the healthy error rate is not inside the objective",
+			peak)
+	}
+
+	// It has to drain, and it has to drain during the outage rather than from
+	// the first sample.
+	firstZero := -1
+	for i, v := range values {
+		if v == 0 {
+			firstZero = i
+			break
+		}
+	}
+	if firstZero < 0 {
+		t.Fatal("the outage never spends the budget, so no burn-rate alarm would fire")
+	}
+	if firstZero < len(values)/2 {
+		t.Fatalf("the budget is empty by sample %d of %d: it starts exhausted",
+			firstZero, len(values))
+	}
+	if values[len(values)-1] != 0 {
+		t.Fatalf("the budget is still at %.2f after a total outage", values[len(values)-1])
+	}
+}

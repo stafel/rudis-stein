@@ -714,6 +714,35 @@ class Oracle:
         c.status = "pass" if rising else "warn"
         c.detail = "" if rising else "the queue age never exceeds an hour"
 
+    def check_slo_budget_is_alive(self, c: Check) -> None:
+        """The error budget distinguishes a healthy shop from a burning one"""
+        c.category, c.severity = "misleading", "high"
+        series = self._series_any("slo.error_budget.remaining")
+        if not series or not series[0].points:
+            c.status = "fail"
+            c.expected = "an error-budget series that is near full when healthy and empty after the outage"
+            c.actual = "no slo.error_budget.remaining series"
+            c.evidence = [{"query": "list_metrics shop-web"}]
+            c.detail = "without it the burn-rate alarm the story describes cannot fire"
+            return
+        points = series[0].points
+        values = [v for _, v in points]
+        peak = max(values)
+        first_zero = next((ts for ts, v in points if v == 0), None)
+        c.expected = ("the budget starts near full and is spent by the outage: a constant 0 is a dead "
+                      "signal, not a burnt one")
+        c.actual = f"peak {peak:.2f}, {sum(1 for v in values if v == 0)}/{len(values)} samples at 0"
+        c.evidence = [{"query": "slo.error_budget.remaining"}]
+        if peak < 0.5:
+            c.status = "fail"
+            c.detail = ("the budget is exhausted from the start, so it cannot separate a healthy period "
+                        "from a burning one: the target is tighter than the healthy error rate")
+        elif first_zero is None:
+            c.status = "warn"
+            c.detail = "the outage never spends the budget, so no burn-rate alarm would fire"
+        else:
+            c.status = "pass"
+
     def check_attempt_result_ratio(self, c: Check) -> None:
         """Attempts outnumber messages, and the ratio is the retry factor"""
         c.category, c.severity = "wrong_data", "high"

@@ -80,8 +80,11 @@ type engine struct {
 	workers int
 
 	// cumulative counters for metrics that are derived from events
-	cumHTTP             map[string]float64
-	cumServer           map[string]float64
+	cumHTTP   map[string]float64
+	cumServer map[string]float64
+	// sloBuckets is the per-story-minute availability record the SLO gauge is
+	// computed from; a cumulative counter cannot be windowed.
+	sloBuckets          map[time.Duration]*sloBucket
 	cumPipelineFailures float64
 
 	// Authentication attempts and failures are counted per mailbox session, so the
@@ -319,8 +322,13 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				status = "500"
 			}
 		default:
+			// A healthy shop serves a trickle of 5xx - a dependency hiccup, a
+			// timeout - and that trickle has to sit inside the availability
+			// budget, or the SLO is already exhausted before anything happens.
+			// 0.02 % against a 99.9 % target leaves the budget visibly draining
+			// instead of pinned at zero.
 			switch r := e.rng.Float(append(key(idx), "status")...); {
-			case r < 0.002:
+			case r < 0.0002:
 				status = "500"
 			case r < 0.05:
 				status = "404"
@@ -339,6 +347,8 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 		if status == "500" {
 			latency *= 1.3
 		}
+
+		e.observeAvailability(at, status)
 
 		seriesKey := route + "|" + status
 		h, ok := ev.httpDur[seriesKey]
@@ -850,25 +860,65 @@ func (e *engine) observeServer(service, route, status string, start, end time.Ti
 	ev.serverCount[key]++
 }
 
-// errorBudget derives the shop's availability SLO from the request counters the
-// engine already accumulates: a burn-rate alert is the one thing an SRE team
-// reacts to before a customer does, and the story says one fires. Without the
-// series the claim in SCENARIO is unanswerable.
-func (e *engine) errorBudget(ts time.Time) (emit.Metric, bool) {
+// Availability SLO. The numbers are the ones the story is built on: 99.9 % over
+// 30 days is 43 minutes of downtime a month, and the shop's outage blows through
+// it in under an hour, which is why the burn-rate alarm is the page that fires.
+const (
+	sloTarget     = 0.999
+	sloWindow     = 30 * 24 * time.Hour // story time
+	sloTargetName = "99.9"
+)
+
+// sloBucket counts the requests of one story minute and how many of them failed.
+type sloBucket struct {
+	total  float64
+	errors float64
+}
+
+// observeAvailability records one served request against the SLO. Buckets are
+// per story minute, which is the resolution the world is integrated at.
+func (e *engine) observeAvailability(at time.Duration, status string) {
+	if e.sloBuckets == nil {
+		e.sloBuckets = map[time.Duration]*sloBucket{}
+	}
+	minute := at.Truncate(time.Minute)
+	b := e.sloBuckets[minute]
+	if b == nil {
+		b = &sloBucket{}
+		e.sloBuckets[minute] = b
+	}
+	b.total++
+	if len(status) == 3 && status[0] == '5' {
+		b.errors++
+	}
+}
+
+// errorBudget is the remaining share of the availability budget over a trailing
+// window. Two things make it a usable signal rather than a constant:
+//
+//   - it is measured over a window, not over "since the capture started". A
+//     30-day objective evaluated cumulatively from the first sample can never
+//     recover and starts wherever history left it;
+//   - the healthy 5xx baseline is an order of magnitude inside the budget, so a
+//     full budget reads as ~1 and only real failure moves it.
+//
+// A window longer than the story simply covers the whole story, which is what a
+// compressed replay can offer: the objective is documented as 30 days and the
+// capture is a few, so the gauge is the budget spent in everything observed.
+func (e *engine) errorBudget(story time.Duration, ts time.Time) (emit.Metric, bool) {
 	var total, errors float64
-	for key, v := range e.cumHTTP {
-		_, status, _ := cut3(key)
-		total += v
-		if len(status) == 3 && status[0] == '5' {
-			errors += v
+	for at, b := range e.sloBuckets {
+		if at <= story && at >= story-sloWindow {
+			total += b.total
+			errors += b.errors
 		}
 	}
-	if total < 100 {
+	if total < 50 {
 		return emit.Metric{}, false
 	}
-	const target = 0.999 // 99.9 % availability: one failed request in a thousand
+	budget := 1 - sloTarget
 	share := errors / total
-	remaining := 1 - share/(1-target)
+	remaining := 1 - share/budget
 	if remaining < 0 {
 		remaining = 0
 	}
@@ -878,8 +928,10 @@ func (e *engine) errorBudget(ts time.Time) (emit.Metric, bool) {
 	return emit.Metric{
 		Service: model.ServiceShopWeb, Name: "slo.error_budget.remaining", Unit: "1",
 		Instrument: model.Gauge, Time: ts, Value: remaining,
-		Attrs: map[string]string{"slo": "shop-availability", "target": "99.9",
-			"window": "30d", "host.name": e.sc.Cast.ShopFQDN},
+		Attrs: map[string]string{
+			"slo": "shop-availability", "slo.target": sloTargetName,
+			"slo.window": "30d", "host.name": e.sc.Cast.ShopFQDN,
+		},
 	}, true
 }
 
@@ -1341,7 +1393,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: e.serverAttrs(model.ServiceShopWeb, route, status),
 		})
 	}
-	if m, ok := e.errorBudget(ts); ok {
+	if m, ok := e.errorBudget(story, ts); ok {
 		out = append(out, m)
 	}
 
