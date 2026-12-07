@@ -51,7 +51,29 @@ budgets:
   max_wall_seconds: 1800            # stop the investigator after 30 minutes
   max_total_tokens: 400000          # hard token ceiling for the run
   max_tool_calls: 120               # stops repeated querying
+  answer_reserve: 0.25              # share of each budget kept for the verdict
+  answer_max_output_tokens: 12000   # the verdict needs more than a working turn
 ```
+
+**The run always gets to answer.** Investigation stops at `1 - answer_reserve` of
+any budget (tokens, tool calls, wall clock, steps) and the rest is spent on the
+final JSON verdict, with tools switched off. Three things make that affordable:
+
+- the reserve is measured, not assumed: the next call has to resend the whole
+  transcript, so the trigger accounts for the size of the last turn;
+- tool results are **shortened for the answer turn only**
+  (`answer_tool_result_chars`), which is where the transcript cost comes from;
+- the verdict gets its own output cap, because a working turn's 4000 truncates
+  the object into something no parser can read.
+
+A run that exhausts a budget mid-query used to end with an empty answer and a
+0/5 on every judge axis. It now ends with `stop_reason: budget_answer` and
+whatever the investigator had established. Set `answer_reserve: 0` for the old
+hard-stop behaviour.
+
+`stop_reason` in `run.json` (and in the report header) is one of `final`,
+`budget_answer` (cut short, answer captured), `budget` (cut short, no answer),
+`max_steps`, `unstructured`, `empty` or `llm_error`.
 
 Environment variables win over the file: `LLM_BASE_URL`, `LLM_API_KEY`,
 `LLM_MODEL` (and the `JUDGE_*` equivalents, plus `EVAL_MAX_*` for the budgets).

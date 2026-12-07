@@ -48,6 +48,19 @@ budgets:
   max_output_tokens: 4000
   # A tool result is truncated at this many characters (and says so).
   max_tool_result_chars: 16000
+  # Share of each budget held back for the final answer: investigation stops at
+  # 1 - answer_reserve and the rest buys the JSON verdict. Without it a run that
+  # exhausts a budget mid-query scores zero on every axis, whatever it learned.
+  answer_reserve: 0.25
+  # Turns allowed to produce that verdict; also the steps reserved by max_steps.
+  max_answer_attempts: 3
+  # Output cap for that verdict. A working turn needs 4000; the whole diagnosis
+  # plus telemetry review does not fit in it and gets truncated unparseable.
+  answer_max_output_tokens: 12000
+  # Tool results are shortened to this many characters for the answer turn only:
+  # the transcript is resent, and the verdict has to be affordable out of the
+  # reserve. The investigator already read the full result.
+  answer_tool_result_chars: 1500
 
 capture:
   variant: leak-to-field

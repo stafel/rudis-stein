@@ -70,6 +70,11 @@ class Budgets:
     max_steps: int = 40
     max_output_tokens: int = 4000
     max_tool_result_chars: int = 12000
+    # Held back from every budget so a truncated run can still be graded.
+    answer_reserve: float = 0.25
+    max_answer_attempts: int = 3
+    answer_max_output_tokens: int = 12000
+    answer_tool_result_chars: int = 1500
 
 
 @dataclass
