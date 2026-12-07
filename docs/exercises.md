@@ -84,6 +84,60 @@ If order confirmations failed, when did that start, what did the mail server
 answer, and why is that answer *not* a bug in the MTA? Which of your dashboards
 would have shown it?
 
+## 12. Define the SLOs, and the page that would have caught this
+
+This is the deliverable of the whole exercise: not a diagnosis, but the
+instrumentation and the alerting that would have made the diagnosis unnecessary.
+
+**A. The SLIs.** For each of the three user journeys, name the indicator, the
+metric pair it is computed from, and the healthy value you measured earlier in
+the story:
+
+| Journey | Indicator | You need |
+|---|---|---|
+| Browsing and checkout | availability | a success ratio over the request counter |
+| Order confirmations | deliverability | accepted vs attempted SMTP transactions |
+| Shared mailboxes | mail delivery | something that says a message reached a mailbox |
+
+**B. The SLOs.** Pick a target for each and justify the number against the data:
+what share of requests failed in the *healthy* hour, and what share during the
+outage? A target that the healthy shop already misses is not a target.
+
+**C. The burn rate.** `slo.error_budget.remaining` and `slo.burn_rate` are already
+exported for shop availability. Check them against the data: what is the budget
+before the outage, what is it after, and at what point would a multi-window
+burn-rate rule have paged you? Then do the same by hand for one of the other two
+journeys.
+
+**D. The alerts.** Create them in Grafana (Alerting → Alert rules → New alert
+rule), on the Prometheus data source. Write at least four, and for each one give
+the expression, the threshold, the `for:` duration, and the noise level you
+measured on the healthy part of the story:
+
+1. one on the mail queue that would have fired on **Saturday**, days before a
+   human noticed;
+2. one on the shop's availability that fires within minutes of the outage;
+3. one on the availability *budget* rather than on an instant error rate;
+4. **one preventive alert** that fires on the *action* that killed the shop,
+   before the shop is down. Name the metric you used and explain why ordinary
+   traffic does not trip it.
+
+**E. The ones that do not work.** Two obvious alert ideas do not survive this
+data: an inode alert, and a burn-rate alert on a journey that has no request
+counter. Say which, and what you would need upstream.
+
+**F. Prove it fires.** Grafana alert rules evaluate at "now". The capture is a
+finished replay, so a rule will only fire while data is still arriving. Two ways
+to prove one works:
+
+- pin the time picker to the incident window and run the rule's expression in
+  **Explore**; it has to show the transition from healthy to firing;
+- or run the simulator live (`make run`, optionally `--phase` to start near the
+  incident) and watch the rule go from `Normal` to `Firing`.
+
+Say which method you used, and why a rule that only fires in Explore is a weaker
+claim.
+
 ---
 
 ## Stretch
@@ -92,7 +146,9 @@ would have shown it?
   much payload the mail host had to move, and how long that takes at the queue
   rate you observed. Does the storage numbers fit?
 - **B.** Write the alert that fires on *queue age* rather than queue size, and
-  argue why it is better. (Hint: you cannot, directly — say what is missing.)
+  argue why it is better. Then find the moment the age jumps by days in a single
+  step and explain why it is not a defect in the metric. (Hint: look at the
+  phases between Saturday and Monday.)
 - **C.** Compare your variant's dashboard with a group that has a different one.
   Which single metric distinguishes them fastest?
 - **D.** Re-run with `--window 90m` (or ask your facilitator to). Which of your

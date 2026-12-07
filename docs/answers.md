@@ -353,12 +353,13 @@ Good answers cluster around:
      /
    sum(rate(smtp_delivery_attempts_total[15m])) > 0.2
    ```
-2. **Queue age / deferred growth** — the earliest symptom.
+2. **Queue age** — the earliest symptom, and the only one that says *how long*.
    ```promql
-   sum(postfix_qmgr_messages_deferred) > 1000 and
-   deriv(sum(postfix_qmgr_messages_deferred)[1h]) > 0
+   max(postfix_qmgr_queue_age_seconds) > 3600
    ```
-   (no queue-age metric exists — that is the missing signal, see stretch B)
+   A count says how much is stuck; the age says for how long, and only the age
+   would have paged on Saturday night rather than Monday morning. Pair it with
+   `postfix_qmgr_messages_deferred > 1000` if you want the size too.
 3. **Spool fullness** — predicts the local-mail outage before it happens.
    ```promql
    postfix_qmgr_spool_used_bytes / 21474836480 > 0.9   # 20 GiB spool, see cast
@@ -373,7 +374,8 @@ Good answers cluster around:
      / sum(rate(http_server_request_count_total[5m])) > 0.05
    ```
 
-Ask for the measured noise level: baseline 5xx is ~0.2 % of requests, so 5 % is a
+Ask for the measured noise level: the healthy 5xx baseline is ~0.02 % of requests
+(it is deliberately an order of magnitude inside the 99.9 % objective), so 5 % is a
 safe threshold; `postfix_qmgr_messages_deferred` is 0 for days, so >1000 has
 essentially no false positives.
 
@@ -399,6 +401,25 @@ Expected answers:
   of that flag.
 
 ---
+
+**If your facilitator enabled the red herrings** (`--nasty redherrings`),
+these are the extra temptations, and each one resolves:
+
+- `db_locks_waiting` spikes to 12 at the destructive command and is back to zero
+  within the minute, while the shop is down for hours afterwards. Transient, so
+  not the cause.
+- `db_client_query_duration{db_operation_name="DELETE"}` stays at ~41 ms: the
+  fastest query in the window is the one that deleted everything. Cross-check
+  against `db_client_rows_affected_total`, which shows 12 400 rows.
+- `node_load1` and `node_memory_available_bytes` move only during the restart's
+  queue rewrite and are back to baseline afterwards. The mail is still broken.
+- `node_network_receive_bytes_total` flattens *after* the spool fills. A cause
+  cannot follow its effect.
+- `shop_cache_hit_ratio` falls with the 5xx rate and returns the instant they
+  stop, because a failed request never reaches the cache.
+
+The test for all five: does the signal move **before** the incident, or with it?
+Only the queue age and the row count do.
 
 ## 11. The shop kept selling — did the customers hear about it?
 
@@ -469,6 +490,86 @@ start much later — the signal follows the spool, not the newsletter.
 **Common wrong turn.** Blaming the MTA for the 452, or reading the relay's error
 ratio as "the shop is down". Check `shop_orders_completed_total` next to it: the
 shop is selling, the mail is not leaving.
+
+---
+
+## 12. SLOs, and the page that would have caught this
+
+**A. The SLIs.** Each is a ratio of two label values of one counter, which is
+why the counters are labelled the way they are:
+
+| Journey | Indicator | Expression |
+|---|---|---|
+| Browsing and checkout | availability | `1 - (5xx rate / all requests)` over `http_server_request_count_total` |
+| Order confirmations | deliverability | `250 / (250+450+550)` over `smtp_delivery_attempts_total` |
+| Shared mailboxes | delivery | rate of `postfix_local_deliveries_total` against `postfix_smtpd_messages_received_total` |
+
+Add a fourth if the group is strong: **relay acceptance**,
+`messaging_client_messages_sent_total{smtp_outcome="accepted"}` over the total for
+that kind. It is the signal that proves the shop's own mail stopped leaving while
+the shop still sold.
+
+**B. The SLOs.** The numbers have to come from the data, not from habit:
+
+| Journey | Healthy | During the outage | Defensible target |
+|---|---|---|---|
+| Shop availability | ~0.02 % 5xx (99.98 %) | ~35 % 5xx in the window, 100 % at the peak | 99.9 % |
+| SMTP acceptance | ~100 % (250 dominates) | ~11 % accepted | 98 % |
+| Local delivery | steady | flat from Saturday | 99 % |
+
+The trap to watch for: a target the healthy shop already misses is not a target.
+The healthy 5xx rate is deliberately an order of magnitude *inside* the 99.9 %
+budget — if you pick 99.99 % the budget is empty before the incident, which is
+exactly what an early version of this dataset did and why it could never fire.
+
+**C. The burn rate.** `slo_burn_rate` is the 5xx share divided by the budget
+(0.001). It sits at ~0 while healthy and runs into the hundreds during the
+outage. A conventional multi-window rule (1 h *and* 5 m windows both above 14.4)
+pages quickly without flapping. Doing the same by hand for SMTP: the healthy ratio
+is ~0, so any threshold above the noise fires immediately at the first 550.
+
+**D. The four alerts.**
+
+1. **Mail queue age** — fires Saturday, days before a human notices:
+   ```promql
+   max(postfix_qmgr_queue_age_seconds) > 3600
+   ```
+2. **Shop availability**, the one that saves six hours:
+   ```promql
+   sum(rate(http_server_request_count_total{http_response_status_code=~"5.."}[5m]))
+     / sum(rate(http_server_request_count_total[5m])) > 0.05
+   ```
+3. **Budget burn** rather than an instant rate, so a slow burn still pages:
+   ```promql
+   slo_burn_rate > 14.4
+   ```
+4. **The preventive one** — the only alert that fires on the *action* rather than
+   the damage:
+   ```promql
+   increase(db_client_rows_affected_total{db_operation_name="DELETE"}[5m]) > 100
+   ```
+   Ordinary housekeeping deletes a row at a time and never approaches the
+   threshold; the destructive statement reports **12 400** rows in one step. This
+   is the alert that would have stopped the outage before it started, and it only
+   exists because the row count is exported — the audit log line alone is not
+   something you can page on.
+
+**E. What does not work.** There is no inode metric
+(`node_filesystem_files_free`), so a "disk full of inodes" alert is unimplementable
+— the spool fills on bytes, not inodes, so nothing is lost here, but say it
+explicitly. And a burn-rate alert on *local delivery* cannot be formed without a
+failure counter for it: `postfix_local_deliveries_total` counts successes only, so
+delivery stopping is a flatline rather than a ratio. Both are upstream gaps, not
+student mistakes.
+
+**F. Proving it fires.** Grafana alert rules evaluate at "now", and the capture is
+a finished replay, so a rule only fires while data is still arriving. Pinning the
+time picker to the incident window and running the expression in Explore shows the
+transition but is the weaker claim: it proves the expression selects the right
+data, not that the rule would have paged. Running the simulator live (`make run`,
+optionally `--phase db-command` to start at the destructive command) and watching
+`Normal → Firing` is the strong claim. Expect the students who only did Explore to
+have thresholds that are off by an order of magnitude — that is the lesson.
 
 ---
 
