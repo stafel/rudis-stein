@@ -463,10 +463,36 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 	// recipient address is here (and only here) - a student who greps for it
 	// finds the disclosure in the default variant.
 	if d := cur.Sends - prev.Sends; d >= 1 {
-		for i := 0; i < int(d) && i < int(400*e.logScale()); i++ {
+		// --volume thins the campaign log storm with a stride over the whole
+		// campaign, not a per-minute cap: a message then either has its "queued
+		// as" line in every window or in none, so a retry line can always name a
+		// message the student is able to find.
+		stride := e.mailLogStride()
+		for i := 0; i < int(d); i++ {
 			seq := int(prev.Sends) + i
 			addr, domain := e.recipient(seq)
 			queueID := e.queueID(at, seq)
+			// One SMTP transaction per recipient, ~4s for a 3.1 MB DATA phase.
+			// The blocked set is the prefix of the campaign the MTA has already
+			// handed to a refusing domain, exactly as many messages as the world
+			// counts, so the histogram and the counters cannot drift apart.
+			blocked := float64(seq) < cur.Recipients[recipBlocked]+cur.Recipients[recipBounced] &&
+				e.res.Axes.MTAFault != scenario.MTAFaultNone
+			outcome := "ok"
+			if blocked {
+				outcome = "blocked"
+			}
+			dur := e.rng.LogNorm(4.1, 0.35, 0.8, 60, "smtp", strconv.Itoa(seq), "dur")
+			ch, ok := ev.campaignDur[outcome]
+			if !ok {
+				ch = emit.NewHistogram(smtpBuckets())
+				ev.campaignDur[outcome] = ch
+			}
+			ch.Observe(dur)
+
+			if seq%stride != 0 {
+				continue
+			}
 			when := e.eventTime(at, worldStep, e.rng, "queue", int64(at/time.Minute), strconv.Itoa(i))
 			ev.logs = append(ev.logs, emit.Log{
 				Service: m, Time: when,
@@ -482,18 +508,6 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 					"host.name", e.sc.Cast.MailHost,
 				),
 			})
-			// One SMTP transaction per recipient, ~4s for a 3.1 MB DATA phase.
-			outcome := "ok"
-			if seq < e.sc.Cast.BlockedRecipients && e.res.Axes.MTAFault != scenario.MTAFaultNone {
-				outcome = "blocked"
-			}
-			dur := e.rng.LogNorm(4.1, 0.35, 0.8, 60, "smtp", strconv.Itoa(seq), "dur")
-			ch, ok := ev.campaignDur[outcome]
-			if !ok {
-				ch = emit.NewHistogram(smtpBuckets())
-				ev.campaignDur[outcome] = ch
-			}
-			ch.Observe(dur)
 
 			// The shop's side of the same transaction: a sampled client span on
 			// the relay. It succeeds, because the MTA answered 250; the 550 that
@@ -509,40 +523,59 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 		// --volume also thins the MTA log storm, otherwise the "small" profile
 		// would still ship a few hundred thousand retry lines.
 		lines := int(math.Min(d, 300*e.logScale()))
-		for i := 0; i < lines; i++ {
-			domain := e.world.DomainName(domainBlockA)
-			if e.rng.Chance(0.4, "mta", "dom", strconv.FormatInt(int64(at/time.Minute), 10), strconv.Itoa(i)) {
-				domain = e.world.DomainName(domainBlockB)
+		outcome := "deferred"
+		sev := "WARN"
+		switch e.res.Axes.MTAFault {
+		case scenario.MTAFaultBounceAfter5xx:
+			outcome = "bounced"
+			sev = "INFO"
+		case scenario.MTAFaultRetryOn550:
+			outcome = "deferred"
+		}
+		// Every attempt belongs to one message, and a message is named by the
+		// recipient it was queued for and by its queue id. The retry-on-550 bug
+		// walks the ladder, so the message being retried now was blocked `delay`
+		// ago; a variant that honours the reply bounces it in the minute it was
+		// blocked. Either way the blocked messages of that minute are a known
+		// sequence range, so the line can name the same message the "queued as"
+		// line named.
+		stride := e.mailLogStride()
+		bounced := e.res.Axes.MTAFault == scenario.MTAFaultBounceAfter5xx
+		sources := []time.Duration{at}
+		outcomeIdx := recipBounced
+		if !bounced {
+			sources = sources[:0]
+			outcomeIdx = recipBlocked
+			for _, delay := range retryLadder {
+				sources = append(sources, at-delay)
 			}
-			outcome := "deferred"
-			sev := "WARN"
-			switch e.res.Axes.MTAFault {
-			case scenario.MTAFaultBounceAfter5xx:
-				outcome = "bounced"
-				sev = "INFO"
-			case scenario.MTAFaultRetryOn550:
-				outcome = "deferred"
+		}
+		emitted := 0
+		for _, src := range sources {
+			if emitted >= lines {
+				break
 			}
-			when := e.eventTime(at, worldStep, e.rng, "550", int64(at/time.Minute), strconv.Itoa(i))
-			attrs := emit.Attrs(
-				"smtp.status", outcome,
-				"remote.domain", domain,
-				"host.name", e.sc.Cast.MailHost,
-			)
-			if outcome != "bounced" {
-				// A bounced message has left the queue; only a retried one is
-				// still in it.
-				attrs = append(attrs, emit.Attr{Key: "queue", Val: "deferred"})
+			first, count := e.world.OutcomeRange(src, outcomeIdx)
+			for k := 0; k < count && emitted < lines; k++ {
+				seq := first + k
+				if seq%stride != 0 {
+					// Thinned out of the log: a retry line may only name a
+					// message whose "queued as" line exists.
+					continue
+				}
+				addr, domain := e.recipient(seq)
+				e.rejectionLine(m, at, e.world.SubmitStory(seq), seq, addr, domain, outcome, sev, emitted, ev)
+				emitted++
 			}
-			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: when, Severity: sev,
-				Body: fmt.Sprintf("smtp[4F2A1B]: to=<kunde@%s>, relay=%s[%s]:25, delay=%s, status=%s (host %s[%s] said: 550 5.7.1 SPAM filter has blocked this source IP (in reply to MAIL FROM command))",
-					domain, domain, mxIP(e.rng, domain), ladderDelay(e.rng, at), outcome, domain, mxIP(e.rng, domain)),
-				Attrs: attrs,
-			})
-			if outcome == "bounced" {
-				e.bounceLines(at, when, i, ev)
-			}
+		}
+		// A clipped timeline can carry 550s whose submission minute is outside the
+		// window. Naming a real message still beats a generic address, so the
+		// remaining lines are attributed to the messages that are still blocked.
+		blocked := int(cur.Recipients[recipBlocked] + cur.Recipients[recipBounced])
+		for k := 0; emitted == 0 && k < lines && k < blocked; k++ {
+			addr, domain := e.recipient(k)
+			e.rejectionLine(m, at, e.world.SubmitStory(k), k, addr, domain, outcome, sev, emitted, ev)
+			emitted++
 		}
 	}
 
@@ -568,13 +601,47 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 // and enqueues it with an empty envelope sender. That DSN is the backscatter the
 // bounce-storm variant is about: it comes back as new inbound mail, and it is
 // why a correct reaction to a 550 still costs a queue.
-func (e *engine) bounceLines(at time.Duration, when time.Time, idx int, ev *tickEvents) {
+// rejectionLine writes one verbatim Postfix retry/bounce line for a named
+// message. The queue id and the recipient are the ones the "queued as" line
+// carried, which is what lets a rejected message be followed back to its own
+// submission - the correlation the exercise asks the student to make.
+func (e *engine) rejectionLine(m string, at, submitted time.Duration, seq int,
+	addr, domain, outcome, sev string, idx int, ev *tickEvents) {
+	queueID := e.queueID(submitted, seq)
+	delay := ladderDelayFor(at - submitted)
+	when := e.eventTime(at, worldStep, e.rng, "550",
+		int64(at/time.Minute), strconv.Itoa(idx))
+	attrs := emit.Attrs(
+		"smtp.status", outcome,
+		"remote.domain", domain,
+		"host.name", e.sc.Cast.MailHost,
+		"email.queue_id", queueID,
+		"mail.recipient.address", addr,
+	)
+	if outcome != "bounced" {
+		// A bounced message has left the queue; only a retried one is still in it.
+		attrs = append(attrs, emit.Attr{Key: "queue", Val: "deferred"})
+	}
+	ev.logs = append(ev.logs, emit.Log{
+		Service: m, Time: when, Severity: sev,
+		Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=%s, status=%s (host %s[%s] said: 550 5.7.1 SPAM filter has blocked this source IP (in reply to MAIL FROM command))",
+			queueID, addr, domain, mxIP(e.rng, domain), delay, outcome, domain, mxIP(e.rng, domain)),
+		Attrs: attrs,
+	})
+	if outcome == "bounced" {
+		e.bounceLines(at, when, queueID, idx, ev)
+	}
+}
+
+func (e *engine) bounceLines(at time.Duration, when time.Time, originalID string, idx int, ev *tickEvents) {
 	m := model.ServiceMail01
 	minute := int64(at / time.Minute)
 	key := func(parts ...string) []string {
 		return append([]string{"bounce", strconv.FormatInt(minute, 10), strconv.Itoa(idx)}, parts...)
 	}
-	original := e.queueID(at, int(minute)*23+idx)
+	// The notification names the message that failed, so the DSN and the
+	// rejection line point at the same queue entry.
+	original := originalID
 	dsn := e.queueID(at, int(minute)*29+idx)
 	// A DSN carries the original headers plus a short report: a few KB, not 3.1 MB.
 	size := 2048 + e.rng.Intn(6144, key("size")...)
@@ -1374,6 +1441,21 @@ func (e *engine) active(at time.Duration) bool {
 // logScale keeps the per-minute caps meaningful when --volume is low.
 func (e *engine) logScale() float64 { return math.Max(0.05, e.volume) }
 
+// mailLogStride is how many campaign messages share one MTA log line. A global
+// stride, rather than a per-minute cap, keeps a message's presence in the log
+// independent of the compression window and of its position in its minute, so a
+// retry line can name a message whose "queued as" line really exists.
+func (e *engine) mailLogStride() int {
+	if e.volume >= 1 {
+		return 1
+	}
+	n := int(math.Round(1 / e.logScale()))
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
 // atMost returns t+d, clamped to the story instant the current tick reached, so
 // a timestamp derived by addition can never overshoot the wall clock.
 func (e *engine) atMost(t time.Time, d time.Duration) time.Time {
@@ -1555,9 +1637,16 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func headerBytes(recipients int) int { return recipients * 34 }
 
-func ladderDelay(r *rng.Source, at time.Duration) time.Duration {
-	ladder := retryLadder
-	return ladder[r.Intn(len(ladder), "ladder", strconv.FormatInt(int64(at/time.Minute), 10))]
+// ladderDelayFor renders the real time a message has been in the queue, the way
+// Postfix prints it: 8h0m0s, 15m0s, 1h30m0s.
+func ladderDelayFor(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Truncate(time.Minute)
+	h := d / time.Hour
+	m := (d % time.Hour) / time.Minute
+	return fmt.Sprintf("%dh%dm0s", h, m)
 }
 
 func mxIP(r *rng.Source, domain string) string {

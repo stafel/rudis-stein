@@ -242,6 +242,37 @@ func (w *World) lastSubmitAt() time.Duration {
 // Facts exposes the story constants.
 func (w *World) Facts() Facts { return w.facts }
 
+// SubmitStory is the story instant at which the campaign message with the given
+// sequence number was handed to the MTA. The queue id of a message is derived
+// from its submission minute, so this is what lets a later retry line name the
+// same queue entry the "queued as" line carried.
+func (w *World) SubmitStory(seq int) time.Duration {
+	for i := 1; i < len(w.samples); i++ {
+		if int(w.samples[i].Sends) > seq {
+			return w.samples[i].Story
+		}
+	}
+	return w.samples[len(w.samples)-1].Story
+}
+
+// OutcomeRange is the sequence-number range of the campaign messages that
+// reached one terminal outcome during the story minute ending at `at`.
+// Newsletters are numbered in submission order, so a range is enough to name the
+// message an event is about - which is what lets a retry line carry the same
+// recipient and queue id as the "queued as" line it belongs to.
+func (w *World) OutcomeRange(at time.Duration, outcome int) (first, count int) {
+	i := int(at / worldStep)
+	if i < 0 || i >= len(w.samples) {
+		return 0, 0
+	}
+	cur := w.samples[i].Recipients[outcome]
+	prev := 0.0
+	if i > 0 {
+		prev = w.samples[i-1].Recipients[outcome]
+	}
+	return int(prev), int(cur - prev)
+}
+
 // Resolution exposes the fault set the world was integrated with.
 func (w *World) Resolution() scenario.Resolution { return w.res }
 
