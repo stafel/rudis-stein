@@ -160,6 +160,23 @@ func Families() []Family {
 			Doc:         "pipeline duration by result",
 		},
 		{
+			// Saturation for every HTTP tier. Without it a slow shop-web is
+			// indistinguishable from a slow dependency: latency says something is
+			// wrong, concurrency says whether the tier is queueing or waiting.
+			Name: "http.server.active_requests", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "{request}", Cardinality: 8,
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
+			Doc:  "requests in flight (Little's law: arrival rate x latency)",
+		},
+		{
+			// The burn rate the story says fires an alert. Derivable from the
+			// budget, but only by dividing two series by hand, which no student
+			// should have to do to answer "is this burning".
+			Name: "slo.burn_rate", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "1", Cardinality: 2,
+			Doc: "error share divided by the budget; 1 is on plan, above 14 pages",
+		},
+		{
 			// The SLO the shop is judged on. A burn-rate alert is the signal an SRE
 			// team reacts to first, and the story says one fires during the outage.
 			// The 99.9 % objective has to sit above the healthy 5xx baseline, or the

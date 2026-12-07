@@ -46,6 +46,8 @@ DOCUMENTED_METRICS = {
     "delivery.build.failures": "SCENARIO §4 (artifact-rescue) promises it",
     "delivery.pipeline.duration": "DESIGN §7",
     "slo.error_budget.remaining": "SCENARIO §4 (outage-noticed: the burn-rate alarm fires)",
+    "slo.burn_rate": "SCENARIO §4 (burn rate alarm fires); the rate itself",
+    "http.server.active_requests": "DESIGN §7 (saturation; latency alone cannot separate queueing from waiting)",
     "newsletter.campaign.duration": "DESIGN §7",
     "messaging.client.messages.sent": "DESIGN §7",
     "ticketing.tickets.created_total": "DESIGN §7 (the human-detection signal)",

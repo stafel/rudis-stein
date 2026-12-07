@@ -944,6 +944,50 @@ func (e *engine) errorBudget(story time.Duration, ts time.Time) (emit.Metric, bo
 	}, true
 }
 
+// activeRequests is Little's law for one tier: arrival rate x time in the system.
+// The per-tier weight is the share of the request path that tier is responsible
+// for, so the numbers are comparable across tiers and none of them is zero.
+func (e *engine) activeRequests(service string, cur Snapshot) float64 {
+	share := map[string]float64{
+		model.ServiceShopWeb: 1.0,
+		model.ServiceShopAPI: 0.9,
+		model.ServiceCatalog: 0.5,
+		model.ServiceCart:    0.4,
+	}[service]
+	if share == 0 {
+		share = 1
+	}
+	rps := e.sc.Volume.BaselineRPS * e.volume * cur.ShopLoad * share
+	if !cur.ShopUp {
+		// The API is not answering, so a request does not take 3.5x as long - it
+		// sits until the client's timeout expires. That is the saturation the
+		// outage really produces, and why the pool queue and this gauge move
+		// together while throughput collapses.
+		return rps * 30
+	}
+	// 85 ms is the healthy baseline latency the request generator uses. Kept
+	// fractional on purpose: at this shop's traffic the mean concurrency is below
+	// one, and the ratio between healthy and saturated is what matters.
+	return rps * 0.085 * cur.ShopLatency
+}
+
+// burnRate is the error share divided by the budget: how many times faster than
+// sustainable the objective is being spent. One is exactly on plan; the alarm in
+// the story fires somewhere in the tens.
+func (e *engine) burnRate(story time.Duration) (float64, bool) {
+	var total, errors float64
+	for at, b := range e.sloBuckets {
+		if at <= story && at >= story-sloWindow {
+			total += b.total
+			errors += b.errors
+		}
+	}
+	if total < 50 {
+		return 0, false
+	}
+	return (errors / total) / (1 - sloTarget), true
+}
+
 // serverAttrs is the dimension set of every server-side HTTP family, so the
 // count and the duration of a service can always be joined.
 func (e *engine) serverAttrs(service, route, status string) map[string]string {
@@ -1405,11 +1449,35 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	if m, ok := e.errorBudget(story, ts); ok {
 		out = append(out, m)
 	}
+	if rate, ok := e.burnRate(story); ok {
+		out = append(out, emit.Metric{
+			Service: model.ServiceShopWeb, Name: "slo.burn_rate", Unit: "1",
+			Instrument: model.Gauge, Time: ts, Value: rate,
+			Attrs: map[string]string{
+				"slo": "shop-availability", "slo.target": sloTargetName,
+				"slo.window": "30d", "host.name": e.sc.Cast.ShopFQDN,
+			},
+		})
+	}
 
 	// Client latency is keyed internally by upstream *and* status, so both have
 	// to reach the wire: emitting only the address collapsed three distinct
 	// series into one label set and produced several points per timestamp, which
 	// no Prometheus would accept and which hid the 5xx dimension of the latency.
+	// Saturation for every HTTP tier, from Little's law: the requests in flight are
+	// the arrival rate times the time each one takes. Latency alone cannot say
+	// whether a tier is queueing behind its own work or waiting on a dependency;
+	// this can, and it goes up while throughput goes down.
+	for _, service := range []string{model.ServiceShopWeb, model.ServiceShopAPI,
+		model.ServiceCatalog, model.ServiceCart} {
+		out = append(out, emit.Metric{
+			Service: service, Name: "http.server.active_requests", Unit: "{request}",
+			Instrument: model.Gauge, Time: ts,
+			Value: e.activeRequests(service, cur),
+			Attrs: map[string]string{"server.address": e.serverAddress(service)},
+		})
+	}
+
 	// The same pair, exported by every tier that handles the request: shop-api and
 	// the services it calls. Identical label sets, so the two can be joined.
 	for _, key := range sortedKeys(ev.serverDur) {
@@ -1809,6 +1877,12 @@ func wholeCounts(in []emit.Metric) []emit.Metric {
 			continue
 		}
 		if !strings.HasPrefix(m.Unit, "{") {
+			continue
+		}
+		// Concurrency is a mean, not a stock: Little's law gives "0.3 requests in
+		// flight" for a shop doing 3.2 rps at 85 ms, and rounding that to zero
+		// would erase the signal it exists to carry.
+		if m.Name == "http.server.active_requests" {
 			continue
 		}
 		m.Value = math.Floor(m.Value)
