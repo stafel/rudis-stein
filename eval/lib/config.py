@@ -48,7 +48,7 @@ class JudgeSettings:
     # keeps the answer bounded; the timeout is generous because a reasoning model
     # reading a whole investigation is slow, and losing the verdict costs the
     # classification of every finding in the run.
-    max_output_tokens: int = 8000
+    max_output_tokens: int = 24000
     timeout_s: float = 900.0
     supports_tools: str | bool = "auto"
     tools: bool = False

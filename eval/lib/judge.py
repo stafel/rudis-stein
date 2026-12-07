@@ -119,40 +119,36 @@ def run(*, client: ChatClient, brief: str, investigator: dict, checks: list,
     result = JudgeResult()
     messages = build_messages(brief=brief, investigator=investigator, checks=checks,
                               known=known, capture_meta=capture_meta)
-    try:
-        reply = client.chat(messages, tools=None,
-                            response_format={"type": "json_object"} if expect_json else None)
-    except LLMError as exc:
-        # A slow verdict must not cost a whole investigation. The first attempt
-        # carries the investigator's full answer; if it times out, the retry
-        # sends an excerpt and asks for a shorter object. A judge that returns
-        # nothing leaves every finding unclassified, which is the expensive
-        # failure - the run still had to pay for the investigation.
-        result.errors.append(str(exc))
+
+    def attempt(msgs: list[dict]) -> dict | None:
+        try:
+            reply = client.chat(msgs, tools=None,
+                                response_format={"type": "json_object"} if expect_json else None)
+        except LLMError as exc:
+            result.errors.append(str(exc))
+            return None
+        result.raw = reply.content
+        return extract_json(reply.content)
+
+    payload = attempt(messages)
+
+    # A verdict that times out or gets truncated leaves every finding
+    # unclassified, and the investigation is already paid for by then. The retry
+    # sends an excerpt instead of the whole answer and asks for a compact object:
+    # a smaller answer to a smaller question is worth more than no verdict.
+    if payload is None:
+        if result.errors:
+            result.errors.append(f"retrying with an excerpt ({len(messages[1]['content'])} chars)")
         trimmed = build_messages(brief=brief, investigator=_excerpt(investigator),
                                  checks=checks, known=known, capture_meta=capture_meta)
         trimmed.append({"role": "user",
-                        "content": "Answer with a compact version of the verdict: at most eight "
-                                   "findings, one sentence each."})
-        try:
-            reply = client.chat(trimmed, tools=None,
-                                response_format={"type": "json_object"} if expect_json else None)
-        except LLMError as again:
-            result.errors.append(f"retry: {again}")
-            return result
-    result.raw = reply.content
-    payload = extract_json(reply.content)
-    if payload is None:
-        # One retry with an explicit instruction; some endpoints drop JSON mode.
-        try:
-            reply = client.chat(messages + [
-                {"role": "user", "content": "Reply with the JSON verdict object only."}],
-                response_format={"type": "json_object"})
-        except LLMError as exc:
-            result.errors.append(str(exc))
-            return result
-        result.raw = reply.content
-        payload = extract_json(reply.content)
+                        "content": "Reply with one compact JSON object and nothing else: at most "
+                                   "eight finding_verdicts, one sentence per reason."})
+        payload = attempt(trimmed)
+        if payload is None and result.raw:
+            # Keep a tail of what came back: a cap that truncates the object is
+            # invisible from the payload alone.
+            result.errors.append("raw tail: " + result.raw[-400:].replace("\n", " "))
     if payload is None:
         result.errors.append("judge did not return a JSON object")
         payload = {}
