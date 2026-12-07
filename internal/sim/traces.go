@@ -128,6 +128,7 @@ func (e *engine) testSendTrace(at time.Duration, ts time.Time, ev *tickEvents) {
 	ev.spans = append(ev.spans, e.submissionSpan(submission{
 		start:     ts.Add(span / 4),
 		dur:       span / 2,
+		parentEnd: ts.Add(span),
 		traceID:   traceID,
 		parentID:  jobID,
 		spanID:    submitID,
@@ -153,7 +154,7 @@ func (e *engine) submissionTrace(at time.Duration, when time.Time, story time.Du
 		parentID = e.campaign.spanID
 	}
 	spanID := e.rng.Bytes(8, "span", "submit", strconv.Itoa(seq))
-	span := e.submissionSpan(submission{
+	sub := submission{
 		start:     when,
 		dur:       e.storySpan(at, story),
 		traceID:   traceID,
@@ -162,14 +163,11 @@ func (e *engine) submissionTrace(at time.Duration, when time.Time, story time.Du
 		queueID:   queueID,
 		recipient: recipient,
 		sizeBytes: e.sc.Cast.MessageBytes,
-	})
-	if parentID != nil && span.End.After(e.campaign.end) {
-		span.End = e.campaign.end
 	}
-	if span.End.Before(span.Start) {
-		span.End = span.Start
+	if e.campaign != nil {
+		sub.parentEnd = e.campaign.end
 	}
-	ev.spans = append(ev.spans, span)
+	ev.spans = append(ev.spans, e.submissionSpan(sub))
 }
 
 // submissionSpan is the relay's client span for one message handed to the MTA.
@@ -198,7 +196,7 @@ func (e *engine) submissionSpan(sub submission) emit.Span {
 	out := emit.Span{
 		Service: model.ServiceMailRelay, Name: "SMTP submit",
 		TraceID: sub.traceID, SpanID: sub.spanID, ParentSpanID: sub.parentID, Kind: emit.KindClient,
-		Start: sub.start, End: sub.start.Add(sub.dur), Status: emit.StatusOK,
+		Start: sub.start, End: childEnd(sub), Status: emit.StatusOK,
 		Attrs: attrs,
 	}
 	if sub.reject != "" {
@@ -212,10 +210,29 @@ func (e *engine) submissionSpan(sub submission) emit.Span {
 	return out
 }
 
+// childEnd derives a child's end from its parent's bounds. A span may never
+// outlive the request that made it, and the parent's end is already clamped to
+// the tick instant so that nothing is reported from the future, so the clamp has
+// to be the same one: computing the child from the unclamped duration is what
+// let an SMTP submission end after its own caller.
+func childEnd(sub submission) time.Time {
+	end := sub.start.Add(sub.dur)
+	if !sub.parentEnd.IsZero() && end.After(sub.parentEnd) {
+		end = sub.parentEnd
+	}
+	if end.Before(sub.start) {
+		end = sub.start
+	}
+	return end
+}
+
 // submission is everything one hand-over to the MTA needs.
 type submission struct {
-	start     time.Time
-	dur       time.Duration
+	start time.Time
+	dur   time.Duration
+	// parentEnd is the end of the span this one belongs to. The child is clamped
+	// to it, so impossible nesting cannot be constructed by accident.
+	parentEnd time.Time
 	traceID   []byte
 	parentID  []byte
 	spanID    []byte

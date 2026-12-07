@@ -163,10 +163,13 @@ func (e *engine) transactionalTrace(at time.Duration, when time.Time, tx txMail,
 	callerID := e.rng.Bytes(8, "span", "tx", tag, "caller")
 	spanID := e.rng.Bytes(8, "span", "tx", tag, "relay")
 
+	// The caller's end is computed once and shared with the child, so the two
+	// spans cannot disagree about where the request stopped.
+	callerEnd := e.atMost(when, span/8)
 	ev.spans = append(ev.spans, emit.Span{
 		Service: tx.caller, Name: tx.span,
 		TraceID: traceID, SpanID: callerID, Kind: emit.KindServer,
-		Start: when, End: e.atMost(when, span/8), Status: emit.StatusOK,
+		Start: when, End: callerEnd, Status: emit.StatusOK,
 		Attrs: emit.Attrs(
 			"service.version", "v1.3.9",
 			"messaging.email.kind", tx.kind,
@@ -175,6 +178,7 @@ func (e *engine) transactionalTrace(at time.Duration, when time.Time, tx txMail,
 	sub := submission{
 		start:     when,
 		dur:       span / 16,
+		parentEnd: callerEnd,
 		traceID:   traceID,
 		parentID:  callerID,
 		spanID:    spanID,
