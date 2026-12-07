@@ -3,6 +3,7 @@ package sim
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rudisstein/shop-sim/internal/emit"
@@ -81,8 +82,40 @@ func (e *engine) transactionalMail(at time.Duration, ts time.Time, cur, prev Sna
 	// and they are the mail that never stops, whatever the campaign does.
 	n := poisson(0.3*e.logScale(), e.rng, "tx", stamp, "pw")
 	for i := 0; i < n && i < 2; i++ {
+		e.customerLogs(at, ts, ev, "password reset requested", i)
 		e.sendTransactional(at, ts, cur, ev, model.MailPasswordReset)
 	}
+
+	// Logins and registrations: the customer service's own traffic. It is a real
+	// service with its own endpoints, and without a line of its own the only
+	// evidence it exists is that spans have a parent.
+	logins := poisson(2.4*e.logScale(), e.rng, "tx", stamp, "login")
+	for i := 0; i < logins && i < 4; i++ {
+		e.customerLogs(at, ts, ev, "login succeeded", i)
+	}
+}
+
+// customerLogs writes the customer service's own lines: terse, one per request,
+// and never explaining anything about the incident. A service that emits traces
+// and nothing else looks like a phantom in a service list, which is a different
+// lesson than the one the incident is about.
+func (e *engine) customerLogs(at time.Duration, ts time.Time, ev *tickEvents, what string, idx int) {
+	stamp := strconv.FormatInt(int64(at/time.Minute), 10)
+	key := func(parts ...string) []string {
+		return append([]string{"cust", stamp, strconv.Itoa(idx)}, parts...)
+	}
+	user := fmt.Sprintf("kunde.%05d", e.rng.Intn(12000, key("user")...))
+	ms := 3 + e.rng.Intn(60, key("ms")...)
+	ev.logs = append(ev.logs, emit.Log{
+		Service:  model.ServiceCustomer,
+		Time:     e.eventTime(at, worldStep, e.rng, "custlog", int64(at/time.Minute), strconv.Itoa(idx)),
+		Severity: "INFO",
+		Body: fmt.Sprintf("customer: %s user=%s duration=%dms ip=10.%d.%d.%d",
+			what, user, ms, e.rng.Intn(60, key("a")...), e.rng.Intn(250, key("b")...),
+			e.rng.Intn(250, key("c")...)),
+		Attrs: emit.Attrs("customer.action", strings.ReplaceAll(what, " ", "_"),
+			"duration_ms", ms, "host.name", e.sc.Cast.ShopFQDN),
+	})
 }
 
 // sendTransactional hands one message to the relay: an MTA-side log line, the

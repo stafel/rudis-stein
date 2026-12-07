@@ -77,3 +77,45 @@ func TestServerFamiliesShareTheirLabels(t *testing.T) {
 		}
 	}
 }
+
+// TestNoServiceIsAPhantom covers the gap that made the service list confusing:
+// `customer` appeared with traces and nothing else, so the only evidence it
+// existed was that spans had a parent. A service that is in the cast has to be
+// visible in at least one signal, and the ones the prose names should be
+// visible in two - metrics alone leave nothing to read, logs alone leave nothing
+// to alert on.
+func TestNoServiceIsAPhantom(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	metrics := map[string]bool{}
+	logs := map[string]bool{}
+	spans := map[string]bool{}
+	for _, m := range rec.metrics {
+		metrics[m.Service] = true
+	}
+	for _, l := range rec.logs {
+		logs[l.Service] = true
+	}
+	for _, s := range rec.spans {
+		spans[s.Service] = true
+	}
+
+	for _, svc := range model.Services() {
+		n := 0
+		for _, ok := range []bool{metrics[svc], logs[svc], spans[svc]} {
+			if ok {
+				n++
+			}
+		}
+		if n == 0 {
+			t.Fatalf("%s emits nothing at all", svc)
+		}
+	}
+	// The customer service is a real endpoint, not only a span parent.
+	if !logs[model.ServiceCustomer] {
+		t.Fatal("customer emits no logs: it is a phantom in the service list")
+	}
+	if !logs[model.ServiceCheckout] {
+		t.Fatal("checkout emits no logs")
+	}
+}

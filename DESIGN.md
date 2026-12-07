@@ -346,6 +346,8 @@ Log text is written as the system would write it, not as the postmortem would:
 |---|---|---|
 | `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries (or, when the 550 is honoured, `status=bounced` plus one `postfix/bounce` DSN per message), the `452` rejects once the spool is full, and `ENOSPC` — all in the same terse vendor style | why the queue is stuck |
 | `ticketing` | `New ticket #8123 created: <subject>`, assignments and closes, one subject per customer complaint | that the subject is a symptom of something |
+| `customer` | `customer: login succeeded user=… duration=…ms`, `customer: password reset requested …` | anything about the mail it triggers |
+| `cart`, `catalog` | no application log — metrics and traces only (the instrumentation exists, the logging does not) | — |
 | `checkout` | an hourly `Stundenbericht` (orders, revenue, abandoned carts) and an `order-sync` line comparing its sequence with the ERP | that data was lost |
 | `mail-relay` | `send order_confirmation to <…> failed: 452 4.3.1 Insufficient system storage (will retry)` and nothing on success | that the spool is the reason, or that the MTA is at fault |
 | `delivery` | pipeline stages with real tooling output (`[job:build]`, `[job:deploy]`, `MANIFEST_UNKNOWN`, `exit status 128`) | that the artifact is gone, or that rollback is impossible |
