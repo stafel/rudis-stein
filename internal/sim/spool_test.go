@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"math"
 	"testing"
 
 	"github.com/rudisstein/shop-sim/internal/emit"
@@ -95,5 +96,39 @@ func TestQueueBytesPriceTheQueue(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatal("no sample with a populated queue")
+	}
+}
+
+// TestRestartDipIsNotARoundFraction is about how the relief *reads*. The dip is
+// the false hope: the filesystem reports room while every message is still
+// queued. A value that lands on a round fraction of the disk (0.6 x capacity,
+// to the byte) looks like a clamp or an overflow rather than a measurement, and
+// a reader is right to distrust a capacity number that moves in round steps.
+func TestRestartDipIsNotARoundFraction(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
+	if len(spool) < 10 {
+		t.Fatal("no spool series")
+	}
+	dipped := false
+	for i := 1; i < len(spool); i++ {
+		if spool[i].Value >= spool[i-1].Value {
+			continue
+		}
+		dipped = true
+		share := spool[i].Value / float64(spoolMaxBytes)
+		// A round tenth of the disk is what a hand-written fraction looks like.
+		if math.Abs(share*10-math.Round(share*10)) < 1e-9 {
+			t.Fatalf("the relief lands on %.3f of the disk (%.0f bytes): a round fraction reads "+
+				"like a clamp", share, spool[i].Value)
+		}
+		if share < 0.3 || share > 0.8 {
+			t.Fatalf("the relief leaves the disk at %.0f%%, which no longer reads as a dip",
+				share*100)
+		}
+	}
+	if !dipped {
+		t.Fatal("the restart produced no relief at all")
 	}
 }

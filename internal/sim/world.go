@@ -523,13 +523,24 @@ func (w *World) integrate() {
 			spoolFull = false
 		}
 		if graceRestart(story, w.restartAt, w.res.Axes.Recovery) {
-			// The false hope. A restart makes Postfix rewrite the queue, so the
-			// filesystem reports room for a few minutes - while every message is
-			// still there, which is why messages_deferred never drops. Without
-			// this the spool would stay pinned at 100 % and the restart would be
-			// invisible in node_filesystem_avail_bytes and in the smtpd log.
-			if compacted := int64(0.6 * float64(f.SpoolMax)); spoolUsed > compacted {
-				spoolUsed = compacted
+			// The false hope. While a message waits for its next attempt the MTA
+			// keeps the attempt copy alongside the queue file, and the rewrite
+			// collapses every one of those back to a single file - so the
+			// filesystem reports room again while every message is still queued,
+			// which is why messages_deferred never drops. Without this the spool
+			// would stay pinned at 100 % and the restart would be invisible in
+			// node_filesystem_avail_bytes and in the smtpd log.
+			//
+			// The amount is derived from the queue, not from the disk: a value that
+			// lands on a round fraction of the spool size reads as a clamp rather
+			// than a measurement, and a reader is right to distrust it.
+			// The relief follows the number of stuck messages, which is what leaves
+			// the copies behind - not the size of the disk, which would put the dip
+			// on the same round boundary every run.
+			if freed := int64(blockedQueued) * f.MessageBytes / attemptCopyDivisor; freed > 0 {
+				if compacted := spoolUsed - freed; compacted > 0 && compacted < spoolUsed {
+					spoolUsed = compacted
+				}
 			}
 			spoolFull = false
 		}
@@ -714,6 +725,13 @@ func (w *World) mailIsNoticed(story time.Duration) bool {
 	}
 	return true
 }
+
+// attemptCopyDivisor sizes the attempt copies a stuck message leaves behind: a
+// failed delivery keeps a partial body and its envelope while it waits for the
+// next attempt, and the rewrite reclaims them. Measured against the queued
+// messages rather than the disk, so the relief does not land on a round fraction
+// of the spool size - a value that does reads as a clamp, not a measurement.
+const attemptCopyDivisor = 3
 
 // restartRelief is how long the restart's rewrite keeps the disk looking healthy.
 //
