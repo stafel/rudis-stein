@@ -12,7 +12,6 @@ package otlp
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"strings"
@@ -76,12 +75,26 @@ type Config struct {
 	// sending them. A capture needs no collector, no network and no stack, and
 	// holds exactly the messages a backend would have received.
 	CaptureDir string
+	// VersionAt resolves the running version of a service at an instant. It is
+	// how a deploy becomes visible to a metric query: the resource carries
+	// service.version, so every series of that service changes its version at the
+	// same scrape instead of the fact being buried in a span attribute. Nil means
+	// a single fixed version for the whole run.
+	VersionAt func(service string, at time.Time) string
 }
+
+// sdkVersion is what telemetry.sdk.version reports. A plausible recent OTel Go
+// release: the attribute exists to look like a real SDK, and an implausible
+// version is as much of a tell as a missing attribute.
+const sdkVersion = "1.31.0"
 
 // Client implements emit.Sink over OTLP.
 type Client struct {
-	ep        Endpoint
-	cfg       Config
+	ep   Endpoint
+	cfg  Config
+	base []*commonpb.KeyValue
+	// resources is keyed service + "\x00" + version, so a deploy produces a new
+	// resource instead of mutating the old one.
 	resources map[string]*resourcepb.Resource
 
 	mu           sync.Mutex
@@ -109,7 +122,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		c := &Client{cfg: cfg, resources: buildResources(cfg), active: ex}
+		c := &Client{cfg: cfg, base: resourceBase(cfg), active: ex}
 		return c, nil
 	}
 
@@ -118,7 +131,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 
-	c := &Client{ep: ep, cfg: cfg, resources: buildResources(cfg)}
+	c := &Client{ep: ep, cfg: cfg, base: resourceBase(cfg)}
 
 	protocol := cfg.Protocol
 	if protocol == ProtocolAuto && ep.Path != "" {
@@ -173,7 +186,7 @@ func (c *Client) Metrics(ctx context.Context, batch []emit.Metric) error {
 func (c *Client) Logs(ctx context.Context, batch []emit.Log) error {
 	for len(batch) > 0 {
 		n := min(len(batch), maxLogsPerRequest)
-		req := buildLogs(c.resources, batch[:n])
+		req := c.buildLogs(batch[:n])
 		if err := c.do(ctx, func(ex exporter) error { return ex.logs(ctx, req) }); err != nil {
 			c.Failed.Add(1)
 			return c.classify("logs", err)
@@ -188,7 +201,7 @@ func (c *Client) Logs(ctx context.Context, batch []emit.Log) error {
 func (c *Client) Spans(ctx context.Context, batch []emit.Span) error {
 	for len(batch) > 0 {
 		n := min(len(batch), maxSpansPerRequest)
-		req := buildSpans(c.resources, batch[:n])
+		req := c.buildSpans(batch[:n])
 		if err := c.do(ctx, func(ex exporter) error { return ex.traces(ctx, req) }); err != nil {
 			c.Failed.Add(1)
 			return c.classify("traces", err)
@@ -275,12 +288,7 @@ func (c *Client) notify(format string, args ...any) {
 	}
 }
 
-// buildResources attaches the identity attributes to every service so that a
-// student can tell synthetic data from anything else in the cluster.
-//
-// Only the identity of the run is attached. The simulator's own build stamp
-// used to be here as well; it answers nothing about the incident and is exactly
-// the kind of hint that shortcuts the analysis, so it is not emitted.
+// Identity attributes.
 //
 // service.instance.id matters more than it looks: the collector's Prometheus
 // exporter maps it onto the `instance` label and *owns* that label, so a
@@ -288,12 +296,30 @@ func (c *Client) notify(format string, args ...any) {
 // mail server's node_exporter-style series (node_filesystem_avail_bytes,
 // node_cpu_seconds_total, process_open_fds) would be indistinguishable from the
 // lab cluster's own node_exporter inside a sum() or a Grafana panel.
-func buildResources(cfg Config) map[string]*resourcepb.Resource {
+//
+// service.version belongs here rather than on each span for the same reason the
+// instance id does: a deploy is a fact about the process, not about one request,
+// and a version that only exists as a span attribute cannot be joined to a
+// metric change. The simulator's own build stamp is deliberately absent - it
+// answers nothing about the incident and is exactly the kind of hint that
+// shortcuts the analysis.
+
+// resourceBase is the run-wide part of every resource: the deployment identity,
+// the SDK that produced the telemetry, and - only in a classroom run - the
+// shop_sim.* block that says the data is synthetic.
+func resourceBase(cfg Config) []*commonpb.KeyValue {
 	env := cfg.Environment
 	if env == "" {
 		env = "otel-lab"
 	}
-	base := []*commonpb.KeyValue{kv("deployment.environment.name", env)}
+	base := []*commonpb.KeyValue{
+		kv("deployment.environment.name", env),
+		// The SDK identity every OTel-instrumented service reports. Without it the
+		// data claims to come from nowhere, which is the cheapest possible tell.
+		kv("telemetry.sdk.name", "opentelemetry"),
+		kv("telemetry.sdk.language", "go"),
+		kv("telemetry.sdk.version", sdkVersion),
+	}
 	if cfg.SimTags {
 		// The identity block is what tells a classroom that the data is
 		// synthetic. It also names the variant, which is why an evaluation run
@@ -305,31 +331,78 @@ func buildResources(cfg Config) map[string]*resourcepb.Resource {
 			kv("shop_sim.seed", int64(cfg.Seed)),
 		)
 	}
+	return base
+}
 
-	resources := make(map[string]*resourcepb.Resource, len(model.Services()))
-	for _, svc := range model.Services() {
-		attrs := append(append([]*commonpb.KeyValue{}, base...),
-			kv("service.name", svc),
-			kv("service.instance.id", instanceID(cfg.Seed, svc)),
-		)
-		resources[svc] = &resourcepb.Resource{Attributes: attrs}
+// assembleResource completes the run-wide attributes with the identity of one
+// service at one version.
+func assembleResource(base []*commonpb.KeyValue, service, version string) *resourcepb.Resource {
+	attrs := append([]*commonpb.KeyValue{}, base...)
+	attrs = append(attrs,
+		kv("service.name", service),
+		kv("service.version", version),
+		kv("service.instance.id", instanceIDFor(service, version)),
+	)
+	return &resourcepb.Resource{Attributes: attrs}
+}
+
+// resourceFor returns the resource for a service at an instant, building it on
+// first use. A version change therefore produces a new resource rather than
+// rewriting the old one: a pod that was replaced is a different instance.
+func (c *Client) resourceFor(service string, at time.Time) *resourcepb.Resource {
+	version := c.versionOf(service, at)
+	key := service + "\x00" + version
+	if r, ok := c.resourceCache(key); ok {
+		return r
 	}
-	return resources
+	r := assembleResource(c.base, service, version)
+	c.mu.Lock()
+	if c.resources == nil {
+		c.resources = map[string]*resourcepb.Resource{}
+	}
+	c.resources[key] = r
+	c.mu.Unlock()
+	return r
+}
+
+func (c *Client) resourceCache(key string) (*resourcepb.Resource, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, ok := c.resources[key]
+	return r, ok
+}
+
+// versionOf resolves a service's version, falling back to the initial build.
+func (c *Client) versionOf(service string, at time.Time) string {
+	if c.cfg.VersionAt != nil && !at.IsZero() {
+		if v := c.cfg.VersionAt(service, at); v != "" {
+			return v
+		}
+	}
+	if r, ok := c.resourceCache(service); ok {
+		for _, a := range r.Attributes {
+			if a.Key == "service.version" {
+				return a.Value.GetStringValue()
+			}
+		}
+	}
+	return "unknown"
 }
 
 // instanceID is a stable per-service instance identifier: the mail server is a
 // host, everything else is a pod, so the id looks like the pod name a
 // Kubernetes deployment produces. Deriving it from the seed keeps a run
 // reproducible.
-func instanceID(seed uint64, service string) string {
+func instanceIDFor(service, version string) string {
 	if service == model.ServiceMail01 {
 		return "mail01.rudisauto.ch"
 	}
+	// A version change is a new pod, and a pod has a new id: keeping the id
+	// across a deploy would claim the same process changed its own binary.
 	h := fnv.New32a()
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], seed)
-	_, _ = h.Write(b[:])
 	_, _ = h.Write([]byte(service))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(version))
 	return fmt.Sprintf("%s-%x", service, h.Sum32())
 }
 
@@ -363,20 +436,27 @@ func (c *Client) buildMetrics(batch []emit.Metric) *colmetricpb.ExportMetricsSer
 	c.histMu.Lock()
 	defer c.histMu.Unlock()
 
-	grouped := map[string]map[string]*metricspb.Metric{} // service -> series key -> metric
+	// Grouped by resource *and* instrumentation scope, because one service
+	// reports through several libraries: its HTTP middleware, its database
+	// driver and its own business instruments are different scopes on the same
+	// resource, which is exactly what an OTel SDK produces.
+	grouped := map[string]map[string]*metricspb.Metric{} // service|scope -> series key -> metric
 	order := map[string][]string{}
+	scopes := map[string]*commonpb.InstrumentationScope{}
 	for _, m := range batch {
-		bySeries, ok := grouped[m.Service]
+		sk := m.Service + "\x00" + scopeForMetric(m.Name)
+		bySeries, ok := grouped[sk]
 		if !ok {
 			bySeries = map[string]*metricspb.Metric{}
-			grouped[m.Service] = bySeries
+			grouped[sk] = bySeries
+			scopes[sk] = scope(scopeForMetric(m.Name))
 		}
 		key := m.Name + "\x00" + m.Unit + "\x00" + string(m.Instrument) + "\x00" + attrKey(m.Attrs)
 		mt, ok := bySeries[key]
 		if !ok {
 			mt = newProtoMetric(m)
 			bySeries[key] = mt
-			order[m.Service] = append(order[m.Service], key)
+			order[sk] = append(order[sk], key)
 		}
 		point := c.dataPoint(m)
 		if point == nil {
@@ -393,22 +473,43 @@ func (c *Client) buildMetrics(batch []emit.Metric) *colmetricpb.ExportMetricsSer
 	}
 
 	req := &colmetricpb.ExportMetricsServiceRequest{}
-	services := make([]string, 0, len(grouped))
-	for svc := range grouped {
-		services = append(services, svc)
+	keys := make([]string, 0, len(grouped))
+	for sk := range grouped {
+		keys = append(keys, sk)
 	}
-	sortStrings(services)
-	for _, svc := range services {
-		sm := &metricspb.ScopeMetrics{Scope: scope("shop-sim")}
-		for _, key := range order[svc] {
-			sm.Metrics = append(sm.Metrics, grouped[svc][key])
+	sortStrings(keys)
+	at := batchInstant(len(batch), func(i int) time.Time { return batch[i].Time })
+	for _, sk := range keys {
+		svc, scopeName, _ := cutKey(sk)
+		sm := &metricspb.ScopeMetrics{Scope: scope(scopeName)}
+		for _, key := range order[sk] {
+			sm.Metrics = append(sm.Metrics, grouped[sk][key])
 		}
 		req.ResourceMetrics = append(req.ResourceMetrics, &metricspb.ResourceMetrics{
-			Resource:     resourceOf(c.resources, svc),
+			Resource:     c.resourceFor(svc, at),
 			ScopeMetrics: []*metricspb.ScopeMetrics{sm},
 		})
 	}
 	return req
+}
+
+// cutKey splits a "service\x00scope" grouping key.
+func cutKey(k string) (service, scopeName string, ok bool) {
+	for i := 0; i < len(k); i++ {
+		if k[i] == 0 {
+			return k[:i], k[i+1:], true
+		}
+	}
+	return k, "", false
+}
+
+// batchInstant is the instant a batch belongs to: the first record's timestamp,
+// or the zero time for an empty batch.
+func batchInstant(n int, at func(int) time.Time) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return at(0)
 }
 
 func newProtoMetric(m emit.Metric) *metricspb.Metric {
@@ -509,7 +610,7 @@ func sameBounds(a, b []float64) bool {
 	return true
 }
 
-func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *collogspb.ExportLogsServiceRequest {
+func (c *Client) buildLogs(batch []emit.Log) *collogspb.ExportLogsServiceRequest {
 	grouped := map[string][]*logspb.LogRecord{}
 	for _, l := range batch {
 		rec := &logspb.LogRecord{
@@ -525,6 +626,7 @@ func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *col
 	}
 
 	req := &collogspb.ExportLogsServiceRequest{}
+	at := batchInstant(len(batch), func(i int) time.Time { return batch[i].Time })
 	services := make([]string, 0, len(grouped))
 	for svc := range grouped {
 		services = append(services, svc)
@@ -532,9 +634,9 @@ func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *col
 	sortStrings(services)
 	for _, svc := range services {
 		req.ResourceLogs = append(req.ResourceLogs, &logspb.ResourceLogs{
-			Resource: resourceOf(resources, svc),
+			Resource: c.resourceFor(svc, at),
 			ScopeLogs: []*logspb.ScopeLogs{{
-				Scope:      scope("shop-sim"),
+				Scope:      scope(scopeForLogs(svc)),
 				LogRecords: grouped[svc],
 			}},
 		})
@@ -542,7 +644,7 @@ func buildLogs(resources map[string]*resourcepb.Resource, batch []emit.Log) *col
 	return req
 }
 
-func buildSpans(resources map[string]*resourcepb.Resource, batch []emit.Span) *coltracerb.ExportTraceServiceRequest {
+func (c *Client) buildSpans(batch []emit.Span) *coltracerb.ExportTraceServiceRequest {
 	grouped := map[string][]*tracepb.Span{}
 	for _, s := range batch {
 		grouped[s.Service] = append(grouped[s.Service], &tracepb.Span{
@@ -559,6 +661,7 @@ func buildSpans(resources map[string]*resourcepb.Resource, batch []emit.Span) *c
 	}
 
 	req := &coltracerb.ExportTraceServiceRequest{}
+	at := batchInstant(len(batch), func(i int) time.Time { return batch[i].Start })
 	services := make([]string, 0, len(grouped))
 	for svc := range grouped {
 		services = append(services, svc)
@@ -566,9 +669,9 @@ func buildSpans(resources map[string]*resourcepb.Resource, batch []emit.Span) *c
 	sortStrings(services)
 	for _, svc := range services {
 		req.ResourceSpans = append(req.ResourceSpans, &tracepb.ResourceSpans{
-			Resource: resourceOf(resources, svc),
+			Resource: c.resourceFor(svc, at),
 			ScopeSpans: []*tracepb.ScopeSpans{{
-				Scope: scope("shop-sim"),
+				Scope: scope(scopeForTraces(svc)),
 				Spans: grouped[svc],
 			}},
 		})
@@ -658,6 +761,81 @@ func severityNumber(text string) logspb.SeverityNumber {
 
 func scope(name string) *commonpb.InstrumentationScope {
 	return &commonpb.InstrumentationScope{Name: name}
+}
+
+// Instrumentation scopes.
+//
+// A single "shop-sim" scope on every signal is the cheapest tell in a dataset:
+// an OTel SDK names the library that created the instrument, and that name is
+// the answer to "which middleware measured this?". The scopes below are what the
+// stack the resource claims to be would actually produce - one per library, not
+// one per service, because a service reports through several of them.
+const (
+	scopeOTelHTTP   = "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	scopeOTelSQL    = "github.com/XSAM/otelsql"
+	scopePostfix    = "github.com/rudisstein/postfix_exporter"
+	scopeNodeExport = "github.com/prometheus/node_exporter"
+	scopeSlog       = "log/slog"
+	scopeOTelTracer = "go.opentelemetry.io/otel/sdk/trace"
+	scopeCI         = "gitlab.com/gitlab-org/ci-exporter"
+	scopeHelpdesk   = "github.com/rudisstein/helpdesk-bridge"
+)
+
+// scopeForMetric names the library that would have created an instrument of this
+// family. The prefix is the giveaway: everything the shop hands to OTel uses the
+// semconv libraries, and everything the mail server reports comes from an
+// exporter that speaks Prometheus names.
+func scopeForMetric(name string) string {
+	switch {
+	case strings.HasPrefix(name, "http.server."), strings.HasPrefix(name, "http.client."):
+		return scopeOTelHTTP
+	case strings.HasPrefix(name, "db."):
+		return scopeOTelSQL
+	case strings.HasPrefix(name, "node_"), strings.HasPrefix(name, "process_"),
+		strings.HasPrefix(name, "postfix."), strings.HasPrefix(name, "dovecot."),
+		strings.HasPrefix(name, "smtp."):
+		return scopePostfix
+	case strings.HasPrefix(name, "messaging."):
+		return "github.com/rudisstein/mail-relay/internal/smtp"
+	case strings.HasPrefix(name, "newsletter."):
+		return "github.com/rudisstein/newsletter-worker/internal/batch"
+	case strings.HasPrefix(name, "delivery."):
+		return scopeCI
+	case strings.HasPrefix(name, "ticketing."):
+		return scopeHelpdesk
+	case strings.HasPrefix(name, "slo."):
+		return "github.com/rudisstein/shop-web/internal/slo"
+	default: // shop.* business metrics
+		return "github.com/rudisstein/shop-checkout/internal/orders"
+	}
+}
+
+// scopeForLogs is the logging library. The shop's services log through slog with
+// an OTel bridge; the mail server's lines are read from its own files.
+func scopeForLogs(service string) string {
+	switch service {
+	case model.ServiceMail01, model.ServicePostgres:
+		return "github.com/rudisstein/filelog-receiver"
+	case model.ServiceTicketing:
+		return scopeHelpdesk
+	case model.ServiceDelivery:
+		return scopeCI
+	default:
+		return scopeSlog
+	}
+}
+
+// scopeForTraces is the tracer name: the package that opened the span, which is
+// how a real tracer registry reads.
+func scopeForTraces(service string) string {
+	switch service {
+	case model.ServicePostgres:
+		return scopeOTelSQL
+	case model.ServiceDelivery:
+		return scopeCI
+	default:
+		return "github.com/rudisstein/" + service + "/internal/http"
+	}
 }
 
 func kv(key string, val any) *commonpb.KeyValue {

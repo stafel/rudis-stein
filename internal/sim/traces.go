@@ -115,7 +115,6 @@ func (e *engine) batchJobTrace(at time.Duration, ts time.Time, cur Snapshot, ev 
 			"newsletter.recipients", e.sc.Cast.Subscribers,
 			"newsletter.mode", e.res.Axes.RecipientDisclosure,
 			"messaging.message.body.size", e.sc.Cast.MessageBytes,
-			"service.version", e.sc.Cast.DeployVersion,
 		),
 	})
 }
@@ -136,7 +135,6 @@ func (e *engine) testSendTrace(at time.Duration, ts time.Time, ev *tickEvents) {
 		Attrs: emit.Attrs(
 			"newsletter.recipients", 1,
 			"messaging.message.body.size", e.sc.Cast.MessageBytes,
-			"service.version", e.sc.Cast.DeployVersion,
 		),
 	})
 	ev.spans = append(ev.spans, e.submissionSpan(submission{
@@ -313,7 +311,6 @@ func (e *engine) pipelineTrace(at time.Duration, ts time.Time, id int, ev *tickE
 		Attrs: emit.Attrs(
 			"delivery.pipeline", id,
 			"delivery.version", e.sc.Cast.DeployVersion,
-			"service.version", "2.4.1",
 		),
 	})
 	for i, s := range steps {

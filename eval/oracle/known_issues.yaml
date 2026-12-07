@@ -135,7 +135,7 @@ issues:
     fix_hint: Make open fds grow with the queue and hit a ceiling near the incident peak.
 
   - id: KI-08
-    status: open
+    status: fixed
     title: Resource and scope realism is thin
     category: semconv
     severity: medium

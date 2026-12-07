@@ -310,6 +310,8 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `dovecot.imap.login.attempts`, `imap.login.failures` | latency cliff Monday; failures are a share of attempts, one attempt per mailbox session |
 | Mail inbound | `postfix.smtpd.messages_received_total`, `postfix.local.deliveries_total` | the headline symptom: mail keeps arriving, nothing reaches a mailbox |
 | Host | `node_filesystem_avail_bytes`, `node_cpu`, `process_open_fds` | the disk-full story at the OS level |
+| Resource | `service.name`, `service.version`, `service.instance.id`, `telemetry.sdk.{name,language,version}` | the identity every signal inherits; a version here (not on a span) is what makes a deploy joinable to a metric change, and a release produces a new instance id because it is a new pod |
+| Scope | one per emitting library (`otelhttp`, `otelsql`, `postfix_exporter`, `log/slog`, …) | the scope names the library that created the instrument, so "which middleware measured this" has an answer |
 | Traces | HTTP server span → client span → DB span; `newsletter-worker` batch job span with `mail-relay` SMTP client spans under it; `delivery` pipeline traces (successful deploy, failed rebuild, failed rollback) | one trace carries `newsletter.recipients=12400` and `newsletter.mode`; every submission is `OK` because the MTA answered 250, so the trace proves the messages left and never arrived |
 | Logs | access logs, app errors, MTA logs (`UPPER_SNAKE` Postfix-like, **no trace_id**), helpdesk tickets, CAB mail, CI output, relay send failures | logs explain what metrics only hint at |
 

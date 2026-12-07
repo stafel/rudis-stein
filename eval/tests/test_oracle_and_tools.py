@@ -26,10 +26,16 @@ def test_similarity_matches_reworded_titles():
 
 
 def test_known_issue_matching_links_an_alias():
-    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    # Built here rather than read from the file: which issues are open changes as
+    # they get fixed, and a test of the matcher must not depend on that.
+    known = F.KnownIssues([{
+        "id": "KI-TEST", "status": "open", "title": "Resource realism is thin",
+        "category": "semconv", "severity": "medium",
+        "aliases": ["There is no telemetry.sdk resource attribute"],
+    }])
     match = known.match("There is no telemetry.sdk resource attribute")
     assert match is not None
-    assert match["id"] == "KI-08"
+    assert match["id"] == "KI-TEST"
 
 
 def test_fixed_issues_do_not_suppress_a_regression():

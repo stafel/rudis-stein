@@ -100,6 +100,7 @@ func RunCommand(name string, args []string, out io.Writer) error {
 			Variant:            rt.Resolution.Name(),
 			Seed:               rt.Seed,
 			Notify:             func(msg string) { fmt.Fprintf(out, "  %s\n", msg) },
+			VersionAt:          releaseVersions(clk, rt.Timeline, rt.Scenario),
 		})
 		if err != nil {
 			return err

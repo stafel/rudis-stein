@@ -419,7 +419,6 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 			"http.response.status_code", status,
 			"url.path", route,
 			"server.address", e.sc.Cast.ShopFQDN,
-			"service.version", "v1.3.9",
 		)
 		root := emit.Span{
 			Service: model.ServiceShopWeb, Name: method + " " + route,
@@ -452,7 +451,6 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				Attrs: emit.Attrs(
 					"http.route", route,
 					"error.type", errType,
-					"service.version", "v1.3.9",
 				),
 				TraceID: traceID, SpanID: rootID,
 			})
@@ -471,7 +469,7 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 			TraceID: traceID, SpanID: apiID, ParentSpanID: rootID,
 			Kind: emit.KindServer, Start: apiStart, End: apiEnd,
 			Status: root.Status, StatusMsg: root.StatusMsg,
-			Attrs: emit.Attrs("http.route", route, "service.version", "v1.3.9"),
+			Attrs: emit.Attrs("http.route", route),
 		})
 		// The API tier exports its own golden signals. Without them the outage is
 		// only visible downstream (orders stop) or upstream (shop-web 5xx), and a

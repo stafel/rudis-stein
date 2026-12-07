@@ -290,7 +290,6 @@ func (e *engine) transactionalTrace(at time.Duration, when time.Time, tx txMail,
 		TraceID: traceID, SpanID: callerID, Kind: emit.KindServer,
 		Start: when, End: callerEnd, Status: emit.StatusOK,
 		Attrs: emit.Attrs(
-			"service.version", "v1.3.9",
 			"messaging.email.kind", tx.kind,
 		),
 	})

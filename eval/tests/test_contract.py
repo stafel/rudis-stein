@@ -90,9 +90,11 @@ def test_fixed_issues_no_longer_suppress_findings():
     fixed = {i["id"] for i in raw["issues"] if i.get("status") == "fixed"}
     loaded = {i["id"] for i in known.entries}
     assert fixed & loaded == set(), f"fixed issues still suppress findings: {fixed & loaded}"
-    assert known.entries, "every issue is fixed: the file should still list the open ones"
+    # An empty open list is the goal, not a mistake: it means every known defect
+    # has been closed. What must never happen is a *fixed* entry still matching.
     for entry in known.entries:
         assert entry.get("status", "open") == "open"
+    assert fixed, "no issue is marked fixed, so this test proves nothing"
 
 
 def test_answer_key_mentions_the_numbers_the_oracle_checks():

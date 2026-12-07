@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS metric_points (
     counts      TEXT,
     h_count     INTEGER,
     h_sum       REAL,
+    scope       TEXT,
     resource    TEXT
 );
 CREATE TABLE IF NOT EXISTS metric_labels (
@@ -56,12 +57,16 @@ CREATE TABLE IF NOT EXISTS logs (
     labels   TEXT,
     trace_id TEXT,
     span_id  TEXT,
+    scope    TEXT,
+    resource TEXT,
     t_ns     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS spans (
     id            INTEGER PRIMARY KEY,
     service       TEXT NOT NULL,
     name          TEXT NOT NULL,
+    scope         TEXT,
+    resource      TEXT,
     trace_id      TEXT NOT NULL,
     span_id       TEXT NOT NULL,
     parent_id     TEXT,
@@ -166,8 +171,8 @@ class Warehouse:
             hist = row.get("histogram") or {}
             cur.execute(
                 "INSERT INTO metric_points (service,name,norm_name,unit,mtype,temporality,"
-                "labels,start_ns,t_ns,value,bounds,counts,h_count,h_sum,resource) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "labels,start_ns,t_ns,value,bounds,counts,h_count,h_sum,scope,resource) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     row.get("service", ""), row.get("name", ""), _norm(row.get("name", "")),
                     row.get("unit", ""), row.get("type", "gauge"), row.get("temporality", ""),
@@ -179,6 +184,7 @@ class Warehouse:
                     json.dumps(hist["counts"]) if hist else None,
                     hist.get("count"),
                     hist.get("sum"),
+                    row.get("scope", ""),
                     json.dumps(row.get("resource") or {}, sort_keys=True),
                 ),
             )
@@ -196,11 +202,13 @@ class Warehouse:
         cur.execute("BEGIN")
         for row in _iter_jsonl(capture_dir / "logs.jsonl", "logs"):
             cur.execute(
-                "INSERT INTO logs (service,severity,body,labels,trace_id,span_id,t_ns) "
-                "VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO logs (service,severity,body,labels,trace_id,span_id,scope,resource,t_ns) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     row.get("service", ""), row.get("severity", ""), row.get("body", ""),
                     _labels(row), row.get("trace_id", ""), row.get("span_id", ""),
+                    row.get("scope", ""),
+                    json.dumps(row.get("resource") or {}, sort_keys=True),
                     timeutil.parse_ns(row["time"]),
                 ),
             )
@@ -212,10 +220,12 @@ class Warehouse:
         cur.execute("BEGIN")
         for row in _iter_jsonl(capture_dir / "spans.jsonl", "spans"):
             cur.execute(
-                "INSERT INTO spans (service,name,trace_id,span_id,parent_id,kind,status,"
-                "status_message,start_ns,end_ns,labels) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO spans (service,name,scope,resource,trace_id,span_id,parent_id,kind,status,"
+                "status_message,start_ns,end_ns,labels) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    row.get("service", ""), row.get("name", ""), row.get("trace_id", ""),
+                    row.get("service", ""), row.get("name", ""), row.get("scope", ""),
+                    json.dumps(row.get("resource") or {}, sort_keys=True),
+                    row.get("trace_id", ""),
                     row.get("span_id", ""), row.get("parent_span_id", ""),
                     row.get("span_kind", ""), row.get("status", ""),
                     row.get("status_message", ""),
