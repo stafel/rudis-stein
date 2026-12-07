@@ -44,6 +44,7 @@ DOCUMENTED_METRICS = {
     "slo.error_budget.remaining": "SCENARIO §4 (outage-noticed: the burn-rate alarm fires)",
     "newsletter.campaign.duration": "DESIGN §7",
     "messaging.client.messages.sent": "DESIGN §7",
+    "ticketing.tickets.created_total": "DESIGN §7 (the human-detection signal)",
     "messaging.client.send.duration": "DESIGN §7",
     "postfix.qmgr.messages": "DESIGN §7",
     "postfix.qmgr.messages_deferred": "DESIGN §7",

@@ -714,6 +714,40 @@ class Oracle:
         c.status = "pass" if rising else "warn"
         c.detail = "" if rising else "the queue age never exceeds an hour"
 
+    def check_ticket_rate_is_observable(self, c: Check) -> None:
+        """The helpdesk has a rate, so the detection gap is a number"""
+        c.category, c.severity = "missing_data", "medium"
+        series = self._series_any("ticketing.tickets.created_total")
+        if not series or len(series[0].points) < 10:
+            c.status = "fail"
+            c.expected = "a ticket counter the human-detection ramp can be measured from"
+            c.actual = "ticketing emits logs only"
+            c.evidence = [{"query": "list_metrics ticketing"}]
+            c.detail = ("without it, 'the machines knew days before the humans did' can only be "
+                        "counted by grepping a log stream")
+            return
+        points = series[0].points
+        deltas = [points[i][1] - points[i - 1][1] for i in range(1, len(points))]
+        positive = sorted(d for d in deltas if d > 0)
+        if not positive:
+            c.status = "warn"
+            c.actual = "the counter never rises"
+            c.detail = "a ticket counter that does not move cannot time the detection gap"
+            c.evidence = [{"query": "ticketing.tickets.created_total"}]
+            return
+        quiet = positive[len(positive) // 2]        # median: the everyday trickle
+        peak = positive[-1]
+        c.expected = "a visible ramp: the helpdesk notices later and all at once"
+        c.actual = f"median {quiet:.0f} tickets/scrape, peak {peak:.0f}"
+        c.evidence = [{"query": "ticketing.tickets.created_total"}]
+        if quiet <= 0:
+            c.status = "warn"
+            c.detail = "no everyday ticket trickle at all, so the ramp has no baseline"
+            return
+        c.status = "pass" if peak >= quiet * 2 else "warn"
+        c.detail = "" if peak >= quiet * 2 else \
+            "ticket volume never rises above the background rate, so the detection gap has no ramp"
+
     def check_count_counters_are_integral(self, c: Check) -> None:
         """A counter of discrete things counts whole things"""
         c.category, c.severity = "wrong_data", "medium"

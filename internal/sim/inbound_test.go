@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"math"
+	"sort"
 	"testing"
 )
 
@@ -84,5 +86,45 @@ func TestDescriptorsRiseWithTheQueue(t *testing.T) {
 	}
 	if last < limit*0.8 {
 		t.Fatalf("usage peaked at %.0f of %.0f: no exhaustion to see", last, limit)
+	}
+}
+
+// TestHelpdeskHasAMeasurableRate is the human half of the story. "The machines
+// knew on Saturday, the humans noticed on Monday" is only a measurable claim if
+// the helpdesk exports when it opened tickets: as a log stream the gap can be
+// counted, but nothing can alert on it and nothing can be joined to the mail
+// signals.
+func TestHelpdeskHasAMeasurableRate(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	series := findSeries(rec, "ticketing.tickets.created_total", nil)
+	if len(series) < 10 {
+		t.Fatalf("ticketing emitted %d points; it used to emit none at all", len(series))
+	}
+	var prev float64
+	var deltas []float64
+	for _, m := range series {
+		if m.Value != math.Floor(m.Value) {
+			t.Fatalf("a ticket count of %.3f is not a whole ticket", m.Value)
+		}
+		if d := m.Value - prev; d > 0 {
+			deltas = append(deltas, d)
+		}
+		prev = m.Value
+	}
+	if len(deltas) < 5 {
+		t.Fatal("the ticket counter never rises")
+	}
+
+	// The ramp: some scrape opens far more tickets than the everyday trickle.
+	sort.Float64s(deltas)
+	quiet := deltas[len(deltas)/2]
+	peak := deltas[len(deltas)-1]
+	if quiet <= 0 {
+		t.Fatalf("no everyday ticket trickle (median %.0f)", quiet)
+	}
+	if peak < quiet*2 {
+		t.Fatalf("peak %.0f vs median %.0f tickets per scrape: no ramp for the detection gap",
+			peak, quiet)
 	}
 }

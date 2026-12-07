@@ -224,6 +224,14 @@ func Families() []Family {
 			Doc:         "batch job duration by outcome; blocked means the spool stopped the worker",
 		},
 		{
+			// The human-detection signal. Without it "the machines knew before the
+			// humans did" is only countable by grepping a log stream, which leaves
+			// the detection gap without a number and without an alert to build.
+			Name: "ticketing.tickets.created_total", Service: ServiceTicketing, Instrument: Counter,
+			Unit: "{ticket}", Cardinality: 2,
+			Doc: "tickets the helpdesk opened; the ramp is when humans noticed",
+		},
+		{
 			// The relay is a service in its own right, so it carries its own
 			// golden signals; without them the ordinary mail it sends is
 			// invisible and the campaign looks like all the mail there is.

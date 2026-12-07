@@ -1611,6 +1611,16 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 
+	// --- helpdesk -------------------------------------------------------------
+	// The other half of the detection gap: the mail and shop signals say when the
+	// machines knew, this says when a human did. It is the world's own count, so
+	// it does not depend on how many ticket records the log chose to keep.
+	out = append(out, emit.Metric{
+		Service: model.ServiceTicketing, Name: "ticketing.tickets.created_total", Unit: "{ticket}",
+		Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Tickets,
+		Attrs: map[string]string{"helpdesk": "zammad", "host.name": e.sc.Cast.ShopFQDN},
+	})
+
 	// --- MTA ------------------------------------------------------------------
 	out = append(out,
 		// The headline queue depth: everything in the queue, not only what is in
