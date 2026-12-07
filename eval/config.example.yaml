@@ -34,8 +34,8 @@ judge:
   api_key: ""
   api_key_env: JUDGE_API_KEY
   temperature: 0.0
-  max_output_tokens: 4000
-  timeout_s: 180
+  max_output_tokens: 8000
+  timeout_s: 900
 
 budgets:
   # Wall clock for the investigator, including tool time.

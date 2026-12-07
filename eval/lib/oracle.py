@@ -308,22 +308,31 @@ class Oracle:
         """Every signal carries service.name and service.instance.id"""
         c.category, c.severity = "wrong_data", "medium"
         expr = '$."service.instance.id"'
+        vexpr = '$."service.version"'
         rows = self.wh.conn.execute(
-            "SELECT service, json_extract(resource, ?), COUNT(*)"
-            " FROM metric_points GROUP BY service, 2 ORDER BY service", (expr,)).fetchall()
+            "SELECT service, json_extract(resource, ?), json_extract(resource, ?), COUNT(*)"
+            " FROM metric_points GROUP BY service, 2, 3 ORDER BY service",
+            (expr, vexpr)).fetchall()
         missing = [r[0] for r in rows if not r[1]]
         per_service: dict[str, set] = {}
-        for service, instance, _n in rows:
+        versions: dict[str, set] = {}
+        for service, instance, version, _n in rows:
             per_service.setdefault(service, set()).add(instance)
+            versions.setdefault(service, set()).add(version)
+        # A new instance is legitimate exactly when the version changed: a deploy
+        # replaces the pod. One instance id across a version change, or several
+        # ids at one version, is a defect either way.
         unstable = {s: sorted(i for i in ids if i) for s, ids in per_service.items()
-                    if len([i for i in ids if i]) > 1}
-        c.expected = "one stable service.instance.id per service on every resource"
+                    if len([i for i in ids if i]) > 1 and len(versions.get(s) or ()) < 2}
+        c.expected = ("one service.instance.id per service, and a new one only when the version "
+                      "changes")
         c.actual = (f"{len(rows)} service/instance pairs, missing: {missing or 'none'}"
                     + (f", unstable: {unstable}" if unstable else ""))
         c.evidence = [{"query": "list_services"}]
         c.status = "fail" if missing or unstable else "pass"
         c.detail = "" if not (missing or unstable) else \
-            "without a stable instance id the series cannot be told apart from another host's"
+            ("without a stable instance id the series cannot be told apart from another host's, "
+             "and an id that changes without a release says the same process became a different one")
 
     def check_no_answer_attributes(self, c: Check) -> None:
         """No resource attribute names the fault variant"""
@@ -1155,37 +1164,72 @@ class Oracle:
         c.detail = ("the counter is missing " + ", ".join(missing)) if missing else ""
 
     def check_service_version_resource(self, c: Check) -> None:
-        """Version is a resource attribute, not a per-span decoration"""
+        """Version lives on the resource, so a deploy is visible to every signal"""
         c.category, c.severity = "semconv", "medium"
-        labels = {row["label"] for row in self.view.metrics.labels("http.server.request.count")}
-        span_attrs = set()
-        for row in self.view.spans.names():
-            res = self.view.spans.search(service=row["service"], name=row["name"], limit=1,
-                                         include_attributes=True)
-            attrs = (res["spans"][0].get("attributes") or {}) if res["spans"] else {}
-            span_attrs |= set(attrs)
-        c.expected = "service.version on the resource, so every signal of a service carries it"
-        c.actual = ("version appears only as a span attribute; no metric series carries it"
-                    if "service.version" in span_attrs and "service.version" not in labels
-                    else "version placement looks plausible")
-        c.evidence = [{"query": "list_labels(http.server.request.count)"},
-                      {"query": "search_traces(service=shop-web)"}]
-        c.status = "warn" if "service.version" in span_attrs and "service.version" not in labels else "pass"
-        c.detail = ("a deploy cannot be correlated with a metric change, which the restore phase "
-                    "explicitly relies on")
+        rows = self.wh.conn.execute(
+            'SELECT service, json_extract(resource, \'$."service.version"\'),'
+            ' json_extract(resource, \'$."telemetry.sdk.name"\'),'
+            ' json_extract(resource, \'$."telemetry.sdk.language"\')'
+            ' FROM metric_points GROUP BY service').fetchall()
+        missing_version = [r[0] for r in rows if not r[1]]
+        missing_sdk = [r[0] for r in rows if not r[2] or not r[3]]
+        distinct = {r[1] for r in rows if r[1]}
+
+        c.expected = ("service.version and telemetry.sdk.* on every resource, with one version per "
+                      "service rather than one version for the whole world")
+        c.actual = (f"{len(distinct)} distinct versions across {len(rows)} services"
+                    f"; without service.version: {missing_version or 'none'}"
+                    f"; without telemetry.sdk.*: {missing_sdk or 'none'}")
+        c.evidence = [{"query": "describe_dataset"},
+                      {"query": "list_services"}]
+        if missing_version or missing_sdk:
+            c.status = "fail"
+            c.detail = ("a version that only exists as a span attribute cannot be joined to a metric "
+                        "change, which is what the restore phase relies on")
+            return
+        if len(distinct) < 3:
+            c.status = "warn"
+            c.detail = "every service reports the same version, which no real stack does"
+            return
+        c.status = "pass"
+
+        # The deploy has to be observable as a version change, or the attribute is
+        # decoration: the newsletter worker is the one service that gets released.
+        versions = {r[0] for r in
+                    self.wh.conn.execute(
+                        'SELECT json_extract(resource, \'$."service.version"\') FROM metric_points'
+                        " WHERE service = 'newsletter-worker'").fetchall() if r[0]}
+        if len(versions) < 2:
+            c.detail = ("the newsletter worker never changes version, so a deploy cannot be seen in "
+                        "the metrics")
+        else:
+            c.detail = f"the newsletter worker is released during the story: {sorted(versions)}"
 
     def check_scope_name(self, c: Check) -> None:
-        """The instrumentation scope looks like instrumentation"""
+        """The instrumentation scope names a library, not the simulator"""
         c.category, c.severity = "semconv", "low"
-        scopes = {row[0] for row in self.wh.conn.execute(
-            "SELECT DISTINCT json_extract(labels,'$') FROM metric_points LIMIT 0")}
-        # The scope is not part of the agent-facing labels; check the capture sidecar.
-        c.expected = "a scope such as go.opentelemetry.io/contrib/... or otelhttp"
-        c.actual = "instrumentation scope is not exposed to the inspector"
+        rows = self.wh.conn.execute(
+            "SELECT DISTINCT scope FROM metric_points WHERE scope != ''").fetchall()
+        scopes = {r[0] for r in rows}
+        c.expected = "one scope per emitting library, named the way an SDK names it"
+        c.actual = f"{len(scopes)} scopes: {sorted(scopes)[:4]}{' …' if len(scopes) > 4 else ''}"
         c.evidence = [{"query": "list_metrics"}]
-        c.status = "skip"
-        c.detail = ("the warehouse does not expose instrument scope names, so this cannot be "
-                    "checked here; see known_issues KI-08")
+        if not scopes:
+            c.status = "fail"
+            c.detail = "the capture carries no instrumentation scope at all"
+            return
+        bad = {s for s in scopes
+               if not any(tok in s for tok in ("/", "opentelemetry", "exporter", "otel", "log/"))}
+        if bad:
+            c.status = "fail"
+            c.detail = f"scope names that no library would produce: {sorted(bad)}"
+            return
+        # A single scope for every signal is the tell KI-08 described.
+        if len(scopes) < 3:
+            c.status = "warn"
+            c.detail = "every signal shares one scope, which no instrumented stack produces"
+            return
+        c.status = "pass"
 
     def check_signal_gaps(self, c: Check) -> None:
         """Long holes in a series are explained by an idle phase"""

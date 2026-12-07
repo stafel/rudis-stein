@@ -99,6 +99,21 @@ def build_messages(*, brief: str, investigator: dict, checks: list,
     ]
 
 
+def _excerpt(investigator: dict, limit: int = 12000) -> dict:
+    """A shorter version of the answer, for the retry after a timeout."""
+    text = json.dumps(investigator, indent=2)
+    if len(text) <= limit:
+        return investigator
+    out = {}
+    for key in ("summary", "root_causes", "detection_gap", "telemetry_findings"):
+        if key in investigator:
+            out[key] = investigator[key]
+    if not out:
+        return {"excerpt": text[:limit]}
+    out["note"] = "excerpted after the first verdict attempt timed out"
+    return out
+
+
 def run(*, client: ChatClient, brief: str, investigator: dict, checks: list,
         known: KnownIssues, capture_meta: dict, expect_json: bool = True) -> JudgeResult:
     result = JudgeResult()
@@ -108,8 +123,23 @@ def run(*, client: ChatClient, brief: str, investigator: dict, checks: list,
         reply = client.chat(messages, tools=None,
                             response_format={"type": "json_object"} if expect_json else None)
     except LLMError as exc:
+        # A slow verdict must not cost a whole investigation. The first attempt
+        # carries the investigator's full answer; if it times out, the retry
+        # sends an excerpt and asks for a shorter object. A judge that returns
+        # nothing leaves every finding unclassified, which is the expensive
+        # failure - the run still had to pay for the investigation.
         result.errors.append(str(exc))
-        return result
+        trimmed = build_messages(brief=brief, investigator=_excerpt(investigator),
+                                 checks=checks, known=known, capture_meta=capture_meta)
+        trimmed.append({"role": "user",
+                        "content": "Answer with a compact version of the verdict: at most eight "
+                                   "findings, one sentence each."})
+        try:
+            reply = client.chat(trimmed, tools=None,
+                                response_format={"type": "json_object"} if expect_json else None)
+        except LLMError as again:
+            result.errors.append(f"retry: {again}")
+            return result
     result.raw = reply.content
     payload = extract_json(reply.content)
     if payload is None:

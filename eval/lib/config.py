@@ -43,8 +43,13 @@ class JudgeSettings:
     api_key: str = ""
     model: str = ""
     temperature: float = 0.0
-    max_output_tokens: int = 4000
-    timeout_s: float = 180.0
+    # A verdict is a few kilobytes of JSON, and an endpoint that is allowed to
+    # spend 130k output tokens on it will be cut off by any sane timeout. The cap
+    # keeps the answer bounded; the timeout is generous because a reasoning model
+    # reading a whole investigation is slow, and losing the verdict costs the
+    # classification of every finding in the run.
+    max_output_tokens: int = 8000
+    timeout_s: float = 900.0
     supports_tools: str | bool = "auto"
     tools: bool = False
 
