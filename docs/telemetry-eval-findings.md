@@ -1,9 +1,10 @@
 # Telemetry evaluation — findings for the next round
 
-Status: **first pass, `leak-to-field`, 45 m window, seed 20241201.**
-Source: deterministic oracle over the raw OTLP capture, plus a code read of the
-emitters while building the oracle. The black-box investigator has not run yet
-(no endpoint configured), so its findings will be appended in a second pass.
+Status: **first and second pass complete, `leak-to-field`, seed 20241201.**
+Source: the deterministic oracle over the raw OTLP capture, a code read of the
+emitters while building it, and one black-box investigator run whose findings are
+in [Second pass](#second-pass-black-box). Everything below is closed except KI-08;
+the [fix log](#fix-log) says which commit closed what.
 
 This file is the human-readable companion to `eval/oracle/known_issues.yaml`.
 The YAML is the machine-readable list the harness uses to avoid re-reporting a
@@ -22,6 +23,10 @@ make eval-oracle          # writes eval/reports/<id>/{report.md,findings.yaml,or
 | critical | 1 | cumulative counters decrease |
 | high | 8 | correlation gaps, overlapping counters, impossible traces, narrative contradictions |
 | medium | 7 | host-metric realism, missing denominators, documented-but-absent signals |
+| (second pass) high | 2 | the queue metric reads empty, and the disk accounting contradicts itself |
+| (second pass) medium | 3 | the API tier is un-locatable, signal order, counters that vanish |
+
+All twenty-three are closed except KI-08.
 
 Two groups are worth separating:
 
@@ -224,7 +229,7 @@ These are listed so a future round does not "fix" them:
 - One trace covers 12 400 messages, and its submissions are green.
 - `300 out of 0` — an absent series is not a zero value.
 
-## Suggested order for the next round
+## The order they were fixed in
 
 1. **KI-04, KI-11, KI-12** — correctness bugs that break queries and traces.
 2. **KI-03, KI-02, KI-01** — make the mail story correlatable end to end.
@@ -232,20 +237,96 @@ These are listed so a future round does not "fix" them:
 4. **KI-13, KI-05, KI-10, KI-08** — documentation and semantic-convention truth.
 5. **KI-06, KI-07, KI-16** — realism polish.
 
-After each group, `make eval-oracle` should show the corresponding check turning
-from `fail` to `pass`; the check id is in `known_issues.yaml` (`oracle_check`).
+After each group, `make eval-oracle` turns the corresponding check from `fail` to
+`pass`; the check id is in `known_issues.yaml` (`oracle_check`). The fix log below
+records what actually closed each one.
 
 ## Second pass (black box)
 
-Not yet run: no LLM endpoint was configured when this file was written. The
-harness is ready for it:
+Run on `leak-to-field` with `mistral-large-latest` as investigator and judge,
+`--window 15m`, `--profile small`, seed `20241201` (`eval/reports/20261207T183216Z-leak-to-field`).
+The investigator used 34 tool calls and 133 k tokens and stopped with
+`budget_answer`, so the verdict exists but the investigation was cut short.
 
-```bash
-cp eval/config.example.yaml eval/config.yaml   # set llm.base_url / model / api_key_env
-make eval                                      # capture → oracle → investigator → judge
-```
+Its value was not the diagnosis - the oracle had already verified the mechanism -
+but the five things a competent reader got *stuck* on. They are the defects the
+first pass could not see, because they are only defects from the seat of somebody
+who has to answer a question with the data.
 
-The investigator's findings and the judge's verdicts will land in
-`eval/reports/<run-id>/findings.yaml`; the ones that are genuinely new get folded
-into this file and into `known_issues.yaml`, the rest are marked `known` or
-rejected.
+| New | What the investigator could not do | Promoted to |
+|---|---|---|
+| F-001, F-006 | Read the queue depth: `postfix.qmgr.messages` said 0 while 6 600 messages were stuck | KI-19 |
+| F-002, F-007 | Reconcile `queue_bytes` (21.5 GB) with a 20 GiB spool that reports full | KI-20 |
+| F-008, F-009 | Locate the shop outage: `shop-api` had only an outbound client histogram | KI-21 |
+| F-011 | Order the two signals: the deferred queue was never above zero before the first 550 | KI-22 |
+| F-012 | Tell "no traffic" from "no data": a counter disappeared when its traffic paused | KI-23 |
+
+The rest of its open findings were duplicates of each other (the same queue
+observation filed four times) or already-known issues worded differently, which is
+what the alias list in `known_issues.yaml` exists for.
+
+Two things the second pass also exposed, which are harness findings rather than
+dataset ones:
+
+- **The judge could not score anything when the investigator answered `{}`.** Runs
+  without an answer produce `0/5` on every axis; the fix is the answer reserve,
+  which is now on by default.
+- **A run can be `budget_answer` and still be thin.** 34 tool calls is not enough
+  to walk the whole capture; the report says so in its header, and the judge's
+  score is only meaningful next to `stop_reason`.
+
+## Fix log
+
+Everything above is closed except KI-08. The oracle now reports **0 unexpected
+failures over 46 checks**: the only warn left is KI-08 itself (`service.version`
+lives on spans, not on the resource, so a deploy cannot be joined to a metric
+change), and `O-scope-name` skips because the warehouse cannot see instrument
+scopes. Grouped by the commit that closed it, oldest
+first, because that is also the order the checks turned green:
+
+1. **Counters** (KI-04): `node_cpu_seconds_total` and `dovecot.imap.login.failures`
+   are integrated over their own increments instead of recomputed from a rate;
+   `newsletter.recipients{outcome=pending}` became the gauge `newsletter.campaign.pending`.
+2. **Duplicates** (KI-11): `http.client.request.duration` emits the status code it
+   groups by.
+3. **Span nesting** (KI-12): a child's end is derived from its clamped parent.
+4. **Newsletter outcomes** (KI-03): `delivered`/`blocked`/`bounced` are terminal
+   fates counted where they are decided, so they add up to the campaign; `sent`
+   (a superset) is gone.
+5. **Rejection correlation** (KI-02): the 550 line names the recipient and the
+   queue id of the message it rejected, and the retry ladder keeps both.
+6. **Detection gap** (KI-14): mail-complaint tickets are gated on the Monday IMAP
+   degradation, not on the mailbox state.
+7. **Relay retries** (KI-01, KI-18): a refused message is retried with backoff,
+   succeeds when the MTA can store it again, or ends in a terminal failure; the
+   send-duration histogram is labelled by `smtp.outcome`.
+8. **Disk accounting** (KI-20): admission is bounded by the real spool, so
+   `queue_bytes <= spool_used <= spool_max` and `avail = spool_max - spool_used`.
+9. **Queue headline and age** (KI-19): `postfix.qmgr.messages` is the whole queue,
+   and `postfix.qmgr.queue_age_seconds` says how long it has been stuck.
+10. **Mail coverage** (KI-05, KI-22): inbound/delivered counters and login attempts
+    alongside failures.
+11. **Shop coverage** (KI-16, KI-21): every HTTP tier exports the semconv pair.
+12. **Descriptors** (KI-07): usage rises toward the limit as the queue fills.
+13. **Host shape** (KI-06): per-cpu/per-mode CPU, every filesystem, no per-process label.
+14. **Label symmetry** (KI-10): count and duration share their dimensions.
+15. **Deferred populations** (KI-17): the counter is labelled by queue, so the gauge
+    and the counter can be compared.
+16. **Promised families** (KI-13): `newsletter.job.duration`, `delivery.build.failures`,
+    `delivery.pipeline.duration` and `slo.error_budget.remaining` exist.
+17. **Restart relief** (KI-15): twenty story-minutes, long enough to be sampled.
+18. **Counter continuity** (KI-23): a series keeps reporting after its last event.
+
+KI-08 (resource and scope realism) stays open: `service.version` is still a span
+attribute, there is no `telemetry.sdk.*`, and the instrumentation scope is still
+`shop-sim`. It is the one remaining item where the data does not look like it came
+from an instrumented service.
+
+## What to do next
+
+- Cross-variant false-positive test: run the same investigator against `clean-run`
+  and expect *no* findings. A dataset that only looks good against the incident it
+  was built for is not yet trustworthy.
+- Re-run the black box after this round. The five new issues were found by a model
+  that read the data for 34 tool calls; the next run should find something else, and
+  if it finds nothing the harness has stopped teaching.

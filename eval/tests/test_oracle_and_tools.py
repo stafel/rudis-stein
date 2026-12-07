@@ -27,9 +27,16 @@ def test_similarity_matches_reworded_titles():
 
 def test_known_issue_matching_links_an_alias():
     known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
-    match = known.match("The relay logs will retry for a 452 but never records a later attempt")
+    match = known.match("There is no telemetry.sdk resource attribute")
     assert match is not None
-    assert match["id"] == "KI-01"
+    assert match["id"] == "KI-08"
+
+
+def test_fixed_issues_do_not_suppress_a_regression():
+    """A closed defect stays in the file as a record; reporting it again is news."""
+    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    assert known.match("The relay logs will retry for a 452 but never records a "
+                       "later attempt") is None
 
 
 def test_merge_collapses_duplicates_and_keeps_sources():

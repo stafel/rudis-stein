@@ -100,7 +100,10 @@ class KnownIssues:
         if not path.exists():
             return cls([])
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return cls(raw.get("issues") or [])
+        # A fixed issue is a record, not a silencer: once the defect is closed, a
+        # report of the same symptom is a regression and must surface as new work.
+        return cls([e for e in (raw.get("issues") or [])
+                    if (e.get("status") or "open") != "fixed"])
 
     def match(self, title: str, category: str = "") -> dict | None:
         best, best_score = None, 0.0

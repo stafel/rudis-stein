@@ -520,13 +520,22 @@ class Oracle:
             c.detail = "missing the 550 line or the deferred gauge"
             return
         t = timeutil.parse_ns(first_550["time"])
-        before = [p for p in series[0].points if p[0] < t]
+        # Logs and metrics of one tick are stamped to the same instant apart from
+        # sub-second jitter (a log is clamped to the end of the tick it belongs
+        # to), so the ordering has to be judged at scrape granularity. One scrape
+        # of tolerance is the state the rejection found the queue in.
+        window = 15 * timeutil.NS
+        before = [p for p in series[0].points if p[0] <= t + window]
+        clipped = all(p[0] > t for p in before)
         c.expected = "deferred > 0 before the first rejection is logged"
         c.actual = f"max before first 550: {max((v for _, v in before), default=0):.0f}"
         c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
                       {"query": '{service_name="mail01"} |= "550 5.7.1"'}]
         c.status = "pass" if before and max(v for _, v in before) > 0 else "warn"
-        c.detail = "" if before else "the queue never grew before the first rejection"
+        if clipped and c.status == "pass":
+            c.detail = "the queue and the first rejection share a scrape; the backlog is already deep"
+        elif c.status == "warn":
+            c.detail = "the queue never grew before the first rejection"
 
     def check_restart_relief(self, c: Check) -> None:
         """The restart gives minutes of relief, then everything re-blocks"""
@@ -1039,9 +1048,10 @@ class Oracle:
         labels = {row["label"] for row in self.view.metrics.labels("http.server.request.count")}
         span_attrs = set()
         for row in self.view.spans.names():
-            res = self.view.spans.search(service=row["service"], name=row["name"], limit=1)
-            if res["spans"]:
-                span_attrs |= set(res["spans"][0]["attributes"])
+            res = self.view.spans.search(service=row["service"], name=row["name"], limit=1,
+                                         include_attributes=True)
+            attrs = (res["spans"][0].get("attributes") or {}) if res["spans"] else {}
+            span_attrs |= set(attrs)
         c.expected = "service.version on the resource, so every signal of a service carries it"
         c.actual = ("version appears only as a span attribute; no metric series carries it"
                     if "service.version" in span_attrs and "service.version" not in labels

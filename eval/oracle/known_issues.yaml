@@ -6,12 +6,16 @@
 
 # `status: open` means "known, not yet fixed". `status: fixed` means the check
 # should now pass; the oracle verifies the ones it can (see `oracle_check`).
+# A fixed entry stays here as a record of what the defect was and how it was
+# closed, but it is no longer used to suppress a finding: a new report of the same
+# symptom is a regression, and the harness has to say so.
 
 # The matching is fuzzy: a finding whose title covers an alias below is marked
 # `known` and linked to the identifier. Reword a finding, do not re-file it.
 
 issues:
   - id: KI-01
+    status: fixed
     title: The relay logs "will retry" for a 452 but never records a later attempt
     category: contradiction
     severity: high
@@ -30,6 +34,7 @@ issues:
       failure after N attempts, and count both outcomes.
 
   - id: KI-02
+    status: fixed
     title: Rejection lines drop the per-recipient address
     category: wrong_data
     severity: high
@@ -45,6 +50,7 @@ issues:
     fix_hint: Use the recipient already chosen for that message in the retry line.
 
   - id: KI-03
+    status: fixed
     title: newsletter.recipients outcomes overlap instead of partitioning
     category: wrong_data
     severity: high
@@ -61,6 +67,7 @@ issues:
       disjoint semantics, or rename the family so it is not read as a partition.
 
   - id: KI-04
+    status: fixed
     title: Counters decrease, which a cumulative counter must never do
     category: contradiction
     severity: high
@@ -80,6 +87,7 @@ issues:
       meant.
 
   - id: KI-05
+    status: fixed
     title: dovecot.imap.login.failures has no login-attempt denominator
     category: missing_data
     severity: medium
@@ -95,6 +103,7 @@ issues:
     fix_hint: Add dovecot.imap.login.attempts (and successes) so failures become a ratio.
 
   - id: KI-06
+    status: fixed
     title: Host metrics are not node_exporter-shaped
     category: unrealistic
     severity: medium
@@ -112,6 +121,7 @@ issues:
     fix_hint: Model per-cpu/per-mode series, add the other filesystems, and drop or rename the process label.
 
   - id: KI-07
+    status: fixed
     title: process_open_fds falls as the queue backs up
     category: unrealistic
     severity: medium
@@ -125,6 +135,7 @@ issues:
     fix_hint: Make open fds grow with the queue and hit a ceiling near the incident peak.
 
   - id: KI-08
+    status: open
     title: Resource and scope realism is thin
     category: semconv
     severity: medium
@@ -144,6 +155,7 @@ issues:
       and use a scope name an SDK would produce.
 
   - id: KI-09
+    status: fixed
     title: The dataset can name its own fault variant
     category: misleading
     severity: high
@@ -159,6 +171,7 @@ issues:
     fix_hint: Already addressed in the harness; keep --simtags off for evaluation runs.
 
   - id: KI-10
+    status: fixed
     title: Sibling HTTP metric families do not share their dimensions
     category: semconv
     severity: medium
@@ -174,6 +187,7 @@ issues:
     fix_hint: Emit the same label set on both families, or drop the extra labels from both.
 
   - id: KI-11
+    status: fixed
     title: Duplicate (series, timestamp) data points
     category: wrong_data
     severity: high
@@ -189,6 +203,7 @@ issues:
     fix_hint: Add the status (or the missing dimension) to the emitted label set, or aggregate before emitting.
 
   - id: KI-12
+    status: fixed
     title: Child spans can end after their parent
     category: wrong_data
     severity: high
@@ -203,6 +218,7 @@ issues:
     fix_hint: Clamp both spans with the same helper, or derive the child bounds from the clamped parent.
 
   - id: KI-13
+    status: fixed
     title: Documentation promises metrics and signals that do not exist
     category: missing_data
     severity: medium
@@ -221,6 +237,7 @@ issues:
       or remove the claim from the documentation.
 
   - id: KI-14
+    status: fixed
     title: The helpdesk complains about mail days before it is supposed to notice
     category: contradiction
     severity: high
@@ -238,6 +255,7 @@ issues:
       or give Saturday tickets a different, non-mail subject.
 
   - id: KI-15
+    status: fixed
     title: The restart's relief is shorter than one scrape
     category: missing_data
     severity: medium
@@ -254,6 +272,7 @@ issues:
       requires --window 90m.
 
   - id: KI-16
+    status: fixed
     title: The catalog service emits nothing at all
     category: missing_data
     severity: medium
@@ -267,6 +286,7 @@ issues:
       signals, or it should not be in the cast.
     fix_hint: Give catalog its own request metrics and spans, or remove it from the service list.
   - id: KI-17
+    status: fixed
     title: The deferred queue gauge and the deferred outcome counter disagree
     category: contradiction
     severity: medium
@@ -284,6 +304,7 @@ issues:
       population, so "gauge vs counter" is a real cross-check.
 
   - id: KI-18
+    status: fixed
     title: Rejected sends have no latency signal
     category: missing_data
     severity: medium
@@ -296,3 +317,101 @@ issues:
       The send-duration histogram is only observed for accepted messages, so a
       relay that rejects everything has an empty latency series and appears fast.
     fix_hint: Observe the duration for every attempt and label it by smtp.outcome.
+
+  # ---------------------------------------------------------------------------
+  # Second pass: what the black-box investigator found in the 15 m capture that
+  # the oracle had not been checking for. Added to the list so a later round does
+  # not rediscover them; all five are fixed by the same round.
+  # ---------------------------------------------------------------------------
+
+  - id: KI-19
+    status: fixed
+    title: The metric named "messages" reports only the in-flight queue
+    category: misleading
+    severity: high
+    area: mail01
+    oracle_check: O-headline-queue-depth
+    aliases:
+      - Active-queue gauge reads 0 throughout the mail outage
+      - postfix.qmgr.messages is zero while thousands of messages are stuck
+      - The queue metric says the queue is empty during a total mail outage
+    note: >
+      postfix.qmgr.messages published the active (in-flight) queue, so the series
+      an on-call reads first said 0 through the whole outage; only the _deferred
+      sibling showed 6 600 stuck messages.
+    fix_hint: >
+      Publish the whole queue depth (what postqueue -p prints) and keep the
+      deferred subset as its own series. Done: the family now reports the total.
+
+  - id: KI-20
+    status: fixed
+    title: queue_bytes described more mail than the spool it lives on could hold
+    category: contradiction
+    severity: high
+    area: mail01
+    oracle_check: O-spool-accounting
+    aliases:
+      - postfix.qmgr.spool_used_bytes contradicts queue_bytes at disk-full
+      - queue_bytes is 21.5 GB on a 20 GiB filesystem
+      - The spool clamps at exactly 20 GiB while the queue keeps growing
+    note: >
+      Admission was never tested against free space, so the queue grew past the
+      filesystem and two views of one disk disagreed by more than a gigabyte in
+      the minutes that mattered most.
+    fix_hint: >
+      Admission is now bounded by what the spool really holds, and queue_bytes is
+      never larger than the spool it lives on.
+
+  - id: KI-21
+    status: fixed
+    title: shop-api exported no server-side signal, and catalog exported nothing
+    category: missing_data
+    severity: medium
+    area: shop-api
+    oracle_check: O-declared-services-emit
+    aliases:
+      - shop-api emits exactly one metric, a client histogram
+      - The shop outage's root cause is invisible in metrics
+      - catalog is declared but emits no telemetry
+    note: >
+      shop-api had only http.client.request.duration, so the outage could not be
+      attributed to the API tier, postgres or a deploy; catalog was in the cast
+      and in the upstream label but carried no signal of its own.
+    fix_hint: >
+      Every HTTP tier exports http.server.request.{count,duration} by method,
+      route and status from its own side.
+
+  - id: KI-22
+    status: fixed
+    title: The deferred queue did not grow before the first rejection
+    category: missing_data
+    severity: medium
+    area: mail01
+    oracle_check: O-queue-grows-before-550
+    aliases:
+      - The deferred queue is not the first signal
+      - The queue was empty at the first 550
+    note: >
+      The ordering the incident depends on - queue first, then rejections - only
+      became visible once the retry lines named real queued messages; before that
+      the gauge and the log could not be put in the same order.
+    fix_hint: Fixed with the retry-ladder correlation; the gauge now climbs for a
+      full ladder interval before the first 550 is logged.
+
+  - id: KI-23
+    status: fixed
+    title: A counter vanished from the scrape stream once its traffic paused
+    category: missing_data
+    severity: medium
+    area: metrics
+    oracle_check: O-signal-gaps
+    aliases:
+      - The accepted send series has no points while the rejected series continues
+      - A cumulative counter disappears instead of holding its value
+    note: >
+      Series were emitted only when something had been observed for them, so a
+      quiet counter was indistinguishable from a dropped scrape and rate() reset
+      across the hole.
+    fix_hint: >
+      Every counter the engine has ever reported is exported on every scrape with
+      its last value, which is what cumulative temporality means.

@@ -63,6 +63,21 @@ def test_known_issues_are_well_formed():
                                      "other"}
         assert issue["severity"] in {"critical", "high", "medium", "low"}
         assert isinstance(issue.get("aliases", []), list)
+        assert issue.get("status", "open") in {"open", "fixed"}
+
+
+def test_fixed_issues_no_longer_suppress_findings():
+    """A closed defect is a record; a new report of it is a regression."""
+    from lib.findings import KnownIssues
+
+    known = KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    raw = yaml.safe_load((ROOT / "eval" / "oracle" / "known_issues.yaml").read_text())
+    fixed = {i["id"] for i in raw["issues"] if i.get("status") == "fixed"}
+    loaded = {i["id"] for i in known.entries}
+    assert fixed & loaded == set(), f"fixed issues still suppress findings: {fixed & loaded}"
+    assert known.entries, "every issue is fixed: the file should still list the open ones"
+    for entry in known.entries:
+        assert entry.get("status", "open") == "open"
 
 
 def test_answer_key_mentions_the_numbers_the_oracle_checks():
