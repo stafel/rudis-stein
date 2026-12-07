@@ -54,9 +54,11 @@ def write_report(path: Path, *, run_id: str, meta: dict, findings: list[Finding]
         f"{meta.get('counts', {}).get('log_records', 0)} logs, "
         f"{meta.get('counts', {}).get('spans', 0)} spans |")
     if usage:
-        add(f"| Investigator | {usage.get('calls', 0)} calls, "
-            f"{usage.get('total_tokens', 0)} tokens, "
+        tokens = usage.get("usage") or {}
+        add(f"| Investigator | {tokens.get('calls', usage.get('calls', 0))} calls, "
+            f"{tokens.get('total_tokens', usage.get('total_tokens', 0))} tokens, "
             f"{usage.get('elapsed_s', 0):.0f}s, {usage.get('tool_calls', 0)} tool calls |")
+        add(f"| Stop reason | `{usage.get('stop_reason', 'unknown')}` |")
     add("")
 
     if judge_payload.get("scores"):

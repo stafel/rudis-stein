@@ -136,6 +136,9 @@ def test_full_run_writes_reports_and_merges_verdicts(settings):
     assert "Scores (judge)" in report
     assert "The spool fills" in report
     assert "| timeline | 3/5 |" in report
+    # The usage row reads the nested usage object, not the flat envelope.
+    assert "2 calls, 30 tokens" in report
+    assert "| Stop reason | `final` |" in report
 
     meta = json.loads((result.out_dir / "run.json").read_text())
     assert meta["agent_status"] == "final"

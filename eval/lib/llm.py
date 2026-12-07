@@ -49,6 +49,41 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def content_text(content) -> str:
+    """Normalise a message ``content`` field to plain text.
+
+    OpenAI sends a string, but Mistral (and other OpenAI-compatible endpoints
+    with content parts or reasoning enabled) sends a list of typed chunks such
+    as ``[{"type": "text", "text": "..."}]``. Both must reduce to the same
+    string, because every caller treats content as text.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for chunk in content:
+            if isinstance(chunk, str):
+                parts.append(chunk)
+            elif isinstance(chunk, dict):
+                text = chunk.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif isinstance(text, dict) and isinstance(text.get("value"), str):
+                    parts.append(text["value"])
+        return "".join(parts).strip()
+    return str(content).strip()
+
+
+def _tool_arguments(fn: dict) -> str:
+    """Tool arguments as a JSON string; endpoints differ between str and dict."""
+    args = fn.get("arguments")
+    if isinstance(args, (dict, list)):
+        return json.dumps(args)
+    return (args or "{}").strip() or "{}"
+
+
 @dataclass
 class Reply:
     content: str
@@ -167,10 +202,10 @@ class ChatClient:
             tool_calls.append({
                 "id": call.get("id") or "",
                 "name": fn.get("name") or "",
-                "arguments": fn.get("arguments") or "{}",
+                "arguments": _tool_arguments(fn),
             })
         return Reply(
-            content=(message.get("content") or "").strip(),
+            content=content_text(message.get("content")),
             tool_calls=tool_calls,
             raw=raw,
             usage=usage,
