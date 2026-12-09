@@ -149,7 +149,7 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 	}
 	ev.relayCount[kind+"|"+outcome]++
 
-	messageID := e.messageID(seq)
+	messageID := e.messageID(seq, kind)
 	if rejected {
 		ev.logs = append(ev.logs, emit.Log{
 			Service: model.ServiceMail01, Time: when, Severity: "WARN",
@@ -184,9 +184,14 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 // messageID is the RFC 5322 Message-ID the relay keeps for a message across its
 // attempts. It is what lets two attempts be recognised as the same message, which
 // a bare recipient address cannot do.
-func (e *engine) messageID(seq int) string {
-	return fmt.Sprintf("%s.%s@%s", e.sc.Cast.NewsletterID, hexID(e.rng.Bytes(6, "msgid", strconv.Itoa(seq))),
-		e.sc.Cast.ShopFQDN)
+//
+// The local part names the message and its kind, never the campaign: an id built
+// from the newsletter's campaign id made every order confirmation and password
+// reset look like campaign mail, so a grep for `NL-2024-11` returned the whole
+// relay log and dated the campaign from the first confirmation.
+func (e *engine) messageID(seq int, kind string) string {
+	return fmt.Sprintf("shop.%s.%s@%s", strings.ReplaceAll(kind, "_", "-"),
+		hexID(e.rng.Bytes(6, "msgid", strconv.Itoa(seq))), e.sc.Cast.ShopFQDN)
 }
 
 // relayBackoff is how long the relay waits before the next attempt. It mirrors

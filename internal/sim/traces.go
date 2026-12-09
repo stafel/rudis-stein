@@ -34,6 +34,14 @@ type campaignTrace struct {
 // logs stream while it runs, the trace arrives at the end.
 const pipelineDuration = 3 * time.Minute
 
+// testSendStory is how long the worker's own test send takes in *story* time,
+// and it is the number the log line quotes. The span of that send lasts the same
+// story duration scaled by the capture's compression, so a reader who compares
+// log and span has to apply the documented scale - which is exactly the rule the
+// brief states. Quoting a different number in each place made the two look like
+// they described different sends.
+const testSendStory = 4200 * time.Millisecond
+
 // traceEvents writes the spans that belong to the current story minute.
 func (e *engine) traceEvents(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
 	switch cur.Phase {
@@ -53,6 +61,10 @@ func (e *engine) traceEvents(at time.Duration, ts time.Time, cur Snapshot, ev *t
 			e.batchJobTrace(at, ts, cur, ev)
 		}
 	case "outage-noticed":
+		// Same gate as the log lines: no outage, no failed rebuild.
+		if !e.world.restoreNeeded() {
+			break
+		}
 		if at == e.world.phaseStart("outage-noticed")+pipelineDuration {
 			e.pipelineTrace(at, ts, 1189, ev, []pipelineStep{
 				{stage: "build", name: "rebuild from tag", ok: false,
@@ -60,6 +72,9 @@ func (e *engine) traceEvents(at time.Duration, ts time.Time, cur Snapshot, ev *t
 			})
 		}
 	case "artifact-rescue":
+		if !e.world.restoreNeeded() {
+			break
+		}
 		if at == e.world.phaseStart("artifact-rescue")+pipelineDuration {
 			e.pipelineTrace(at, ts, 1190, ev, []pipelineStep{
 				{stage: "deploy", name: "pull old image", ok: false,
@@ -127,7 +142,7 @@ func (e *engine) testSendTrace(at time.Duration, ts time.Time, ev *tickEvents) {
 	jobID := e.rng.Bytes(8, "span", "test-send", "job")
 	submitID := e.rng.Bytes(8, "span", "test-send", "smtp")
 
-	span := e.storySpan(at, time.Minute)
+	span := e.storySpan(at, testSendStory)
 	ev.spans = append(ev.spans, emit.Span{
 		Service: model.ServiceNewsletter, Name: "newsletter test send",
 		TraceID: traceID, SpanID: jobID, Kind: emit.KindInternal,

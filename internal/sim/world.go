@@ -689,13 +689,31 @@ func (w *World) integrate() {
 		// Descriptor pressure rises with the queue, the way it does on a real MTA:
 		// qmgr holds one descriptor per active delivery and one per queue file it
 		// is rewriting. At full spool the process is close to its hard limit.
+		//
+		// The trend alone read as scripted (180 -> 240 -> 1020, 17 distinct values
+		// over 180 scrapes), because a real process opens and closes descriptors
+		// all the time. Two deterministic additions fix that without touching the
+		// direction: per-scrape jitter, and a sawtooth that opens a descriptor per
+		// queued delivery and closes them in a batch when the batch completes. The
+		// noise is a hash of the story step, so the same seed still produces the
+		// same capture byte for byte.
 		s.FDMax = 1024
-		s.OpenFDs = 180 + int(820*fullness)
+		trend := 180 + int(820*fullness)
 		if localBlocked {
-			s.OpenFDs += 20
+			trend += 20
 		}
+		jitter := int(fdNoise(int64(story/worldStep))*34) - 17
+		// A batch of deliveries closes its descriptors every few story minutes,
+		// so the count sawtooths down and climbs back instead of ramping.
+		const batchPeriod = 6 * time.Minute
+		batch := -int(60 * float64(story%batchPeriod) / float64(batchPeriod))
+		s.OpenFDs = trend + jitter + batch
 		if s.OpenFDs > s.FDMax {
+			// EMFILE: a process at its limit reports the limit, not more.
 			s.OpenFDs = s.FDMax
+		}
+		if s.OpenFDs < 64 {
+			s.OpenFDs = 64
 		}
 		s.CPULoad = 0.2 + 3.1*fullness
 		if localBlocked {
@@ -960,4 +978,18 @@ func Untraced(service string) bool {
 		}
 	}
 	return false
+}
+
+// fdNoise is deterministic noise in [0,1). A measurement is not a function: two
+// scrapes of a busy process differ. It has to stay reproducible all the same, so
+// the value is a hash of the story step rather than a random draw - a re-run of
+// the same seed still produces the same capture, byte for byte.
+func fdNoise(step int64) float64 {
+	x := uint64(step)*0x9E3779B97F4A7C15 + 0xBF58476D1CE4E5B9
+	x ^= x >> 30
+	x *= 0xBF58476D1CE4E5B9
+	x ^= x >> 27
+	x *= 0x94D049BB133111EB
+	x ^= x >> 31
+	return float64(x>>11) / float64(uint64(1)<<53)
 }

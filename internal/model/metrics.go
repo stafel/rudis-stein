@@ -246,6 +246,16 @@ func Families() []Family {
 			Doc: "campaign fan-out by outcome; every outcome is monotone",
 		},
 		{
+			// The preventive half of the privacy exercise. The addressing of the
+			// message was only a span attribute, and a rule cannot fire on a span
+			// attribute: "refuse a campaign with more than N addresses in To:"
+			// needs a series, and this is it. One recipient means one message per
+			// person (Bcc); thousands means everybody is in the header.
+			Name: "newsletter.message.header_recipients", Service: ServiceNewsletter, Instrument: Gauge,
+			Unit: "{recipient}", Cardinality: 2,
+			Doc: "addresses in the To: header of the message the worker builds; >1 is a bulk disclosure",
+		},
+		{
 			// The queue of work the worker has not handed to the MTA yet. It falls
 			// to zero at the end of every campaign, so it is a gauge: publishing it
 			// as an outcome of the counter family made that family decrease.

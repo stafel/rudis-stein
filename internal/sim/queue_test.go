@@ -2,6 +2,7 @@ package sim
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rudisstein/shop-sim/internal/model"
 )
@@ -175,4 +176,52 @@ func TestCountersKeepReportingAfterTheirLastEvent(t *testing.T) {
 				key, len(seen[key]), expected)
 		}
 	}
+}
+
+// A measurement is not a function. The direction of the descriptor count is
+// pinned elsewhere; this pins the part that made it read as scripted: a straight
+// ramp taken from the queue depth produced 17 distinct values over 180 scrapes.
+// The count has to move around its trend, because a real qmgr opens and closes
+// descriptors all the time, and it must never exceed the hard limit.
+func TestOpenFDsLookMeasured(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+	series := findSeries(rec, "process_open_fds", nil)
+	if len(series) < 60 {
+		t.Fatalf("only %d samples, the test proves nothing", len(series))
+	}
+	distinct := map[float64]bool{}
+	var prev, jittered float64
+	for i, m := range series {
+		distinct[m.Value] = true
+		if limit, ok := lastValueAt(rec, "process_max_fds", m.Time); ok && m.Value > limit {
+			t.Fatalf("open fds %.0f exceed the hard limit %.0f", m.Value, limit)
+		}
+		if i > 0 && m.Value != prev {
+			jittered++
+		}
+		prev = m.Value
+	}
+	if len(distinct) < 30 {
+		t.Fatalf("only %d distinct values in %d samples: the series is a formula, not a measurement",
+			len(distinct), len(series))
+	}
+	// Neighbouring scrapes have to differ most of the time; a sawtooth that only
+	// moves once per story minute would still look quantised at this step.
+	if jittered < float64(len(series))*0.9 {
+		t.Fatalf("only %.0f of %d samples differ from their predecessor", jittered, len(series))
+	}
+}
+
+// lastValueAt reports the last value of a gauge at or before ts.
+func lastValueAt(rec *recorder, name string, ts time.Time) (float64, bool) {
+	series := findSeries(rec, name, nil)
+	var value float64
+	var ok bool
+	for _, m := range series {
+		if m.Time.After(ts) {
+			break
+		}
+		value, ok = m.Value, true
+	}
+	return value, ok
 }

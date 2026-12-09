@@ -1215,7 +1215,8 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 				"job:cleanup artifacts expire_in=1 week, registry retention=30d (gc schedule: daily 03:00)",
 				emit.Attrs("delivery.stage", "cleanup", "artifact.retention", "30d"))
 			add(model.ServiceNewsletter, "INFO",
-				fmt.Sprintf("Test send to self: OK (1 recipient in 4.2s, %d bytes)", e.sc.Cast.MessageBytes),
+				fmt.Sprintf("Test send to self: OK (1 recipient in %.1fs, %d bytes)",
+					testSendStory.Seconds(), e.sc.Cast.MessageBytes),
 				emit.Attrs("newsletter.test", true, "newsletter.recipients", 1))
 		}
 	case "campaign":
@@ -1258,6 +1259,14 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 				add(model.ServicePostgres, "WARN",
 					fmt.Sprintf("AUDIT statement executed by developer@bastion: %s", desc),
 					emit.Attrs("db.statement", desc, "db.user", "developer", "audit.source", "bastion"))
+				// The aftermath has to leave something behind: a statement that
+				// takes an exclusive lock on a table the shop is reading has to
+				// say so, or the outage has a trigger and no mechanism.
+				add(model.ServicePostgres, "WARN",
+					"lock wait: process 22914 still waiting for AccessExclusiveLock on relation "+
+						"newsletter_recipients (transaction 8831) after 1180.421 ms",
+					emit.Attrs("lock.type", "AccessExclusiveLock", "db.table", "newsletter_recipients",
+						"db.statement", desc, "db.duration_ms", 1180))
 				add(model.ServiceShopAPI, "ERROR",
 					"FATAL: terminating connection due to administrator command (pq: syntax error at or near \"WHERE\")",
 					emit.Attrs("db.system", "postgresql", "error.type", "FatalError"))
@@ -1270,8 +1279,35 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 					emit.Attrs("feature_flag", "newsletter", "feature_flag.enabled", false))
 			}
 		}
+	case "outage-unnoticed":
+		// The database is where the outage happens, so the database log has to
+		// describe it. Without these lines the audit line names the trigger and
+		// nothing names the consequence: no statement duration, no connection
+		// storm, no slow query - only the client's counters.
+		if at == e.world.phaseStart("outage-unnoticed") && e.world.restoreNeeded() {
+			add(model.ServicePostgres, "ERROR",
+				"ERROR: canceling statement due to statement timeout after 30000 ms",
+				emit.Attrs("db.statement", "SELECT r.id, r.email FROM newsletter_recipients r WHERE r.campaign_id = $1 ORDER BY r.id",
+					"db.duration_ms", 30000, "error.type", "QueryCanceled"))
+			add(model.ServicePostgres, "INFO",
+				"duration: 30012.418 ms statement: SELECT r.id, r.email FROM newsletter_recipients r "+
+					"WHERE r.campaign_id = $1 ORDER BY r.id",
+				emit.Attrs("db.statement", "SELECT r.id, r.email FROM newsletter_recipients r WHERE r.campaign_id = $1 ORDER BY r.id",
+					"db.duration_ms", 30012))
+			add(model.ServicePostgres, "WARN",
+				"connection storm: 96 clients waiting for a backend slot, 0 idle in transaction; "+
+					"remaining connection slots are reserved for non-replication superuser connections",
+				emit.Attrs("db.clients_waiting", 96, "db.clients_idle", 0))
+			add(model.ServicePostgres, "ERROR",
+				"could not receive data from client: Connection reset by peer",
+				emit.Attrs("error.type", "connection_reset", "db.system", "postgresql"))
+		}
 	case "outage-noticed":
-		if at == e.world.phaseStart("outage-noticed") {
+		// A failed rebuild and a failed rollback are part of the response to an
+		// outage, so a variant in which the shop never went down must not produce
+		// them. The phases exist in every variant - timings never change - which is
+		// exactly why the *events* have to be gated on the fault.
+		if at == e.world.phaseStart("outage-noticed") && e.world.restoreNeeded() {
 			// The attempted rollback: a pipeline that fails on its own terms.
 			// Nothing here says "rollback is impossible"; the job just fails.
 			add(model.ServiceDelivery, "INFO",
@@ -1285,7 +1321,7 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 				emit.Attrs("delivery.stage", "build", "delivery.pipeline", 1189, "error.type", "BuildFailed"))
 		}
 	case "artifact-rescue":
-		if at == e.world.phaseStart("artifact-rescue") {
+		if at == e.world.phaseStart("artifact-rescue") && e.world.restoreNeeded() {
 			add(model.ServiceDelivery, "INFO",
 				fmt.Sprintf("[job:rollback] $ crane manifest registry.rudisauto.ch/shop/newsletter-worker:%s", e.sc.Cast.PreviousVersion),
 				emit.Attrs("delivery.stage", "deploy", "delivery.version", e.sc.Cast.PreviousVersion))
@@ -1693,6 +1729,25 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		Service: model.ServiceNewsletter, Name: "newsletter.campaign.pending", Unit: "{recipient}",
 		Instrument: model.Gauge, Time: ts, Value: pending,
 		Attrs: map[string]string{"newsletter.id": e.sc.Cast.NewsletterID},
+	})
+
+	// The disclosure as a series, so "refuse a campaign addressed to more than N
+	// recipients" is a rule and not a query somebody has to remember. Before the
+	// campaign the last message the worker built is the developer's own test
+	// send, which has one recipient; from the campaign on it carries whatever
+	// the variant does with the recipient list.
+	headerRecipients := 1
+	if story >= e.world.phaseStart("campaign") &&
+		e.res.Axes.RecipientDisclosure == scenario.DisclosureToField {
+		headerRecipients = e.sc.Cast.Subscribers
+	}
+	out = append(out, emit.Metric{
+		Service: model.ServiceNewsletter, Name: "newsletter.message.header_recipients",
+		Unit: "{recipient}", Instrument: model.Gauge, Time: ts, Value: float64(headerRecipients),
+		Attrs: map[string]string{
+			"newsletter.id":   e.sc.Cast.NewsletterID,
+			"newsletter.mode": e.res.Axes.RecipientDisclosure,
+		},
 	})
 
 	// --- relay: the shop's ordinary mail --------------------------------------

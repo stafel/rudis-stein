@@ -568,6 +568,21 @@ func TestVariantCleanRun(t *testing.T) {
 		if strings.Contains(l.Body, "Restore from backup") {
 			t.Fatalf("clean-run restored a backup: %q", l.Body)
 		}
+		// The response to an outage is not part of a week without one. These lines
+		// were emitted unconditionally because the phase exists in every variant,
+		// and a black-box run over the control capture found them: a failed
+		// rebuild and a MANIFEST_UNKNOWN rollback in a week where nothing broke.
+		if strings.Contains(l.Body, "job:rebuild") || strings.Contains(l.Body, "MANIFEST_UNKNOWN") {
+			t.Fatalf("clean-run contains an outage response: %q", l.Body)
+		}
+	}
+	if v, ok := lastValue(rec, "delivery.build.failures", nil); ok && v > 0 {
+		t.Fatalf("clean-run reports %.0f failed pipelines: %v", v, "nothing broke")
+	}
+	for _, sp := range rec.spans {
+		if sp.Service == model.ServiceDelivery && sp.Status == emit.StatusError {
+			t.Fatalf("clean-run has a failed %q pipeline", sp.Name)
+		}
 	}
 }
 
