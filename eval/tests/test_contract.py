@@ -45,6 +45,25 @@ def test_every_declared_metric_is_documented():
     assert declared <= documented | opt_in, f"declared but undocumented: {declared - documented - opt_in}"
 
 
+def test_variant_absent_entries_are_real_contract_entries():
+    """A typo in the absent lists would silently stop a check from demanding anything.
+
+    The variant tables exist to relax the contract for a capture that does not
+    contain a fault. If a name does not match the documented list exactly, the
+    entry is dead and the check quietly keeps failing on the control variant.
+    """
+    pairs = (
+        (exp.VARIANT_ABSENT_LOG_MARKERS, exp.DOCUMENTED_LOG_MARKERS),
+        (exp.VARIANT_ABSENT_METRICS, exp.DOCUMENTED_METRICS),
+        (exp.VARIANT_ABSENT_SPANS, exp.DOCUMENTED_SPANS),
+    )
+    for absent, documented in pairs:
+        for axis, items in absent.items():
+            assert "=" in axis, f"{axis!r} is not an axis=value condition"
+            for item in items:
+                assert item in documented, f"{item!r} is not in the documented contract"
+
+
 def test_opt_in_metrics_are_declared_and_not_demanded():
     """A red herring must exist in the model but must never be required by the oracle.
 

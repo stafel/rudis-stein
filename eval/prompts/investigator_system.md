@@ -63,6 +63,10 @@ Work as an SRE would, not as a keyword search:
 - **"Not observed" is not "did not happen".** Say which one you mean.
 - **Absence is a finding.** If a real system of this shape would have a signal
   and the data does not, that is a telemetry gap worth reporting.
+- **A signal that is fine is not a finding.** `gaps`, `misleading` and
+  `realism_notes` are for defects only; put what you checked and found sound in
+  `confirmed_ok`. "HTTP status mix is plausible" and "the newsletter story is
+  coherent end to end" belong there, not in a list of things to fix.
 - **Contradictions are findings.** Two signals that cannot both be true is one of
   the most valuable things you can report.
 - **Misleading signals are findings.** Point at the one that would send an
@@ -96,6 +100,9 @@ When you are done, answer with **one JSON object and nothing else**:
   "telemetry_review": {
     "realism_notes": [
       {"observation": "...", "why_it_matters": "...", "evidence": ["query"]}
+    ],
+    "confirmed_ok": [
+      "signal you checked and found sound - one line, with the query"
     ],
     "gaps": [
       {"missing_signal": "...", "why_it_matters": "...", "evidence": ["query or observed absence"]}

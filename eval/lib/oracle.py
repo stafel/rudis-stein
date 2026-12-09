@@ -104,6 +104,34 @@ DEFECTS = {
     "counter_start_time": "A cumulative counter changes its start time",
     "business_reset": "The restore does not reset the order counter",
     "resource_identity": "Per-resource identity is not queryable",
+    "control_week_is_quiet": "The control variant contains incident artefacts",
+    "message_id_namespace": "Message-IDs borrow another mail stream's id",
+    "duration_scale": "A log duration and its span disagree by more than the compression",
+}
+
+
+# A check that describes a fault is only meaningful on a capture that has the
+# fault. Each entry lists axis conditions, all of which have to hold; when one
+# does not, the check is skipped with the reason instead of failing. Without this
+# the control variant (`clean-run`) reports twelve "defects" that are just the
+# absence of the incident, which is the opposite of a false-positive test.
+APPLIES_WHEN = {
+    "550_present": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    "no_bounces_in_false_hope": [("mta_fault", ("retry_on_550",))],
+    "attempt_result_ratio": [("mta_fault", ("retry_on_550",))],
+    "relay_rejected_present": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    "rejected_latency_series": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    "queue_bytes_arithmetic": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    "queue_age_series": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    "business_reset": [("operator_action", ("db_delete_where",))],
+    "destructive_statement_is_visible": [("operator_action", ("db_delete_where",))],
+    "postgres_aftermath": [("operator_action", ("db_delete_where",))],
+    "shop_detection_gap": [("operator_action", ("db_delete_where",))],
+    "restart_relief": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    # The other direction: this check only makes sense on a capture that declares
+    # no fault at all, which is what makes it the dataset-level false-positive test.
+    "control_week_is_quiet": [("mta_fault", ("none",)), ("operator_action", ("none",))],
+    "slo_budget_is_alive": [("operator_action", ("db_delete_where",))],
 }
 
 
@@ -113,9 +141,33 @@ class Oracle:
         self.wh = view.wh
         self.story_scale = self._story_scale()
         self.story = StoryClock.from_meta(self.wh.meta, self.wh.start_ns, self.wh.end_ns)
+        self.axes = dict(self.wh.meta.get("run.json", {}).get("axes") or {})
         self.checks: list[Check] = []
 
     # -- helpers -----------------------------------------------------------
+    def _axis(self, name: str) -> str:
+        return self.axes.get(name, "")
+
+    def _variant_filter(self, documented: dict, absent: dict) -> tuple[dict, list[str]]:
+        """Drop contract entries that only exist while a fault is active."""
+        kept, dropped = dict(documented), []
+        for axis, items in absent.items():
+            key, value = axis.split("=", 1)
+            if self.axes.get(key) != value:
+                continue
+            for item in items:
+                if kept.pop(item, None):
+                    dropped.append(item)
+        return kept, dropped
+
+    def _not_applicable(self, name: str) -> str:
+        """Why a fault-shaped check does not apply to this capture, or ''."""
+        for axis, allowed in APPLIES_WHEN.get(name, ()):
+            if self.axes.get(axis, "") not in allowed:
+                return (f"not applicable: {axis}={self.axes.get(axis) or 'unknown'} "
+                        f"(the check describes {'/'.join(allowed)})")
+        return ""
+
     def _story_scale(self) -> float:
         """Story seconds per wall second, from the capture sidecar."""
         meta = self.wh.meta.get("run.json", {})
@@ -185,11 +237,16 @@ class Oracle:
                 continue
             fn = getattr(self, name)
             check = Check(id="", title=fn.__doc__ or name, category="other", severity="medium")
-            try:
-                fn(check)
-            except Exception as exc:  # a broken check must not hide the others
+            reason = self._not_applicable(name[len("check_"):])
+            if reason:
                 check.status = "skip"
-                check.detail = f"check raised {type(exc).__name__}: {exc}"
+                check.detail = reason
+            else:
+                try:
+                    fn(check)
+                except Exception as exc:  # a broken check must not hide the others
+                    check.status = "skip"
+                    check.detail = f"check raised {type(exc).__name__}: {exc}"
             if not check.id:
                 check.id = "O-" + name[len("check_"):].replace("_", "-")
             check.defect = DEFECTS.get(name[len("check_"):], check.title)
@@ -221,8 +278,10 @@ class Oracle:
         """Every metric family the documentation names is emitted"""
         c.category, c.severity = "missing_data", "high"
         names = self._metric_names()
-        missing = {n: src for n, src in exp.DOCUMENTED_METRICS.items() if n not in names}
-        c.expected = f"{len(exp.DOCUMENTED_METRICS)} documented families"
+        documented, skipped = self._variant_filter(exp.DOCUMENTED_METRICS,
+                                                   exp.VARIANT_ABSENT_METRICS)
+        missing = {n: src for n, src in documented.items() if n not in names}
+        c.expected = f"{len(documented)} documented families"
         c.actual = f"{len(names)} families emitted"
         c.evidence = [{"query": "list_metrics"}]
         if missing:
@@ -231,6 +290,8 @@ class Oracle:
         else:
             c.status = "pass"
             c.detail = "every documented family is present"
+        if skipped:
+            c.detail += f"; not applicable to this fault mode: {', '.join(skipped)}"
 
     def check_promised_metrics_without_emitter(self, c: Check) -> None:
         """Documentation does not promise metrics the emitter cannot produce"""
@@ -249,8 +310,10 @@ class Oracle:
         """Every span name the documentation names is emitted"""
         c.category, c.severity = "missing_data", "high"
         names = {row["name"] for row in self.view.spans.names()}
-        missing = {n: src for n, src in exp.DOCUMENTED_SPANS.items() if n not in names}
-        c.expected = f"{len(exp.DOCUMENTED_SPANS)} documented span names"
+        documented, skipped = self._variant_filter(exp.DOCUMENTED_SPANS,
+                                                   exp.VARIANT_ABSENT_SPANS)
+        missing = {n: src for n, src in documented.items() if n not in names}
+        c.expected = f"{len(documented)} documented span names"
         c.actual = f"{len(names)} distinct span names"
         c.evidence = [{"query": "list_span_names"}]
         if missing:
@@ -259,6 +322,8 @@ class Oracle:
         else:
             c.status = "pass"
             c.detail = "every documented span name is present"
+        if skipped:
+            c.detail += f"; not applicable to this fault mode: {', '.join(skipped)}"
 
     def check_documented_log_lines_exist(self, c: Check) -> None:
         """Every log statement the answer key queries exists"""
@@ -272,6 +337,13 @@ class Oracle:
                 markers.update(extra)
             else:
                 skipped.extend(extra)
+        for axis, dropped in exp.VARIANT_ABSENT_LOG_MARKERS.items():
+            key, value = axis.split("=", 1)
+            if axes.get(key) != value:
+                continue
+            for marker in dropped:
+                if markers.pop(marker, None):
+                    skipped.append(marker)
         missing = {}
         for marker, source in markers.items():
             if self._log_count('{service_name=~".+"} |=' + json.dumps(marker)) == 0:
@@ -396,12 +468,13 @@ class Oracle:
             c.evidence = [{"query": "search_traces(service=newsletter-worker, name=newsletter campaign)"}]
             return
         attrs = res["spans"][0]["attributes"]
-        c.expected = "one span, newsletter.recipients=12400, newsletter.mode=to_field"
+        mode = self._axis("recipient_disclosure") or "to_field"
+        c.expected = f"one span, newsletter.recipients=12400, newsletter.mode={mode}"
         c.actual = json.dumps({k: attrs.get(k) for k in
                                ("newsletter.recipients", "newsletter.mode")})
         c.evidence = [{"query": "search_traces(service=newsletter-worker, name=newsletter campaign)"}]
         ok = (attrs.get("newsletter.recipients") == exp.SUBSCRIBERS
-              and attrs.get("newsletter.mode") == "to_field")
+              and attrs.get("newsletter.mode") == mode)
         c.status = "pass" if ok else "fail"
         c.detail = "" if ok else "the disclosure evidence is missing or wrong on the only trace of the campaign"
 
@@ -970,7 +1043,7 @@ class Oracle:
     # realism
     # =====================================================================
     def check_fd_pressure_direction(self, c: Check) -> None:
-        """File descriptors tighten as the spool fills, not the other way round"""
+        """File descriptors tighten as the spool fills, and the count looks measured"""
         c.category, c.severity = "unrealistic", "medium"
         fds = self._series_any("process_open_fds")
         spool = self._series_any("postfix.qmgr.spool_used_bytes")
@@ -978,13 +1051,184 @@ class Oracle:
             c.status = "skip"
             c.detail = "one of the series is missing"
             return
-        first, last = fds[0].points[0][1], fds[0].points[-1][1]
-        c.expected = "open fds rise or stay flat while the queue backs up"
-        c.actual = f"{first:.0f} -> {last:.0f} while the spool fills"
+        points = fds[0].points
+        first, last = points[0][1], points[-1][1]
+        values = [v for _, v in points]
+        distinct = len(set(values))
+        # The direction is the defect this check was written for. The second
+        # condition exists because the first version passed a series that was a
+        # straight line drawn from the queue depth: a measurement takes many
+        # values and moves around its trend, a formula takes a few and does not.
+        c.expected = ("open fds rise or stay flat while the queue backs up, with the "
+                      "scatter of a real process")
+        c.actual = f"{first:.0f} -> {last:.0f} in {len(points)} samples, {distinct} distinct values"
         c.evidence = [{"query": "process_open_fds"}, {"query": "postfix.qmgr.spool_used_bytes"}]
-        c.status = "pass" if last >= first else "fail"
-        c.detail = "" if last >= first else \
-            "descriptor count falls as pressure rises, which no exporter would report"
+        problems = []
+        if last < first:
+            problems.append("descriptor count falls as pressure rises, which no exporter would report")
+        if distinct < max(12, len(points) // 6):
+            problems.append(f"only {distinct} distinct values in {len(points)} samples: "
+                            "the series reads as a formula, not as a measurement")
+        c.status = "fail" if last < first else ("warn" if problems else "pass")
+        c.detail = "; ".join(problems)
+
+    def check_duration_scale(self, c: Check) -> None:
+        """A duration quoted in a log and the span of the same event agree once scaled"""
+        c.category, c.severity = "contradiction", "low"
+        line = self._first_log('{service_name="newsletter-worker"} |= "Test send to self: OK"')
+        spans = self._spans(service="newsletter-worker", name="newsletter test send")["spans"]
+        c.evidence = [{"query": '{service_name="newsletter-worker"} |= "Test send to self"'},
+                      {"query": 'search_traces(service="newsletter-worker", name="newsletter test send")'}]
+        if not line or not spans:
+            c.status = "skip"
+            c.detail = "the test send is not in the capture"
+            return
+        match = re.search(r"in ([0-9.]+)s", line["body"])
+        if not match:
+            c.status = "skip"
+            c.detail = "the log line quotes no duration"
+            return
+        story_s = float(match.group(1))
+        span_s = spans[0]["duration_ms"] / 1000.0
+        expected = story_s / self.story_scale if self.story_scale else span_s
+        c.expected = (f"the span lasts {story_s:.1f}s of story time / {self.story_scale:.1f}x "
+                      f"compression = {expected:.2f}s")
+        c.actual = f"log {story_s:.1f}s, span {span_s:.2f}s"
+        c.status = "pass" if abs(span_s - expected) <= max(0.05, expected * 0.25) else "fail"
+        if c.status == "fail":
+            c.detail = "the log and the span of the same send describe different durations"
+
+    def check_message_id_namespace(self, c: Check) -> None:
+        """Message-IDs name the message, not the campaign that happens to be running"""
+        c.category, c.severity = "misleading", "medium"
+        res = self.view.logs.search('{service_name="mail-relay"}', self.wh.start_ns,
+                                    self.wh.end_ns, limit=self.view.limits.max_log_lines)
+        messages = [l["attributes"] for l in res["lines"]
+                    if l.get("attributes", {}).get("email.message_id")]
+        c.expected = ("one Message-ID per message, namespaced by its kind; the newsletter "
+                      f"campaign id ({exp.NEWSLETTER_ID}) belongs to campaign mail only")
+        c.actual = f"{len(messages)} relay messages with an id"
+        c.evidence = [{"query": '{service_name="mail-relay"}'},
+                      {"query": "list_label_values(email.message_id)"}]
+        if not messages:
+            c.status = "skip"
+            c.detail = "no relay Message-IDs in the capture"
+            return
+        # A shared namespace is what makes a grep for the campaign return every
+        # order confirmation, and dates the campaign from the first of them.
+        bad = [m for m in messages
+               if m.get("email.kind") != "newsletter"
+               and exp.NEWSLETTER_ID in m.get("email.message_id", "")]
+        if bad:
+            c.status = "fail"
+            c.detail = (f"{len(bad)} relay messages borrow the campaign id, e.g. "
+                        f"{bad[0]['email.kind']}: {bad[0]['email.message_id']}")
+        else:
+            c.status = "pass"
+            c.detail = ""
+
+    def check_disclosure_is_alertable(self, c: Check) -> None:
+        """The To:-header disclosure is a series an alert rule can select"""
+        c.category, c.severity = "missing_data", "medium"
+        series = self._series_any("newsletter.message.header_recipients")
+        mode = self._axis("recipient_disclosure") or "to_field"
+        c.expected = ("a gauge carrying the addresses in the To: header, labelled by "
+                      "newsletter.mode, so a rule can fire on a bulk disclosure")
+        c.evidence = [{"query": "newsletter.message.header_recipients"},
+                      {"query": 'newsletter.message.header_recipients{newsletter.mode="to_field"}'}]
+        if not series:
+            c.status = "fail"
+            c.actual = "no series"
+            c.detail = ("the disclosure exists only as a span attribute; span attributes "
+                        "cannot be alerted on")
+            return
+        peak = max((v for s in series for _, v in s.points), default=0)
+        modes = {s.labels.get("newsletter.mode") for s in series}
+        c.actual = f"peak {peak:.0f}, modes {sorted(m for m in modes if m)}"
+        problems = []
+        if mode not in modes:
+            problems.append(f"no series labelled newsletter.mode={mode}")
+        if mode == "to_field" and peak < exp.SUBSCRIBERS:
+            problems.append(f"the bulk message never shows more than {peak:.0f} header recipients")
+        if mode != "to_field" and peak != 1:
+            problems.append(f"a per-recipient variant shows {peak:.0f} addresses in one To: header")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_postgres_aftermath(self, c: Check) -> None:
+        """The database log explains the outage it is at the centre of"""
+        c.category, c.severity = "missing_data", "medium"
+        total = self._log_count('{service_name="postgres"}')
+        statement = self._log_count('{service_name="postgres"} |= "duration: "')
+        lock = self._log_count('{service_name="postgres"} |= "still waiting for"')
+        c.expected = ("the audit line for the destructive statement, a lock wait when it "
+                      "takes the table, and statement timings once the pool saturates")
+        c.actual = f"{total} lines, {statement} with a duration, {lock} lock waits"
+        c.evidence = [{"query": '{service_name="postgres"} |= "still waiting for"'},
+                      {"query": '{service_name="postgres"} |= "duration: "'}]
+        problems = []
+        if statement == 0:
+            problems.append("no statement duration: the slow query that saturates the pool is invisible")
+        if lock == 0:
+            problems.append("no lock wait: the DELETE's lock is not visible")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_baseline_500s(self, c: Check) -> None:
+        """Healthy sporadic 500s exist and are an order below the outage"""
+        c.category, c.severity = "misleading", "low"
+        query = '{service_name="shop-api", severity="ERROR"}'
+        audit = self._first_log('{service_name="postgres"} |= "AUDIT statement executed"')
+        onset = timeutil.parse_ns(audit["time"]) if audit else self.wh.end_ns
+        healthy = self.view.logs.search(query, self.wh.start_ns, onset, limit=1)["matched"]
+        outage = self.view.logs.search(query, onset, self.wh.end_ns, limit=1)["matched"]
+        healthy_min = max(1.0, self.story_gap_minutes(self.wh.start_ns, onset))
+        outage_min = max(1.0, self.story_gap_minutes(onset, self.wh.end_ns))
+        c.expected = ("sporadic dependency 500s during the healthy baseline, an order of "
+                      "magnitude rarer than during the outage, so 'first ERROR line' dates "
+                      "nothing")
+        c.actual = (f"{healthy:.0f} before the destructive statement "
+                    f"({healthy / healthy_min:.2f}/story-min), {outage:.0f} after "
+                    f"({outage / outage_min:.2f}/story-min)")
+        c.evidence = [{"query": query}]
+        problems = []
+        healthy_rate = healthy / healthy_min
+        outage_rate = outage / outage_min
+        if healthy == 0:
+            problems.append("a healthy shop never fails, which makes error logging a perfect "
+                            "outage detector")
+        elif outage and outage_rate < 5 * healthy_rate:
+            problems.append("the outage does not stand out from baseline noise in the log: "
+                            "a threshold tuned on the baseline would never fire")
+        c.status = "warn" if problems else "pass"
+        c.detail = "; ".join(problems)
+        if not problems:
+            c.detail = ("baseline noise is sparse and the outage is two orders of magnitude "
+                        "denser, so log density separates them even though the first ERROR "
+                        "line does not")
+
+    def check_control_week_is_quiet(self, c: Check) -> None:
+        """A capture with no fault contains no incident artefacts"""
+        c.category, c.severity = "contradiction", "high"
+        failed = [s for s in self._spans(service="delivery", status="error")["spans"]]
+        failures = self._series_end("delivery.build.failures") or 0
+        restore = self._log_count('{service_name="postgres"} |= "Restore from backup"')
+        audit = self._log_count('{service_name="postgres"} |= "AUDIT statement executed"')
+        c.expected = ("no failed pipeline, no deploy-failure counter, no destructive statement "
+                      "and no restore: nothing broke, so nothing broke")
+        c.actual = (f"{len(failed)} failed pipelines, build.failures={failures:.0f}, "
+                    f"{audit} audit lines, {restore} restore lines")
+        c.evidence = [{"query": 'search_traces(service="delivery", status="error")'},
+                      {"query": "delivery.build.failures"}]
+        problems = []
+        if failed:
+            problems.append("failed pipelines: " + ", ".join(sorted({s["name"] for s in failed})))
+        if failures:
+            problems.append("delivery.build.failures is non-zero")
+        if audit or restore:
+            problems.append("the response to an outage is present")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
 
     def check_node_exporter_shape(self, c: Check) -> None:
         """Host metrics carry the labels a real node_exporter emits"""

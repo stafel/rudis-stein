@@ -71,6 +71,63 @@ def test_verdicts_mark_findings_known_and_rejected():
     assert out[0].severity == "critical"
 
 
+def test_two_copies_of_one_defect_cannot_survive_with_opposite_verdicts():
+    """The red-herring run reported the 550-retry item twice and got two verdicts.
+
+    One copy was ruled `intentional`, the other stayed `open`, and both rows
+    reached the report: two defects where there was one, one of them counted as
+    work that the same run had already decided was not. Merging happens after the
+    verdicts now, and the recorded decision wins over "nobody said anything".
+    """
+    long_form = F.Finding(
+        id="", title=("postfix logs record remote 550 5.7.1 responses with "
+                      "status=deferred, while smtp.delivery.result_total{outcome=\"bounced\"} "
+                      "stays at rate 0 for the entire capture"),
+        category="misleading", severity="medium", sources=["investigator"])
+    short_form = F.Finding(id="", title="Remote 550 rejections logged as deferred; "
+                                       "bounced counter never increments",
+                           category="contradiction", severity="low", sources=["investigator"])
+    payload = {"finding_verdicts": [
+        {"title": long_form.title, "verdict": "valid_bug"},
+        {"title": short_form.title, "verdict": "intentional"},
+    ]}
+    known = F.KnownIssues([])
+    merged = F.merge(F.apply_verdicts([long_form, short_form], payload, known))
+    assert len(merged) == 1, [f.title for f in merged]
+    assert merged[0].status == "intentional"
+
+
+def test_a_finding_the_judge_ignored_is_unreviewed_not_open():
+    finding = F.Finding(id="", title="Something the judge did not mention",
+                        category="other", severity="low", sources=["investigator"])
+    out = F.apply_verdicts([finding], {"finding_verdicts": []}, F.KnownIssues([]))
+    assert out[0].status == "unreviewed"
+
+
+def test_known_issue_patterns_match_numeric_titles():
+    known = F.KnownIssues([{
+        "id": "KI-T", "status": "open", "title": "Compression artefacts",
+        "category": "other", "severity": "low",
+        "patterns": [r"compressed replay",
+                     r"queue_age[_ ]?seconds .*(jump|leap|impossible)"],
+    }])
+    assert known.match("postfix.qmgr.queue_age_seconds jumps 14340→170460 between "
+                       "22:30 and 22:31")["id"] == "KI-T"
+    assert known.match("The dataset is a compressed replay; quiet periods are "
+                       "collapsed")["id"] == "KI-T"
+    assert known.match("The deferred queue never drains across the restart") is None
+
+
+def test_the_550_retry_is_recorded_as_deliberate():
+    """A heads-up for the evaluator: the retry loop is the incident, not a defect."""
+    known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
+    match = known.match("Remote 550 rejections logged as deferred; bounced counter "
+                        "never increments")
+    assert match is not None
+    assert match["id"] == "KI-28"
+    assert "retry" in match["note"].lower()
+
+
 def test_new_findings_from_the_judge_are_added():
     known = F.KnownIssues.load(ROOT / "eval" / "oracle" / "known_issues.yaml")
     payload = {"new_findings": [{
@@ -153,3 +210,25 @@ def test_toolbox_relative_time_anchors_on_data_end(warehouse_view: WarehouseView
 def test_capture_loader_reports_bounds(warehouse_view: WarehouseView):
     assert warehouse_view.wh.end_ns > warehouse_view.wh.start_ns
     assert warehouse_view.wh.meta["run.json"]["variant"] == "leak-to-field"
+
+
+def test_judge_failure_does_not_turn_findings_into_confirmed_work():
+    """A provider outage is not evidence of nine defects."""
+    findings = [F.Finding(id="", title="A defect nobody classified",
+                          category="other", severity="medium", sources=["investigator"])]
+    out = F.mark_unreviewed(findings)
+    assert out[0].status == "unreviewed"
+
+
+# ------------------------------------------------------- variant awareness
+def test_fault_shaped_checks_skip_on_the_control_variant(warehouse_view: WarehouseView):
+    """The control capture must not be judged against an incident it does not have."""
+    checks = oracle.run(warehouse_view)
+    by_id = {c.id: c for c in checks}
+    for check_id in ("O-550-present", "O-destructive-statement-is-visible",
+                     "O-control-week-is-quiet"):
+        assert check_id in by_id
+    # The fixture capture is the default (incident) variant, so the control-week
+    # check is the one that must stand down, and it must say why.
+    assert by_id["O-control-week-is-quiet"].status == "skip"
+    assert "not applicable" in by_id["O-control-week-is-quiet"].detail

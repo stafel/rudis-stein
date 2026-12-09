@@ -32,6 +32,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--window", help="compression window, e.g. 45m")
     parser.add_argument("--seed", type=int, help="override the scenario seed")
     parser.add_argument("--profile", help="volume profile: vm or small")
+    parser.add_argument("--brief", help="incident brief to give the investigator, "
+                                        "default eval/briefs/<variant>.md")
     parser.add_argument("--out", help="output directory, default eval/reports")
     parser.add_argument("--run-id", help="explicit run id (directory name)")
     parser.add_argument("--simtags", action="store_true",
@@ -59,8 +61,11 @@ def main(argv: list[str]) -> int:
         settings.capture.seed = args.seed
     if args.profile:
         settings.capture.profile = args.profile
+    if args.brief:
+        settings.brief = args.brief
     if args.out:
         settings.out_dir = args.out
+    settings.use_variant_brief()
     if args.simtags:
         settings.capture.sim_tags = True
     if args.keep_warehouse:

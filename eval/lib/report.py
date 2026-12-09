@@ -27,11 +27,18 @@ def write_findings(path: Path, findings: list[Finding], *, meta: dict) -> None:
             "known": sum(1 for f in findings if f.status == "known"),
             "rejected": sum(1 for f in findings if f.status in ("rejected", "false_positive", "agent_error")),
             "intentional": sum(1 for f in findings if f.status == "intentional"),
+            "unreviewed": sum(1 for f in findings if f.status == "unreviewed"),
         },
         "findings": [f.to_yaml() for f in findings],
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True,
                                    width=100), encoding="utf-8")
+
+
+def load_findings(path: Path) -> dict:
+    """Re-read a previous findings.yaml, for re-judging a finished run."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return {"run": raw.get("run") or {}, "findings": raw.get("findings") or []}
 
 
 def write_report(path: Path, *, run_id: str, meta: dict, findings: list[Finding],
@@ -61,6 +68,11 @@ def write_report(path: Path, *, run_id: str, meta: dict, findings: list[Finding]
         add(f"| Stop reason | `{usage.get('stop_reason', 'unknown')}` |")
     add("")
 
+    if meta.get("judge_errors") and not judge_payload.get("scores"):
+        add("> **The judge did not return a verdict.** Every finding below is "
+            "`unreviewed`: nothing was classified, so nothing here is confirmed "
+            "work.\n>\n> " + "; ".join(meta["judge_errors"])[:600] + "\n")
+
     if judge_payload.get("scores"):
         add("## Scores (judge)\n")
         add("| Axis | Score |\n|---|---|")
@@ -87,6 +99,7 @@ def write_report(path: Path, *, run_id: str, meta: dict, findings: list[Finding]
                     add(f"**{title}:** " + "; ".join(verdict[key]) + "\n")
 
     open_findings = [f for f in findings if f.status == "open"]
+    unreviewed = [f for f in findings if f.status == "unreviewed"]
     known = [f for f in findings if f.status == "known"]
     rejected = [f for f in findings if f.status in ("rejected", "false_positive", "agent_error")]
 
@@ -110,6 +123,14 @@ def write_report(path: Path, *, run_id: str, meta: dict, findings: list[Finding]
             query = ev.get("query", "")
             obs = ev.get("observation", "")
             add(f"- **Evidence:** `{query}`" + (f" — {obs}" if obs else ""))
+        add("")
+
+    if unreviewed:
+        add(f"## Unreviewed ({len(unreviewed)})\n")
+        add("The judge returned no verdict for these. They are neither confirmed work "
+            "nor cleared: read them before counting the round.\n")
+        for f in unreviewed:
+            add(f"- {f.title} _(by {', '.join(f.sources)})_")
         add("")
 
     add(f"## Known issues reproduced ({len(known)})\n")

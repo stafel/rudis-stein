@@ -119,6 +119,21 @@ class Settings:
         path = Path(value)
         return path if path.is_absolute() else (ROOT / path)
 
+    def use_variant_brief(self) -> None:
+        """Pick `eval/briefs/<variant>.md` when it exists.
+
+        The brief is what the investigator is told *before* it looks, so it has to
+        match the capture: the fault variant gets the incident report, the control
+        variant gets a neutral week. Without this a `clean-run` investigation is
+        handed the `leak-to-field` brief and spends its budget hunting for an
+        incident the data does not contain.
+        """
+        if not self.brief.endswith("leak-to-field.md"):
+            return
+        candidate = Path(self.brief).with_name(f"{self.capture.variant}.md")
+        if candidate.exists():
+            self.brief = str(candidate)
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -207,3 +222,4 @@ def _apply(settings: Settings, raw: dict) -> None:
     for key in ("brief", "out_dir", "keep_warehouse"):
         if key in raw:
             setattr(settings, key, raw[key])
+    settings.use_variant_brief()

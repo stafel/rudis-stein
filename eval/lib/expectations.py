@@ -41,6 +41,7 @@ DOCUMENTED_METRICS = {
     "shop.revenue.total": "docs/answers §7",
     "shop.cart.abandoned": "DESIGN §7",
     "newsletter.recipients": "SCENARIO §4",
+    "newsletter.message.header_recipients": "docs/answers §3 (the preventive alert: a rule cannot select a span attribute)",
     "newsletter.campaign.pending": "DESIGN §7 (a gauge: it falls to zero when a campaign ends)",
     "newsletter.job.duration": "SCENARIO §4 (deploy phase) promises it",
     "delivery.build.failures": "SCENARIO §4 (artifact-rescue) promises it",
@@ -129,10 +130,48 @@ DOCUMENTED_LOG_MARKERS = {
     "Restore from backup": "docs/answers §7",
     "order-sync": "docs/answers §7",
     "Stundenbericht": "docs/answers §7",
+    "still waiting for AccessExclusiveLock": "docs/answers §5 (the DELETE's lock, so the outage has a mechanism)",
+    "duration: ": "docs/answers §5 (postgres statement timing at the outage onset)",
+}
+
+# Log statements that only exist while the matching fault is active. The oracle
+# drops them when the capture declares the healthy value of the axis, so the
+# control variant can be put through the same checks - which is what makes the
+# cross-variant false-positive test possible.
+VARIANT_ABSENT_LOG_MARKERS = {
+    "mta_fault=none": [
+        "550 5.7.1 SPAM filter has blocked this source IP",
+        "status=deferred",
+        "452 4.3.1 Insufficient system storage",
+        "No space left on device",
+        "NOQUEUE: reject",
+    ],
+    "operator_action=none": [
+        "AUDIT statement executed by developer",
+        "FATAL: termina",
+        "Onlineshop nicht erreichbar",
+        "Restore from backup",
+        "still waiting for AccessExclusiveLock",
+        "duration: ",
+        "MANIFEST_UNKNOWN",
+    ],
+}
+
+# The same idea for the other two inventories: a signal that only exists because
+# something broke. The control variant has no failed pipeline, so demanding the
+# deploy-failure counter or the failed-rollback trace there would report the
+# absence of an incident as missing data.
+VARIANT_ABSENT_METRICS = {
+    "operator_action=none": ["delivery.build.failures"],
+}
+
+VARIANT_ABSENT_SPANS = {
+    "operator_action=none": ["pipeline #1189", "pipeline #1190"],
 }
 
 # Scenario facts of the default variant. Each one is a hard number from the
 # cast block of scenarios/newsletter-leak.yaml.
+NEWSLETTER_ID = "NL-2024-11"
 SUBSCRIBERS = 12400
 BLOCKED_RECIPIENTS = 6700
 MESSAGE_BYTES = 3250586
@@ -140,13 +179,9 @@ SPOOL_MAX_BYTES = 21474836480
 DETECTION_GAP_STORY_MINUTES = 60  # shop down -> first shop ticket
 RESTART_RELIEF_STORY_MINUTES = 20
 
-# Variant-specific expectations, keyed by the axis the oracle can read from the
-# capture sidecar. The evaluator only runs `leak-to-field` today, but keeping the
-# contract next to the checks means adding a variant is a data change.
-VARIANT_CONTRACT = {
-    "leak-to-field": {
-        "present": ["550", "452", "rejected", "to_field"],
-        "absent": ["bounced", "bounce_after_5xx"],
-        "untraced": ["mail01", "ticketing"],
-    },
-}
+# Variant handling lives in two places, both driven by the axes in the capture
+# sidecar: `VARIANT_LOG_MARKERS` / `VARIANT_ABSENT_LOG_MARKERS` above decide which
+# log statements the contract demands, and `APPLIES_WHEN` in `lib/oracle.py`
+# decides which fault-shaped checks run at all. A `VARIANT_CONTRACT` table used to
+# sit here and was never read by the oracle - a second source of truth that would
+# have drifted, which is why it is gone rather than updated.

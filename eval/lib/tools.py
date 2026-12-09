@@ -144,6 +144,39 @@ class Toolbox:
     def _names(self) -> set[str]:
         return {n[len("_tool_"):] for n in dir(self) if n.startswith("_tool_")}
 
+    def _fit_series(self, result: dict, floor_points: int = 4) -> dict:
+        """Keep the answer inside the result budget by losing resolution first.
+
+        A hard character cut used to end the JSON mid-array, and a later series
+        simply was not in the text any more: one investigator concluded the
+        /var/spool filesystem series did not exist while it was sitting behind
+        45 points of `/`. So the points give way before the series do, the
+        overview always names every series, and `trimmed` says what was lost.
+        """
+        if len(json.dumps(result, default=str, separators=(",", ":"))) <= self.max_result_chars:
+            return result
+        cap = self.limits.max_points_per_series
+        while cap > floor_points:
+            cap //= 2
+            result = dict(result)
+            result["points_capped_per_series"] = cap
+            result["series"] = [dict(s, points=(s.get("points") or [])[:cap]) if "points" in s else s
+                                for s in result.get("series", [])]
+            result["trimmed"] = f"points cut to {cap} per series to fit the result budget"
+            if len(json.dumps(result, default=str, separators=(",", ":"))) <= self.max_result_chars:
+                return result
+        # Still too large: drop whole series from the tail, never from the middle,
+        # and keep the overview so the reader knows they exist.
+        kept = result.get("series", [])
+        while len(kept) > 1:
+            kept = kept[:-1]
+            result = dict(result, series=kept, series_truncated=True,
+                          trimmed=f"only {len(kept)} of {result.get('series_count', len(kept))} "
+                                  "series shown; the overview lists the rest")
+            if len(json.dumps(result, default=str, separators=(",", ":"))) <= self.max_result_chars:
+                return result
+        return result
+
     def _encode(self, result) -> str:
         body = json.dumps(result, default=str, separators=(",", ":"))
         if len(body) > self.max_result_chars:
@@ -222,16 +255,19 @@ class Toolbox:
         series, stats = self.view.metrics.evaluate(expr, start_ns, end_ns, step_ns)
         cap = self.limits.max_points_per_series
         payload = [s.to_json(limit=cap) for s in series[: self.limits.max_series]]
-        return {
+        return self._fit_series({
             "expr": expr,
             "window": {"start": timeutil.format_ns(start_ns), "end": timeutil.format_ns(end_ns),
                        "step": timeutil.format_duration(step_ns)},
             "series_count": len(series),
             "series_truncated": len(series) > len(payload),
+            # First key on purpose: a result that is trimmed for size must still
+            # name every series it contains.
+            "series_overview": [s.overview() for s in series[: self.limits.max_series]],
             "points_capped_per_series": cap,
             "stats": stats,
             "series": payload,
-        }
+        })
 
     def _tool_query_histogram(self, metric: str, quantiles: list | None = None,
                               group_by: list | None = None, matchers: dict | None = None,
@@ -246,9 +282,12 @@ class Toolbox:
         ms = tuple(Matcher(k, "=", str(v)) for k, v in (matchers or {}).items())
         out, stats = self.view.metrics.histogram_quantiles(
             metric, start_ns, end_ns, step_ns, qs, tuple(group_by or ()), ms)
-        return {"metric": metric, "quantiles": qs, "stats": stats,
-                "series_truncated": len(out) > self.limits.max_series,
-                "series": out[: self.limits.max_series]}
+        return self._fit_series({
+            "metric": metric, "quantiles": qs, "stats": stats,
+            "series_truncated": len(out) > self.limits.max_series,
+            "series_overview": [{"labels": s.get("labels", {})} for s in out[: self.limits.max_series]],
+            "series": out[: self.limits.max_series],
+        })
 
     def _tool_query_logs(self, query: str, start: str | None = None,
                          end: str | None = None, limit: int = 30,

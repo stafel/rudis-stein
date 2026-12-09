@@ -338,9 +338,44 @@ class LogStore:
             for r in rows
         ]
 
+    # Labels a log line can be selected on: the columns, plus whatever the
+    # emitters put in the attribute map. Anything else matches nothing, forever.
+    LOG_LABELS = ("service_name", "service", "severity", "trace_id", "span_id")
+
+    def _check_labels(self, sel) -> None:
+        """Reject a selector on a label that does not exist.
+
+        `{service_name="mail01", body=~"restart"}` returns zero lines, and zero
+        lines reads as "the event never happened": an investigator concluded the
+        maintenance restart left no trace while the restart line was sitting in
+        the capture. A query error costs one tool call and teaches the real label
+        set; a silent empty result costs the finding.
+        """
+        unknown = [m.key for m in sel.matchers if m.key not in self.LOG_LABELS]
+        if not unknown:
+            return
+        known = self.label_names()
+        bad = [k for k in unknown if k not in known]
+        if bad:
+            raise QueryError(
+                "no log label named " + ", ".join(repr(k) for k in bad)
+                + "; selectable labels are "
+                + ", ".join(sorted(set(self.LOG_LABELS) | set(known)))[:400]
+                + '. The line body is filtered with |= "text" or |~ "regex", not with a label matcher.'
+            )
+
+    def label_names(self) -> list[str]:
+        """Every attribute key any log line carries, plus the columns."""
+        if getattr(self, "_label_names", None) is None:
+            rows = self.conn.execute(
+                "SELECT DISTINCT j.key FROM logs, json_each(logs.labels) AS j")
+            self._label_names = sorted(r[0] for r in rows)
+        return self._label_names
+
     def search(self, query: str, start_ns: int, end_ns: int, limit: int | None = None,
                order: str = "asc") -> dict:
         sel = parse_log_selector(query)
+        self._check_labels(sel)
         limit = min(limit or self.limits.max_log_lines, self.limits.max_log_lines)
         sql = "SELECT service,severity,body,labels,trace_id,span_id,t_ns FROM logs WHERE t_ns BETWEEN ? AND ?"
         args: list = [start_ns, end_ns]
@@ -403,6 +438,7 @@ class LogStore:
 
     def count(self, query: str, start_ns: int, end_ns: int, interval_ns: int) -> dict:
         sel = parse_log_selector(query)
+        self._check_labels(sel)
         sql = "SELECT (t_ns / ?) * ? AS bucket, service, severity, COUNT(*) FROM logs"
         args: list = [interval_ns, interval_ns]
         sql += " WHERE t_ns BETWEEN ? AND ?"

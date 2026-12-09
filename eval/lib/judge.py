@@ -60,10 +60,15 @@ def oracle_digest(checks: list) -> str:
 def known_digest(known: KnownIssues) -> str:
     if not known.entries:
         return "No known issues recorded."
-    lines = ["Known issues (already documented; not news, not to be re-filed):"]
+    lines = ["Known issues (already documented; not news, not to be re-filed). "
+             "Each one comes with the reason it is recorded, and some of them are "
+             "deliberate design choices rather than defects:"]
     for entry in known.entries:
         lines.append(f"- {entry['id']}: {entry['title']} ({entry.get('category')}, "
                      f"{entry.get('severity')})")
+        reason = " ".join((entry.get("note") or "").split())
+        if reason:
+            lines.append(f"  why: {reason[:400]}")
     return "\n".join(lines)
 
 

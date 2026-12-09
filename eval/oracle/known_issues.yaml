@@ -422,12 +422,12 @@ issues:
   # ---------------------------------------------------------------------------
 
   - id: KI-24
-    status: open
+    status: fixed
     title: The newsletter disclosure is not alertable, only visible on a span
     category: missing_data
     severity: medium
     area: newsletter-worker
-    oracle_check: ""
+    oracle_check: O-disclosure-is-alertable
     aliases:
       - No metric for newsletter header size or To-field recipient count
       - The To-header privacy leak exists only in a log line
@@ -440,16 +440,18 @@ issues:
       recipients" is unimplementable, and that is the preventive half of the
       privacy exercise.
     fix_hint: >
-      Export something a rule can select, e.g. a newsletter.header.recipients gauge
-      or newsletter.mode as a label on newsletter.recipients.
+      Done: newsletter.message.header_recipients is a gauge carrying the addresses
+      in the To: header, labelled by newsletter.mode, so a rule fires on a bulk
+      disclosure. O-disclosure-is-alertable pins it in both directions: one address
+      per message in a Bcc variant, the whole campaign in a To-header variant.
 
   - id: KI-25
-    status: open
+    status: fixed
     title: postgres emits two log lines for the whole story
     category: missing_data
     severity: medium
     area: postgres
-    oracle_check: ""
+    oracle_check: O-postgres-aftermath
     aliases:
       - postgres has no statement log, lock holder or slow-query signal
       - The shop outage aftermath cannot be read from the database log
@@ -460,11 +462,13 @@ issues:
       slow query. Attribution is fine - the audit line is the trigger - but the
       aftermath is silent.
     fix_hint: >
-      A few duration/statement lines at the outage onset and one lock-wait line at
-      the DELETE.
+      Done: the DELETE logs the AccessExclusiveLock it takes, and the outage onset
+      logs the cancelled slow query, its duration, the connection storm and the
+      reset. O-postgres-aftermath fails if either the lock wait or the statement
+      timing disappears again.
 
   - id: KI-26
-    status: open
+    status: fixed
     title: process_open_fds is quantised and ramps too smoothly to be a measurement
     category: unrealistic
     severity: low
@@ -479,8 +483,9 @@ issues:
       samples, 180 -> 240 -> 1020 and then pinned, reads as scripted rather than
       measured.
     fix_hint: >
-      Add jitter and a sawtooth (a delivery closes descriptors) while keeping the
-      trend and the ceiling near the limit.
+      Done: deterministic per-scrape jitter plus a delivery-batch sawtooth, on top
+      of the unchanged trend. O-fd-pressure-direction now fails on both a falling
+      trend and a series with too few distinct values to be a measurement.
 
   - id: KI-27
     status: open
@@ -495,6 +500,17 @@ issues:
       - The dataset is a compressed replay and the durations are scaled
       - The dataset is a compressed replay; quiet periods are collapsed
       - Compressed replay so absolute durations are not real
+      - The dataset is a compressed replay
+    # Titles of this defect are mostly numbers, so an alias list was never going
+    # to keep up: "queue_age_seconds jumps 14340 -> 170460 between 22:30 and
+    # 22:31" matched nothing and was re-filed as new work in two runs. A regex
+    # matches the shape of the claim instead of one wording of it.
+    patterns:
+      - "compressed replay"
+      - "queue_age[_ ]?seconds .*(jump|leap|impossible|between samples)"
+      - "(collapsed|idle) (phase|period).*(gap|missing)"
+      - "absolute durations? (are|is) (scaled|not real)"
+      - "sample gaps? .*(missing data|collapsed)"
     note: >
       Not a dataset defect: the brief already says ordering and shape are meaningful
       while absolute durations are scaled, and the judge has rejected this in every
@@ -502,4 +518,122 @@ issues:
       to be matched and marked known rather than re-investigated.
     fix_hint: >
       Harness-side only: keep this entry so the finding is classified rather than
-      refiled. The clean F-006 and hostile F-005/F-008 are instances of it.
+      refiled. The clean F-006 and hostile F-005/F-008 are instances of it, and the
+      regex patterns exist so the next wording of the same claim is matched too.
+
+  - id: KI-28
+    status: open
+    title: The MTA retries a permanent 550 and never bounces, which is the fault, not a defect
+    category: other
+    severity: low
+    area: mail01
+    oracle_check: no_bounces_in_false_hope
+    aliases:
+      - Remote 550 rejections logged as deferred; bounced counter never increments
+      - A 550 is logged with status=deferred and outcome=bounced stays at zero
+      - Counting a permanent rejection as deferred understates permanent failure
+      - The bounced outcome never increments while the log says 550
+    patterns:
+      - "550.*(status=deferred|deferred)"
+      - "(bounce[d]?|permanent).*(never increas|stays? (at )?zero|rate 0)"
+      - "(deferred).*(bounce.*(zero|never))"
+    note: >
+      Deliberate, and it is the incident: in `retry_on_550` the MTA treats a
+      permanent 5xx as retryable, so the message stays deferred and is retried
+      until the spool fills. `smtp.delivery.result_total{outcome="bounced"}` is
+      therefore zero for the whole capture, and O-no-bounces-in-false-hope asserts
+      exactly that. An investigator may (and should) describe the retry loop as
+      the mechanism; filing it as a telemetry defect is the mistake. The judge's
+      verdicts on this item already said `intentional` twice; it still reached the
+      open list as a second copy of the finding, which is why it is recorded here.
+    fix_hint: >
+      Nothing to change in the simulator. The honest reading is "the log embeds
+      the 550 text; the counter says deferred because that is what the MTA did".
+      The `bounce_after_5xx` variant is the counter-example: same message, honoured
+      rejection, DSN storm.
+
+  - id: KI-29
+    status: open
+    title: Healthy sporadic 500s are logged at ERROR, so the first ERROR line dates the outage wrong
+    category: other
+    severity: low
+    area: shop-api
+    oracle_check: baseline_500s
+    aliases:
+      - shop-web ERROR logs show 500s before the real outage
+      - The first ERROR 500 predates the outage by 25 minutes
+      - Error logs and error-rate metrics disagree on outage onset
+    patterns:
+      - "(first|early).*(500|error).*(before|predate|earlier)"
+      - "5xx? .*(predate|before the (real )?outage)"
+    note: >
+      Deliberate: an unhandled 500 is logged at ERROR by every web framework, and
+      a shop on a dependency that occasionally times out has a few of them in a
+      healthy hour. The lesson is that log presence dates nothing and the
+      status-code rate does - the metrics mark the onset, the logs do not.
+      O-baseline-500s keeps the two sides honest: the baseline must produce some
+      errors, and the outage must stay an order of magnitude denser per story
+      minute, otherwise a threshold tuned on the baseline would never fire.
+    fix_hint: >
+      Nothing to change. Downgrading healthy 500s to WARN was the alternative and
+      was rejected: it would make the log stream a reliable outage detector, which
+      is a less useful dataset than one where the two signals disagree about onset
+      for a reason an on-call has to learn.
+
+  # ---------------------------------------------------------------------------
+  # Fourth pass (2026-12-09): what the control week found. Both are fixed by the
+  # same round; they stay here because the checks that guard them were written
+  # afterwards, and a regression has to be recognisable.
+  # ---------------------------------------------------------------------------
+
+  - id: KI-30
+    status: fixed
+    title: The control week contained the incident's failed rebuild and rollback
+    category: contradiction
+    severity: high
+    area: delivery
+    oracle_check: O-control-week-is-quiet
+    aliases:
+      - A clean week reports failed pipelines
+      - delivery.build.failures increments in a week where nothing broke
+      - The rollback that cannot find the image happens in the control variant
+    patterns:
+      - "clean[- ]run.*(failed|failure|error)"
+      - "(failed|error).*pipeline.*(control|clean)"
+    note: >
+      The `outage-noticed` and `artifact-rescue` phases exist in every variant -
+      timings never change - and their events were emitted unconditionally. So the
+      control capture contained a failed `job:rebuild`, a `MANIFEST_UNKNOWN`
+      rollback and `delivery.build.failures = 2`, in a week whose brief says
+      nothing broke. A black-box run over the control capture found it, which is
+      what the cross-variant test is for.
+    fix_hint: >
+      Done: both the log lines and the pipeline traces are gated on the fault
+      (`restoreNeeded`), and O-control-week-is-quiet asserts that a capture with no
+      fault contains no failed pipeline, no deploy-failure counter, no destructive
+      statement and no restore.
+
+  - id: KI-31
+    status: fixed
+    title: Every relay Message-ID was built from the newsletter campaign id
+    category: misleading
+    severity: medium
+    area: mail-relay
+    oracle_check: O-message-id-namespace
+    aliases:
+      - Order confirmations carry the newsletter campaign id in their Message-ID
+      - The campaign appears to start before it does when grepping Message-IDs
+      - Message-IDs share one namespace across mail kinds
+    patterns:
+      - "message[-_ ]?id.*(campaign|newsletter|NL-20)"
+      - "(campaign|newsletter).*message[-_ ]?id"
+    note: >
+      `messageID` formatted `NL-2024-11.<hex>@www.rudisauto.ch` for every mail the
+      relay sent, so `NL-2024-11` found every order confirmation and the campaign
+      looked like it started four minutes before the send. A black-box run over
+      the control week reported it, and it would have been worse in the incident
+      capture, where the campaign id is the thing a responder greps for.
+    fix_hint: >
+      Done: the local part names the message kind (`shop.order-confirmation.<hex>@…`),
+      so ids stay unique per message without borrowing another stream's namespace.
+      O-message-id-namespace fails if a non-campaign message carries the campaign id.

@@ -14,8 +14,12 @@ You receive:
    against the raw telemetry. Treat the oracle as ground truth. If the
    investigator contradicts it, the investigator is wrong.
 4. a list of **known issues** that are already documented for the dataset
-   author. They are not news; the investigator should not be praised for
-   repeating them, and must not be punished for missing them.
+   author, each with the reason it is recorded. They are not news; the
+   investigator should not be praised for repeating them, and must not be
+   punished for missing them. Some entries are *deliberate design choices*
+   (a permanent rejection retried instead of bounced, healthy 500s logged at
+   ERROR, the compressed replay's rescaled durations): when a finding is one of
+   those, the verdict is `intentional` or `known`, never `valid_bug`.
 
 # What good looks like
 

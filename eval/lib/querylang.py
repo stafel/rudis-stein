@@ -299,6 +299,24 @@ class ResultSeries:
             "downsampled": downsampled,
         }
 
+    def overview(self) -> dict:
+        """The series at a glance, without its points.
+
+        Every multi-series answer carries this list first. A result too large for
+        the tool budget loses resolution before it loses series, but if it loses
+        series at all, the overview is what still says they were there: a cut-off
+        point list must not be readable as "that series does not exist".
+        """
+        values = [v for _, v in self.points]
+        return {
+            "labels": self.labels,
+            "point_count": len(self.points),
+            "first": _number(self.points[0][1]) if self.points else None,
+            "min": _number(min(values)) if values else None,
+            "max": _number(max(values)) if values else None,
+            "last": _number(self.points[-1][1]) if self.points else None,
+        }
+
 
 def _number(value: float) -> float | int:
     """Keep the JSON small: integers stay integers, floats lose noise digits."""

@@ -75,6 +75,16 @@ hard-stop behaviour.
 `budget_answer` (cut short, answer captured), `budget` (cut short, no answer),
 `max_steps`, `unstructured`, `empty` or `llm_error`.
 
+If the **judge** fails — a provider outage, an unparseable verdict — the run says so
+in the report header and every finding is `unreviewed` rather than `open`: nothing
+was classified, so nothing is confirmed work. The investigation is already paid for
+by then, so do not re-run it:
+
+```bash
+./eval/rejudge.py eval/reports/<run-id>          # re-runs only the judge
+./eval/rejudge.py eval/reports/<run-id> --dry-run
+```
+
 Environment variables win over the file: `LLM_BASE_URL`, `LLM_API_KEY`,
 `LLM_MODEL` (and the `JUDGE_*` equivalents, plus `EVAL_MAX_*` for the budgets).
 For a quick local check, `base_url: http://localhost:11434/v1` with any model
@@ -133,6 +143,13 @@ Metric names are OTLP names with dots; the Prometheus underscore form is accepte
 everywhere. Unit suffixes and `_total` rewrites are **not** applied, so naming
 problems stay visible instead of being papered over.
 
+A multi-series `query_metric` answer leads with `series_overview` — labels plus
+first/min/max/last per series — before the points. The result budget is enforced by
+dropping resolution first and whole series only as a last resort, and the reply
+says which happened. A hard character cut used to end the JSON mid-array, and one
+investigator concluded a series "does not exist" because its points were behind
+another series' 45 points.
+
 ## Findings
 
 `findings.yaml` is the hand-off to the next coding round. Every finding carries:
@@ -146,14 +163,43 @@ problems stay visible instead of being papered over.
 - a reproduction command.
 
 Findings that match a known issue are marked `known` and are not counted as new
-work. That is what stops the next round from fixing the same thing twice.
+work. That is what stops the next round from fixing the same thing twice. Some
+entries are **deliberate design choices** rather than defects (a permanent
+rejection that the MTA retries instead of bouncing, healthy 500s logged at
+`ERROR`, the compressed replay's rescaled durations); they are recorded with the
+reason, the judge is shown the reason, and a finding that matches one is
+classified instead of re-filed.
+
+Two copies of one defect arrive from the investigator often enough that the
+harness has to handle it: the judge returns a verdict per reported finding, the
+verdicts are applied **before** the merge, and the merge keeps the most
+authoritative status — a recorded `intentional`/`known` decision outranks a copy
+nobody ruled on. A finding the judge never mentions becomes `unreviewed` rather
+than `open`, so an ignored item is not counted as confirmed work.
 
 ## Variants and scope
 
-The harness currently evaluates **`leak-to-field` only**, at `--window 45m`, with
-the full-volume `vm` profile. The oracle reads the variant's axes from the
-capture sidecar, so adding a variant means adding its contract to
-`lib/expectations.py` (`VARIANT_CONTRACT`, `VARIANT_LOG_MARKERS`) and a brief.
+The two variants worth running are **`leak-to-field`** (the incident) and
+**`clean-run`** (the same week with nothing broken), both at `--window 45m` with
+the full-volume `vm` profile. `clean-run` is the false-positive test: the same
+investigator, the same tools, and the right answer is "nothing broke, and here is
+why the data says so".
+
+```bash
+make eval       EVAL_VARIANT=clean-run EVAL_ARGS="--run-id clean-run"
+```
+
+The oracle reads the variant's axes from the capture sidecar, so a check that
+describes a fault is *skipped with its reason* on a capture that does not have
+that fault (`APPLIES_WHEN` in `lib/oracle.py`), and log statements that only exist
+while a fault is active are dropped from the contract
+(`VARIANT_ABSENT_LOG_MARKERS` in `lib/expectations.py`). Without that, the control
+run reported twelve "defects" that were only the absence of the incident.
+
+Each variant has its own brief (`eval/briefs/<variant>.md`, selected by
+`--variant` or `--brief`). The brief is what the investigator is told *before* it
+looks, so handing the incident brief to the control run would make it hunt for an
+incident the data does not contain.
 
 ## Tests
 
@@ -187,5 +233,6 @@ including budget exhaustion), the findings merge, and a contract test that keeps
   run: the useful number is `agent_error` in the judge's verdicts, the count of
   claims the investigator had the evidence to disprove. Results of both are in
   `docs/telemetry-eval-findings.md`.
-- One capture is one run. Cross-variant comparison (for example
-  `leak-to-field` vs `clean-run` as a false-positive test) is still the next step.
+- One capture is one model run. The `clean-run` false-positive test is now a
+  supported configuration, but a single run per variant is still one sample: read
+  `agent_error` and the rejection pattern, not a one-point score difference.

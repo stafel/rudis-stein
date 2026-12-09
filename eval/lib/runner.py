@@ -143,6 +143,7 @@ def run(settings: Settings, *, run_id: str | None = None, rebuild: bool = False,
     agent_status = "skipped"
     transcript_path = None
 
+    judge_errors: list[str] = []
     if not skip_agent and settings.llm.configured:
         _log(f"investigator: {settings.llm.model} at {settings.llm.base_url}")
         client = ChatClient(
@@ -196,6 +197,7 @@ def run(settings: Settings, *, run_id: str | None = None, rebuild: bool = False,
                 (out_dir / "judge.json").write_text(
                     json.dumps(verdict.to_json(), indent=2), encoding="utf-8")
                 if verdict.errors:
+                    judge_errors = list(verdict.errors)
                     _log("judge errors: " + "; ".join(verdict.errors))
     elif skip_agent:
         agent_status = "disabled"
@@ -203,11 +205,15 @@ def run(settings: Settings, *, run_id: str | None = None, rebuild: bool = False,
         _log("investigator skipped: no LLM configured "
              "(set llm.base_url/llm.model in eval/config.yaml or LLM_BASE_URL/LLM_MODEL)")
 
-    merged = F.merge(found)
+    # Verdicts first, then merge: the judge scores the investigator's raw
+    # findings, so two copies of one defect can arrive with opposite verdicts.
+    # Merging afterwards is the only order in which both verdicts are still
+    # visible to the step that has to pick one.
     if judge_payload:
-        merged = F.apply_verdicts(merged, judge_payload, known)
+        found = F.apply_verdicts(found, judge_payload, known)
     else:
-        merged = F.merge(merged)
+        found = F.mark_unreviewed(found)
+    merged = F.merge(found)
 
     meta = {
         "variant": (wh.meta.get("run.json") or {}).get("variant"),
@@ -245,6 +251,7 @@ def run(settings: Settings, *, run_id: str | None = None, rebuild: bool = False,
         },
         "capture": cap,
         "agent_status": agent_status,
+        "judge_errors": judge_errors,
         "oracle": {"checks": len(checks), "failed": failed},
     }
     (out_dir / "run.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
