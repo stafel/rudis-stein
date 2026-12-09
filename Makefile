@@ -11,7 +11,7 @@ EVAL_PROFILE ?= vm
 EVAL_ARGS    ?=
 
 .PHONY: build test vet fmt image up down load plan run serve clean \
-        eval-deps eval-capture eval-oracle eval eval-test eval-lint
+        eval-deps eval-capture eval-oracle eval eval-test eval-lint eval-rejudge
 
 build: ## build the binary
 	go build -trimpath -ldflags "-X github.com/rudisstein/shop-sim/internal/cli.Version=$(VERSION)" -o $(BINARY) ./cmd/shop-sim
@@ -70,6 +70,9 @@ eval: build ## capture + oracle + investigator + judge + report
 
 eval-test: ## run the harness test suite
 	$(PYTHON) -m pytest eval/tests -q
+
+eval-rejudge: ## re-run only the judge for a finished run (RUN=<dir>, no re-investigation)
+	$(PYTHON) eval/rejudge.py $(RUN)
 
 eval-lint: ## byte-compile the harness (cheap syntax check)
 	$(PYTHON) -m compileall -q eval
