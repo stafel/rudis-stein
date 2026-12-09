@@ -203,8 +203,16 @@ of disabling a feature flag:
 ```logql
 {service_name="postgres"} |= "AUDIT"
 # AUDIT statement executed by developer@bastion: DELETE FROM newsletter_recipients WHERE campaign = 'NL-2024-11';
+{service_name="postgres"} |= "still waiting for"
+# lock wait: process 22914 still waiting for AccessExclusiveLock on relation newsletter_recipients ...
+{service_name="postgres"} |= "duration: "
+# duration: 30012.418 ms statement: SELECT r.id, r.email FROM newsletter_recipients r ...
 {service_name="shop-api"} |= "FATAL"
 ```
+
+The audit line names the trigger; the lock wait and the statement timings name the
+mechanism and the aftermath, so the shop outage can be read from the database's
+own log rather than only from the client's counters.
 
 Impact:
 
@@ -565,11 +573,20 @@ the fates, so the ratio is a division. Counting only successes (an earlier
 version of this dataset did) makes delivery stopping a flatline that says nothing
 about why, which is not something a student can alert on.
 
-One more gap a good group will find: the *disclosure* has no metric. It is real and
-recorded elsewhere (`newsletter.mode=to_field`, `newsletter.recipients=12400`), but
-only as span attributes, so a rule cannot select it. A group that says "I can prove
-the leak from the trace but I cannot alert on the next one" is right on both counts
-— see KI-24 in `docs/telemetry-eval-findings.md`.
+The *disclosure* is alertable. `newsletter.message.header_recipients` carries the
+number of addresses in the `To:` header and is labelled `newsletter.mode`, so the
+preventive rule exists:
+
+```promql
+newsletter_message_header_recipients > 100   # one message per person, or a bulk leak?
+```
+
+It reads 1 until the campaign builds its bulk message and 12400 from then on, and
+it is 1 in the `bcc_ok` variants. The campaign span carries the same numbers
+(`newsletter.recipients=12400`, `newsletter.mode=to_field`); the difference is that
+a span attribute cannot be alerted on. A group that writes the rule against the
+span, or that says "I can prove the leak but not page on the next one", has missed
+the series — see KI-24 in `docs/telemetry-eval-findings.md`.
 
 **F. Proving it fires.** Grafana alert rules evaluate at "now", and the capture is
 a finished replay, so a rule only fires while data is still arriving. Pinning the

@@ -1,13 +1,17 @@
 # Telemetry evaluation — findings for the next round
 
-Status: **three passes complete, `leak-to-field`, seed 20241201.**
+Status: **four passes complete.** `leak-to-field` (the incident) and `clean-run`
+(the control week), seed 20241201, `--window 45m`, `vm` profile.
 Source: the deterministic oracle over the raw OTLP capture, a code read of the
-emitters, and three black-box investigator runs — [second
-pass](#second-pass-black-box) and [third pass](#third-pass-2026-12-08-every-known-issue-closed-and-the-first-usable-judge).
+emitters, and the black-box investigator runs — [second
+pass](#second-pass-black-box), [third
+pass](#third-pass-2026-12-08-every-known-issue-closed-and-the-first-usable-judge)
+and [fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up).
 
-KI-01…KI-23 are all **fixed**; the oracle reports 50/50. KI-24…KI-27 are the
-open items the last two runs produced, with their evidence, and are the starting
-point for the next round.
+KI-01…KI-26 are **fixed**; the oracle reports **54/54 on both variants**. KI-27
+(the compressed replay's artefacts), KI-28 (the 550 retry is the fault, not a
+defect) and KI-29 (healthy 500s at `ERROR`) are deliberate and stay in
+`known_issues.yaml` so a later round classifies them instead of re-filing them.
 
 This file is the human-readable companion to `eval/oracle/known_issues.yaml`.
 The YAML is the machine-readable list the harness uses to avoid re-reporting a
@@ -28,8 +32,13 @@ make eval-oracle          # writes eval/reports/<id>/{report.md,findings.yaml,or
 | medium | 7 | host-metric realism, missing denominators, documented-but-absent signals |
 | (second pass) high | 2 | the queue metric reads empty, and the disk accounting contradicts itself |
 | (second pass) medium | 3 | the API tier is un-locatable, signal order, counters that vanish |
+| (third pass) medium | 3 | the disclosure is not alertable, the database log is silent, a gauge reads as a formula |
+| (fourth pass) high | 1 | the control week contained the incident's failed pipelines |
+| (fourth pass) medium | 1 | every relay Message-ID borrowed the campaign id |
 
-All twenty-three are closed except KI-08.
+KI-01…KI-26 and KI-30/KI-31 are closed. KI-27, KI-28 and KI-29 are open on purpose:
+they are deliberate traits, recorded so the next round *classifies* them instead of
+rediscovering them (see [the fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up)).
 
 Two groups are worth separating:
 
@@ -421,16 +430,177 @@ deliberate lesson.
 - `process_open_fds` climbing during the incident is intended; only its smoothness
   is questionable (KI-26).
 
+## Fourth pass (2026-12-09): the control week, and the 550 heads-up
+
+The three open items from the third pass (KI-24, KI-25, KI-26) are fixed, the
+550-retry question is settled as deliberate, and the harness can now run the
+**control variant** — which immediately found two defects in a dataset that had
+passed 50/50 oracle checks for two rounds.
+
+### What changed before the runs
+
+| Item | Change |
+|---|---|
+| **KI-24** | `newsletter.message.header_recipients{newsletter.mode}`: a gauge carrying the addresses in the `To:` header. 1 before the campaign (the developer's test send), 12 400 from the campaign on in `to_field`, 1 throughout in `bcc_ok`. Guarded by `O-disclosure-is-alertable` in both directions |
+| **KI-25** | postgres now logs the aftermath: the `AccessExclusiveLock` the `DELETE` waits on, the cancelled slow query (`duration: 30012.418 ms statement: …`), `96 clients waiting for a backend slot` and `could not receive data from client: Connection reset by peer`. Guarded by `O-postgres-aftermath` |
+| **KI-26** | `process_open_fds` gets deterministic per-scrape jitter and a delivery-batch sawtooth on top of the unchanged trend: **92 distinct values** in 180 samples instead of 17. `O-fd-pressure-direction` now also fails a series with too few distinct values to be a measurement |
+| **KI-28** | The 550-retry item is recorded as **deliberate** — see below |
+| **KI-29** | Healthy sporadic 500s stay at `ERROR` — see below |
+
+### The heads-up: a 550 that is retried is the fault, not a defect
+
+Every run so far filed "550 logged as `deferred`, `bounced` never increments" as
+a defect, and the judge ruled it `intentional` twice — but a *second copy* of the
+same finding stayed `open`, so it reached the work list anyway. Three things
+changed:
+
+1. `KI-28` records it, with the reason, in `known_issues.yaml`.
+2. Two titles that are the same defect now collapse into one row, and when two
+   copies carry opposite verdicts the recorded decision wins
+   (`STATUS_PRECEDENCE` in `lib/findings.py`). Verdicts are applied **before**
+   the merge for that reason.
+3. The judge is shown each known issue's *reason*, not just its title, and the
+   prompt says a deliberate design choice is `intentional` or `known` — never
+   `valid_bug`.
+
+The effect is visible in the final runs: the retry loop is now described as the
+mechanism that filled the spool (`diagnosis_verdict.missing`), not filed as a
+telemetry defect.
+
+### KI-29: healthy 500s stay at `ERROR`
+
+The decision item from the third pass is closed in favour of keeping the data as
+it is. An unhandled 500 is logged at `ERROR` by every web framework, and a shop on
+a dependency that occasionally times out has a few in a healthy hour. Downgrading
+them to `WARN` would make the log stream a reliable outage detector, which is a
+*less* useful dataset: the lesson is that the first `ERROR` line dates nothing and
+the status-code rate marks the onset. `O-baseline-500s` keeps both sides honest —
+the baseline must produce errors, and the outage must stay an order of magnitude
+denser per story minute.
+
+### The harness had to learn about variants
+
+The control run is worthless if the oracle judges it against the incident. Twelve
+checks failed on `clean-run` for the absence of the very fault the variant says is
+not there. Three mechanisms now carry the contract:
+
+- `APPLIES_WHEN` (in `lib/oracle.py`): a fault-shaped check is **skipped with its
+  reason** when the axes say the fault is absent, so a skip reads as "not
+  applicable: `mta_fault=none`" rather than as a pass.
+- `VARIANT_ABSENT_{LOG_MARKERS,METRICS,SPANS}` (in `lib/expectations.py`): a
+  signal that only exists while something is broken is dropped from the inventory
+  the oracle demands. A contract test asserts every absent entry really exists in
+  the documented list, so a typo cannot silently disable a check.
+- `eval/briefs/<variant>.md`: the control run gets a neutral brief. The incident
+  brief would tell the investigator to hunt for an outage the capture does not
+  contain, and the brief is what it is told *before* it looks.
+
+### What the control week found
+
+Two real defects, both found by a black-box run rather than by reading the code.
+
+| Id | Defect | How it showed up |
+|---|---|---|
+| **KI-30** | The control week contained the incident's failed rebuild and rollback: `pipeline #1189` (`ambiguous argument 'v1.3.9'`), `pipeline #1190` (`MANIFEST_UNKNOWN`) and `delivery.build.failures = 2`. The phases exist in every variant, so the *events* were emitted unconditionally | An investigator reported "a failing deploy stage with no failure log", and the capture was checked directly |
+| **KI-31** | Every relay `Message-ID` was built from the newsletter campaign id: order confirmations carried `NL-2024-11.<hex>@www.rudisauto.ch`, so a grep for the campaign returned the whole relay log and the campaign appeared to start four minutes early | The investigator noticed the id before the campaign and called it a namespace collision |
+| **log/span duration** | The test send logged `in 4.2s` while its span lasted one story minute | The investigator compared the two and reported a contradiction |
+
+All three are fixed and guarded (`O-control-week-is-quiet`,
+`O-message-id-namespace`, `O-duration-scale`). The last one had no issue id: it was
+one hardcoded string, fixed in the same round.
+
+### The two runs
+
+Same seed, window, profile and model; only the variant and the brief differ. Both
+are `budget_answer`, both produced a verdict (the control run needed
+`eval/rejudge.py` after the provider answered 503 twice), and both pass all 56
+oracle checks.
+
+| | `leak-to-field` | `clean-run` |
+|---|---|---|
+| Capture | `20261209T…-leak-to-field-final2` | `20261209T…-clean-run-final2` |
+| Tool calls / tokens | 51 / 312 k | 65 / 303 k |
+| Scores (timeline, root cause, impact, detection gap, remediation, critique) | 4, 2, 2, 4, 2, 2 | 4, 5, 5, 4, 2, 2 |
+| Open / known / rejected-or-intentional / unreviewed | **1** / 1 / 3 / 3 | **0** / 0 / 9 / 1 |
+
+**The control run is the number that matters**: zero confirmed defects on a capture
+with no incident, after twelve false alarms on the first attempt. Its one
+unreviewed item (no `trace_id` on any log line) is the documented correlation gap,
+and four of its five rejected items are `agent_error` — claims it had the evidence
+to disprove.
+
+**The incident run is unchanged in the place that matters**: it still gets the shop
+outage wrong (pool exhaustion instead of the `DELETE`), which is an investigator
+error the answer key already explains, and its telemetry critique is now
+`known`/`intentional`/`false_positive` except one arguable item (the `syntax` error
+class). What disappeared from the work list is the noise: the 550-retry item, the
+compression artefacts, the untraced MTA and the FD smoothness are classified, not
+re-filed.
+
+The `remediation` axis stays at 2/5 in both runs, for opposite reasons: the
+incident run misses the restart false-hope, the control run says (correctly) that
+there was nothing to remediate. That is the axis with the least headroom and the
+one to watch on the next round.
+
+### The harness bugs the runs exposed
+
+These were not dataset defects, and they mattered as much as the defect list:
+
+- **A result cut mid-JSON hides whole series.** `query_metric` was truncated at a
+  character budget, so the third series in an answer simply was not in the text;
+  an investigator concluded the `/var/spool` filesystem "has no series" while it
+  was behind 45 points of `/`. Answers now lead with `series_overview` (labels,
+  first/min/max/last per series), lose resolution before they lose series, and say
+  what was trimmed.
+- **A selector on a label that does not exist returns zero lines forever.**
+  `{service_name="mail01", body=~"restart"}` matched nothing, and the
+  investigator reported "the MTA restart left no trace" — the line was there, the
+  label does not exist (the body is filtered with `|=`/`|~`). The warehouse now
+  raises a query error that names the selectable labels.
+- **An ignored finding is not an `open` one.** A finding the judge never mentions
+  is now `unreviewed` and reported separately, instead of counting as confirmed
+  work.
+- **Confirmations are not findings.** The reviewer is asked to keep "checked and
+  sound" in its own list, and a title that reads as an all-clear is dropped rather
+  than filed as a defect.
+- **A failed judge is not nine defects.** When the judge returned HTTP 503 twice
+  in the control run, every finding stayed `open` — i.e. "confirmed work" — with
+  no verdict and no scores. The run now says so in the header and marks the
+  findings `unreviewed`, and `eval/rejudge.py <run-dir>` re-runs only the judge for
+  a finished run, because by then the capture, the oracle and the whole
+  investigation are already paid for.
+- **A log duration and its span have to agree once scaled.** The test send logged
+  `in 4.2s` while its span lasted one story minute (2.7 s wall, or 60 s at 1x) —
+  two different numbers for one event. The log now quotes the story duration and
+  the span carries that same story duration scaled, so the pair is consistent
+  under the compression the brief documents. `O-duration-scale` checks the ratio.
+
+### Additions to "Deliberate, not defects"
+
+- A permanent 550 that the MTA retries instead of bouncing (KI-28) — this is the
+  incident.
+- Healthy sporadic 500s at `ERROR` (KI-29).
+- The compressed replay's rescaled durations and collapsed phases (KI-27).
+- Compression artefacts are matched by **regex** now
+  (`patterns:` in `known_issues.yaml`): the titles of that defect are mostly
+  numbers, and the alias list never kept up.
+
 ## What to do next
 
-- **KI-24 first.** It is the only one that blocks an exercise: the preventive
-  alert for the disclosure cannot be written against span attributes.
-- Then KI-26 (realism, cheap) and KI-25 (postgres aftermath).
-- **Cross-variant false-positive test**, still not done and now the biggest gap in
-  the harness: run the same investigator against `clean-run` and expect *no*
-  findings. A dataset that only looks good against the incident it was built for
-  is not yet trustworthy.
-- Re-run both captures after the next round of fixes and compare against the table
-  above. The number to watch is `agent_error`: it is the count of claims the
-  investigator had the evidence to disprove, and it is the most direct measure of
-  whether the dataset rewards careful reading.
+- **Run the pair again on the next round of fixes.** Both captures are cheap; the
+  number to watch is `agent_error` (claims the investigator had the evidence to
+  disprove) on the incident run, and the *absence* of confirmed findings on the
+  control run.
+- **The control run's unreviewed item is the correlation gap, again.** `trace_id`
+  is null on every log line, which is deliberate for `mail01`/`ticketing` but not
+  for the tiers that *are* traced; a log→trace join for `shop-web`/`shop-api` is
+  worth having, and there is a passing check to write for it.
+- **The maintenance restart's only trace is one `master: restart requested` line**
+  — no restart counter, no process uptime. A `process_uptime_seconds` gauge would
+  make "the service restarted" observable without a log grep, and it is the one
+  planned action of the control week that the data barely records.
+- **The helpdesk log has 626 lines that no check reads.** Its subjects are the
+  human-detection signal; the oracle only counts `ticketing.tickets.created_total`.
+- **Add a second incident variant to the comparison** (`bounce-storm` is the
+  natural one: same queue, correct protocol handling). The variant machinery is
+  data-driven now, so this is a brief plus an `APPLIES_WHEN` review.
