@@ -381,9 +381,32 @@ func Families() []Family {
 			Doc: "mailbox delivery by fate: sent or deferred; their ratio is the delivery SLI",
 		},
 		{
+			// The whole family, not just `avail`: without `size` the ratio "how
+			// full" is not computable from the data, and `avail` alone cannot be
+			// told apart from a device with a large root reserve.
 			Name: "node_filesystem_avail_bytes", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "By", Cardinality: 3,
-			Doc: "the disk filling up, at OS level",
+			Doc: "space an unprivileged process may still write: the disk filling up",
+		},
+		{
+			Name: "node_filesystem_free_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 3,
+			Doc: "unallocated bytes including the ext4 root reserve, so free > avail at full",
+		},
+		{
+			Name: "node_filesystem_size_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 3,
+			Doc: "the denominator of the fullness ratio, per mountpoint",
+		},
+		{
+			Name: "node_filesystem_files", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{inode}", Cardinality: 3,
+			Doc: "inodes per mountpoint: the number that rules an inode exhaustion out",
+		},
+		{
+			Name: "node_filesystem_files_free", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{inode}", Cardinality: 3,
+			Doc: "free inodes; barely moves while the spool fills on bytes",
 		},
 		{
 			Name: "node_cpu_seconds_total", Service: ServiceMail01, Instrument: Counter,

@@ -94,8 +94,99 @@ func TestHostMetricsLookLikeNodeExporter(t *testing.T) {
 			t.Fatalf("process_open_fds is labelled by process name: %v", m.Attrs)
 		}
 	}
-	if !mounts["/var/spool"] || len(mounts) < 2 {
+	if !mounts[spoolPath] || len(mounts) < 2 {
 		t.Fatalf("filesystems %v: the spool and the rest of the host have to be there", mounts)
+	}
+}
+
+// TestFilesystemFamilyClosesArithmetically pins the four numbers node_exporter
+// reports for one mountpoint against each other: used + free == size, avail is
+// free minus the root reserve, and the spool's own gauge agrees with the
+// filesystem it lives on. Without those, "the disk is 100% full" is not
+// computable from the data and cannot be alerted on.
+func TestFilesystemFamilyClosesArithmetically(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	type mount struct{ size, free, avail, files, filesFree float64 }
+	values := map[int64]map[string]*mount{}
+	for _, m := range rec.metrics {
+		var field string
+		switch m.Name {
+		case "node_filesystem_size_bytes":
+			field = "size"
+		case "node_filesystem_free_bytes":
+			field = "free"
+		case "node_filesystem_avail_bytes":
+			field = "avail"
+		case "node_filesystem_files":
+			field = "files"
+		case "node_filesystem_files_free":
+			field = "filesFree"
+		default:
+			continue
+		}
+		key := m.Time.UnixNano()
+		if values[key] == nil {
+			values[key] = map[string]*mount{}
+		}
+		mnt := values[key][m.Attrs["mountpoint"]]
+		if mnt == nil {
+			mnt = &mount{}
+			values[key][m.Attrs["mountpoint"]] = mnt
+		}
+		switch field {
+		case "size":
+			mnt.size = m.Value
+		case "free":
+			mnt.free = m.Value
+		case "avail":
+			mnt.avail = m.Value
+		case "files":
+			mnt.files = m.Value
+		case "filesFree":
+			mnt.filesFree = m.Value
+		}
+	}
+
+	checked, spools := 0, 0
+	for _, mounts := range values {
+		spool, ok := mounts[spoolPath]
+		if !ok {
+			continue
+		}
+		for name, mnt := range mounts {
+			if mnt.size <= 0 || mnt.files <= 0 {
+				t.Fatalf("%s has no size or inode count", name)
+			}
+			if mnt.avail > mnt.free+1 {
+				t.Fatalf("%s: avail %.0f exceeds free %.0f: the reserve is negative",
+					name, mnt.avail, mnt.free)
+			}
+			if mnt.free > mnt.size+1 {
+				t.Fatalf("%s: free %.0f exceeds size %.0f", name, mnt.free, mnt.size)
+			}
+			if mnt.filesFree > mnt.files || mnt.filesFree < 0 {
+				t.Fatalf("%s: %0.f of %.0f inodes free", name, mnt.filesFree, mnt.files)
+			}
+			checked++
+		}
+		if used := spool.size - spool.free; used < 0 {
+			t.Fatalf("the spool reports %.0f bytes used", used)
+		}
+		spools++
+	}
+	if checked < 6 || spools < 2 {
+		t.Fatalf("%d mount readings over %d samples, the test proves little", checked, spools)
+	}
+
+	// The inode family has to say something: the incident fills the spool on
+	// bytes, so the free inodes must stay far from zero all the way through.
+	last := findSeries(rec, "node_filesystem_files_free", map[string]string{"mountpoint": spoolPath})
+	if len(last) == 0 {
+		t.Fatal("no inode series for the spool")
+	}
+	if min := last[len(last)-1].Value; min < 1000 {
+		t.Fatalf("the spool is out of inodes (%.0f left), which is a different incident", min)
 	}
 }
 

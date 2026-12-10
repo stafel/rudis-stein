@@ -584,15 +584,46 @@ class Oracle:
         value = max((p[1] for p in rows[0].points), default=None) if rows else None
         c.expected = "the spool reaches its ceiling around the first ENOSPC"
         c.actual = f"peak {value:.0f} bytes around the first ENOSPC" if value is not None else "no spool sample"
+        avail, _ = self.view.metrics.evaluate(
+            f'node_filesystem_avail_bytes{{mountpoint="{exp.SPOOL_MOUNTPOINT}"}}',
+            max(self.wh.start_ns, t - 10 * 60 * timeutil.NS), min(self.wh.end_ns, t + 30 * timeutil.NS),
+            15 * timeutil.NS)
+        free, _ = self.view.metrics.evaluate(
+            f'node_filesystem_free_bytes{{mountpoint="{exp.SPOOL_MOUNTPOINT}"}}',
+            max(self.wh.start_ns, t - 10 * 60 * timeutil.NS), min(self.wh.end_ns, t + 30 * timeutil.NS),
+            15 * timeutil.NS)
         c.evidence = [{"query": '{service_name="mail01"} |= "No space left on device"'},
-                      {"query": "postfix.qmgr.spool_used_bytes"}]
+                      {"query": "postfix.qmgr.spool_used_bytes"},
+                      {"query": f'node_filesystem_avail_bytes{{mountpoint="{exp.SPOOL_MOUNTPOINT}"}}'}]
         if value is None:
             c.status = "skip"
             c.detail = "spool metric is missing, so the causal link cannot be checked"
             return
         ratio = value / exp.SPOOL_MAX_BYTES
-        c.status = "pass" if ratio > 0.9 else "fail"
-        c.detail = "" if ratio > 0.9 else f"ENOSPC at {ratio:.0%} of the spool: the mechanism is broken"
+        problems = []
+        if ratio <= 0.9:
+            problems.append(f"ENOSPC at {ratio:.0%} of the spool: the mechanism is broken")
+        # The disk is full *for Postfix*: `avail` is what an unprivileged writer may
+        # still use, so it has to be at (or near) zero, while `free` still shows the
+        # root reserve. Two different numbers for one disk is the realistic shape,
+        # and it is why an alert belongs on avail and not on free.
+        if avail:
+            low = min(p[1] for p in avail[0].points)
+            c.actual += f", avail min {low:.0f}"
+            # The spool sawtooths near the top (one delivery frees a message, the
+            # relay refills it), so "full" means "less than a batch of messages",
+            # not "exactly zero".
+            if low > exp.MESSAGE_BYTES * 20:
+                problems.append(f"the filesystem still offers {low / 2**20:.0f} MiB to an "
+                                "unprivileged writer when the MTA reports ENOSPC")
+        if free and avail:
+            reserve = min(p[1] for p in free[0].points) - min(p[1] for p in avail[0].points)
+            c.actual += f", reserve {reserve / 2**20:.0f} MiB"
+            if reserve <= 0:
+                problems.append("free_bytes never exceeds avail_bytes, so the root reserve this "
+                                "host has does not exist and the two series are the same number")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
 
     def check_queue_grows_before_550(self, c: Check) -> None:
         """The deferred queue is the first signal, before the first 550"""
@@ -716,24 +747,55 @@ class Oracle:
         """Spool usage and filesystem space are two views of one number"""
         c.category, c.severity = "contradiction", "high"
         spool = self._series_any("postfix.qmgr.spool_used_bytes")
-        # The spool is one mountpoint among several now; the check is about the
-        # filesystem the queue lives on.
-        avail = self._series_any("node_filesystem_avail_bytes", {"mountpoint": "/var/spool"})
+        # The spool is one mountpoint among several; the check is about the
+        # filesystem the queue lives on, and the log names the same string.
+        mount = exp.SPOOL_MOUNTPOINT
+        avail = self._series_any("node_filesystem_avail_bytes", {"mountpoint": mount})
+        free = self._series_any("node_filesystem_free_bytes", {"mountpoint": mount})
+        size = self._series_any("node_filesystem_size_bytes", {"mountpoint": mount})
         if not spool or not avail:
             c.status = "skip"
             c.detail = "spool or filesystem series missing"
             return
         ratio = [p[1] for p in spool[0].points]
         avail_vals = [p[1] for p in avail[0].points]
-        c.expected = "spool_used + filesystem_avail == spool_max, and spool_used <= spool_max"
-        c.actual = (f"spool max {max(ratio):.0f}, avail min {min(avail_vals):.0f}, "
-                    f"spool_max {exp.SPOOL_MAX_BYTES}")
+        c.expected = ("spool_used + avail == spool_max, and used + free == size with free >= avail "
+                      "on the same mountpoint")
         c.evidence = [{"query": "postfix.qmgr.spool_used_bytes"},
-                      {"query": 'node_filesystem_avail_bytes{mountpoint="/var/spool"}'}]
+                      {"query": f'node_filesystem_avail_bytes{{mountpoint="{mount}"}}'},
+                      {"query": f'node_filesystem_free_bytes{{mountpoint="{mount}"}}'}]
+        problems = []
         over = max(ratio) > exp.SPOOL_MAX_BYTES * 1.01
         gap = abs((max(ratio) + min(avail_vals)) - exp.SPOOL_MAX_BYTES)
-        c.status = "fail" if over or gap > exp.SPOOL_MAX_BYTES * 0.05 else "pass"
-        c.detail = "" if c.status == "pass" else "the two views of the disk disagree"
+        if over:
+            problems.append(f"spool_used reaches {max(ratio):.0f} bytes on a "
+                            f"{exp.SPOOL_MAX_BYTES}-byte spool")
+        if gap > exp.SPOOL_MAX_BYTES * 0.05:
+            problems.append("the spool gauge and the filesystem gauge are not two views of one disk")
+        if not size or not free:
+            # Without size and free the fullness ratio cannot be computed from the
+            # data, only quoted from the answer key.
+            problems.append("no node_filesystem_size_bytes/free_bytes: 'how full is the spool' is "
+                            "not answerable from the metrics")
+        else:
+            by_avail = {t: v for t, v in avail[0].points}
+            for t, fv in free[0].points:
+                sv = dict(size[0].points).get(t)
+                av = by_avail.get(t)
+                if sv is None or av is None:
+                    continue
+                if fv > sv + 1:
+                    problems.append(f"free_bytes {fv:.0f} exceeds size_bytes {sv:.0f}")
+                    break
+                if av > fv + 1:
+                    problems.append(f"avail_bytes {av:.0f} exceeds free_bytes {fv:.0f}: the reserve "
+                                    "is negative")
+                    break
+        c.actual = (f"spool max {max(ratio):.0f} of {exp.SPOOL_MAX_BYTES}, avail min "
+                    f"{min(avail_vals):.0f}"
+                    + (f", free min {min(p[1] for p in free[0].points):.0f}" if free else ""))
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
 
     def check_queue_bytes_arithmetic(self, c: Check) -> None:
         """queue_bytes is the queued messages times their real size"""
@@ -1380,10 +1442,16 @@ class Oracle:
             "node_filesystem_avail_bytes") else set()
         # A real exporter lists every filesystem; a capture with a single one
         # cannot be joined with the cluster's node_exporter.
-        if mountpoints and "/var/spool" not in mountpoints:
+        if mountpoints and exp.SPOOL_MOUNTPOINT not in mountpoints:
             issues.append(f"the spool is not among the mountpoints {mountpoints}")
         elif len(mountpoints) < 2:
             issues.append(f"only one filesystem is reported: {mountpoints}")
+        if mountpoints:
+            for family in ("node_filesystem_size_bytes", "node_filesystem_free_bytes",
+                           "node_filesystem_files", "node_filesystem_files_free"):
+                if not self._series_any(family):
+                    issues.append(f"no {family}: a mountpoint with only avail_bytes cannot be "
+                                  "turned into a fullness ratio")
         fd_labels = {row["label"] for row in self.view.metrics.labels("process_open_fds")}
         if "process" in fd_labels:
             issues.append("process_open_fds is labelled by process name; node_exporter cannot do that")

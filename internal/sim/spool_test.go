@@ -29,7 +29,7 @@ func TestSpoolAndQueueDescribeOneDisk(t *testing.T) {
 				byTime[k][m.Name] = m
 			case "node_filesystem_avail_bytes":
 				// The spool is one of several mountpoints; the others have room.
-				if m.Attrs["mountpoint"] != "/var/spool" {
+				if m.Attrs["mountpoint"] != spoolPath {
 					continue
 				}
 				k := m.Time.UnixNano()

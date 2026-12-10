@@ -54,7 +54,7 @@ the node-level families, which share their names with the lab cluster's real
 node_exporter:
 
 ```promql
-node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool"}
+node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool/postfix"}
 ```
 
 ```logql
@@ -81,7 +81,7 @@ inbound or local — can be written. Local delivery is refused with
 
 ```promql
 postfix_qmgr_spool_used_bytes / 21474836480          # 1.0 = full
-node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool"} # approaches 0
+node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool/postfix"} # approaches 0
 postfix_qmgr_messages_deferred{queue="deferred"}
 ```
 
@@ -380,7 +380,9 @@ Good answers cluster around:
 3. **Spool fullness** — predicts the local-mail outage before it happens.
    ```promql
    postfix_qmgr_spool_used_bytes / 21474836480 > 0.9   # 20 GiB spool, see cast
-   node_filesystem_avail_bytes{mountpoint="/var/spool"} < 1e9
+   node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"} < 1e9
+   node_filesystem_free_bytes{mountpoint="/var/spool/postfix"}
+     - node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"}   # the root reserve
    ```
    The denominator is the scenario's `spool_max_bytes` (21 474 836 480), not a
    round 2 GiB: with the wrong divisor the ratio crosses 1 on the first sample
@@ -573,11 +575,16 @@ availability one, which is the ordering the exercise is about.)
    exists because the row count is exported — the audit log line alone is not
    something you can page on.
 
-**E. What does not work.** There is no inode metric
-(`node_filesystem_files_free`), so a "disk full of inodes" alert is unimplementable
-— the spool fills on bytes, not inodes, so nothing is lost here, but say it
-explicitly. And a burn-rate alert on *local delivery* cannot be formed without a
-failure counter for it. It has one: `postfix_local_status_total{status}` partitions
+**E. What does not work.** The inode series exists
+(`node_filesystem_files_free`), and it is the right thing to check and then rule
+out: the spool fills on bytes, so the free inodes barely move. Writing the alert
+*and* showing it does not fire is the stronger answer — and it is only possible
+because both the byte series and the inode series are exported. Also say that
+`avail` is the number to page on, not `free`: the device keeps a 5 % root
+reserve, so at the moment Postfix reports `ENOSPC` the gauge still shows about a
+gigabyte unallocated. An alert on `free_bytes` would have fired hours late.
+A burn-rate alert on *local delivery* is possible too: it needs a failure
+counter, and it has one. It has one: `postfix_local_status_total{status}` partitions
 the fates, so the ratio is a division. Counting only successes (an earlier
 version of this dataset did) makes delivery stopping a flatline that says nothing
 about why, which is not something a student can alert on.

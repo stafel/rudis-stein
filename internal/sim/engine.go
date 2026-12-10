@@ -1932,14 +1932,32 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 	for _, fs := range e.filesystems(cur) {
-		out = append(out, emit.Metric{
-			Service: model.ServiceMail01, Name: "node_filesystem_avail_bytes", Unit: "By",
-			Instrument: model.Gauge, Time: ts, Value: float64(fs.avail),
-			Attrs: map[string]string{
-				"mountpoint": fs.mountpoint, "device": fs.device, "fstype": fs.fstype,
-				"host.name": e.sc.Cast.MailHost,
-			},
-		})
+		attrs := map[string]string{
+			"mountpoint": fs.mountpoint, "device": fs.device, "fstype": fs.fstype,
+			"host.name": e.sc.Cast.MailHost,
+		}
+		// The four series node_exporter reports for one mountpoint. `avail` is the
+		// unprivileged view and the one an alert belongs on; `free` includes the
+		// root reserve, which is why the disk can be full for Postfix while a
+		// gigabyte is still unallocated. Without `size` the ratio "how full" is
+		// not computable from the data at all, only quotable from the answer key.
+		out = append(out,
+			emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_avail_bytes",
+				Unit: "By", Instrument: model.Gauge, Time: ts, Value: float64(fs.avail),
+				Attrs: attrs},
+			emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_free_bytes",
+				Unit: "By", Instrument: model.Gauge, Time: ts, Value: float64(fs.free()),
+				Attrs: attrs},
+			emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_size_bytes",
+				Unit: "By", Instrument: model.Gauge, Time: ts, Value: float64(fs.size),
+				Attrs: attrs},
+			emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_files",
+				Unit: "{inode}", Instrument: model.Gauge, Time: ts, Value: float64(fs.files),
+				Attrs: attrs},
+			emit.Metric{Service: model.ServiceMail01, Name: "node_filesystem_files_free",
+				Unit: "{inode}", Instrument: model.Gauge, Time: ts, Value: float64(fs.filesFree),
+				Attrs: attrs},
+		)
 	}
 	out = append(out,
 		// The process collector reads the exporter's *own* /proc entry, so these
@@ -1993,11 +2011,12 @@ func (e *engine) accountNetwork(cur Snapshot) {
 	e.netBytes += 6100 // inbound mail and IMAP traffic
 }
 
-// spoolPath is where Postfix writes its queue. Naming it in the ENOSPC lines is
-// what makes the log-to-metric join discoverable: the same string is the
-// `mountpoint` label of node_filesystem_avail_bytes, so a student who greps the
-// error finds the gauge that agrees with it instead of one of the other
-// filesystems on the host.
+// spoolPath is where Postfix writes its queue, and it is also the mountpoint of
+// the volume that fills: the spool is a dedicated filesystem on this host. Using
+// one constant for both is what makes the log-to-metric join a lookup instead of
+// a guess - the ENOSPC line's `filesystem.path` and the gauge's `mountpoint` are
+// the same string, so a student who greps the error finds the series that agrees
+// with it and not one of the other filesystems on the host.
 const spoolPath = "/var/spool/postfix"
 
 // nastyRedHerrings is the trap name shared with the --nasty flag.
@@ -2114,26 +2133,58 @@ func wholeCounts(in []emit.Metric) []emit.Metric {
 	return in
 }
 
-// mountFS is one filesystem of the mail host. Only the spool matters to the
-// incident; the others exist so the host looks like a host and so a query for
-// "the disk" has to say which one it means.
+// mountFS is one filesystem of the mail host, in the shape node_exporter
+// reports it. Only the spool matters to the incident; the others exist so the
+// host looks like a host and so a query for "the disk" has to say which one it
+// means.
 type mountFS struct {
 	mountpoint string
 	device     string
 	fstype     string
-	avail      int64
+	// size is the whole device, reserved blocks included.
+	size int64
+	// avail is what an unprivileged process may still write.
+	avail int64
+	// files and filesFree are the inode counts. The incident fills the spool on
+	// bytes, not on inodes, and both series have to exist for that to be a
+	// statement instead of an opinion.
+	files     int64
+	filesFree int64
 }
+
+// reserve is the ext4 root reserve: five percent of the device that only root
+// may use. It is why the spool is full for Postfix while `free_bytes` still
+// shows a gigabyte, and why an alert on "no space left" must be written on
+// `avail_bytes` rather than on `free_bytes`.
+func (m mountFS) reserve() int64 { return m.size / 20 }
+
+// free is what the device reports as unallocated, reserve included.
+func (m mountFS) free() int64 { return m.avail + m.reserve() }
 
 // filesystems lists the mountpoints the node exporter would report. The spool is
 // the one that fills; the rest have room to spare.
 func (e *engine) filesystems(cur Snapshot) []mountFS {
 	const gib = int64(1024 * 1024 * 1024)
+	// The spool volume is sized so that the space Postfix may use is exactly the
+	// documented 20 GiB: the reserve sits on top of it, the way an operator sizes
+	// a volume and then keeps a root reserve.
+	size := e.spoolMaxBytes() * 20 / 19
+	// Files, not bytes: one queue file per message plus a few thousand system
+	// files. A campaign of 12 400 messages is half a percent of the inodes.
+	files := int64(1310720)
+	queueFiles := int64(cur.QueueTotal) + 1024
 	return []mountFS{
-		{"/var/spool", "/dev/vdb1", "ext4", cur.FilesystemAvail},
-		{"/", "/dev/vda1", "ext4", 18 * gib},
-		{"/var/log", "/dev/vdc1", "ext4", 5 * gib},
+		{spoolPath, "/dev/vdb1", "ext4", size, cur.FilesystemAvail,
+			files, files - queueFiles},
+		{"/", "/dev/vda1", "ext4", 20 * gib, 17 * gib,
+			1310720, 1310720 - 58000},
+		{"/var/log", "/dev/vdc1", "ext4", 6 * gib, 4 * gib,
+			393216, 393216 - 12000},
 	}
 }
+
+// spoolMaxBytes is the space Postfix itself may use.
+func (e *engine) spoolMaxBytes() int64 { return e.world.Facts().SpoolMax }
 
 // ---------------------------------------------------------------------------
 // helpers

@@ -66,6 +66,10 @@ DOCUMENTED_METRICS = {
     "postfix.smtpd.messages_received_total": "DESIGN §7 (the headline symptom, measurable)",
     "postfix.local.status_total": "DESIGN §7 (the headline symptom, and the delivery SLI)",
     "node_filesystem_avail_bytes": "DESIGN §7",
+    "node_filesystem_free_bytes": "DESIGN §7 (unallocated, root reserve included)",
+    "node_filesystem_size_bytes": "DESIGN §7 (the denominator of the fullness ratio)",
+    "node_filesystem_files": "DESIGN §7 (inodes, so an inode exhaustion can be ruled out)",
+    "node_filesystem_files_free": "DESIGN §7 (inodes free; barely moves while the spool fills)",
     "node_cpu_seconds_total": "DESIGN §7",
     "node_cpu_utilization_ratio": "DESIGN §7 (the compression-independent reading of the same seconds)",
     "process_open_fds": "DESIGN §7 (the exporter's own table, which is all node_exporter can read)",
@@ -180,6 +184,7 @@ SUBSCRIBERS = 12400
 BLOCKED_RECIPIENTS = 6700
 MESSAGE_BYTES = 3250586
 SPOOL_MAX_BYTES = 21474836480
+SPOOL_MOUNTPOINT = "/var/spool/postfix"   # the dedicated spool volume's mountpoint
 DETECTION_GAP_STORY_MINUTES = 60  # shop down -> first shop ticket
 RESTART_RELIEF_STORY_MINUTES = 20
 

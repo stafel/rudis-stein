@@ -41,7 +41,7 @@ facilitator's ground truth, condensed from `docs/answers.md` and `SCENARIO.md`.
 | `postfix.qmgr.messages_deferred` | ~6 600 and never drains, including across the restart; the rest of the 6 700 refused recipients never fit in the spool, and the worker stays blocked |
 | `newsletter.campaign.pending` | falls from 12 400 and stays above zero: a full spool blocks the worker |
 | `postfix.qmgr.spool_used_bytes` | reaches 20 GiB and stays pinned; brief dip after the restart |
-| `node_filesystem_avail_bytes{mountpoint="/var/spool"}` | approaches zero |
+| `node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"}` | approaches zero |
 | `dovecot.imap.command.duration{command="FETCH"}` | p95 rises ~20x on Monday |
 | `messaging.client.messages.sent{smtp.outcome="rejected"}` | appears once the spool is full; accepted flatlines |
 | `shop.orders.completed` | flat during the outage, one reset at the restore |
