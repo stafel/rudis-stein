@@ -71,6 +71,15 @@ disclosure the same thing as the outage?
 For each alert: the exact expression, the threshold you would pick, and the
 noise level you measured on the healthy parts of the story.
 
+## 9b. Was the cluster the problem?
+
+The shop runs as single-replica deployments in namespace `shop`. Using
+`container_cpu_usage`, `kube_pod_container_status_restarts_total` and
+`kube_deployment_status_replicas_ready`, decide whether the shop's own pods were
+healthy during the outage. Two of the three pods in the causal chain behave in
+opposite directions — which ones, and what does that tell you about where the fix
+belongs? A restart count of zero is an answer, not a missing signal: say why.
+
 ## 10. Which signals were actively unhelpful?
 
 Find at least two places where the telemetry made your life harder rather than

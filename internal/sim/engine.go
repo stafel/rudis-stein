@@ -1972,6 +1972,13 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 	)
 
+	// --- cluster --------------------------------------------------------------
+	// The pod layer is emitted next to the host layer because both are always
+	// present: a shop that runs in a cluster emits container metrics even on a
+	// day when nothing breaks, and their absence is the tell that the dataset was
+	// built for one incident rather than for a system.
+	out = append(out, e.podMetrics(ts, cur)...)
+
 	// --- postfix --------------------------------------------------------------
 	// One series per daemon, because that is what a process collector reports and
 	// because "which process is running out of descriptors" is the question. qmgr
@@ -2124,8 +2131,10 @@ func wholeCounts(in []emit.Metric) []emit.Metric {
 		}
 		// Concurrency is a mean, not a stock: Little's law gives "0.3 requests in
 		// flight" for a shop doing 3.2 rps at 85 ms, and rounding that to zero
-		// would erase the signal it exists to carry.
-		if m.Name == "http.server.active_requests" {
+		// would erase the signal it exists to carry. The same goes for a share of a
+		// core: 0.22 cores is the measurement, and flooring it leaves every pod at
+		// zero, which reads as "nothing runs here".
+		if m.Name == "http.server.active_requests" || m.Name == "container.cpu.usage" {
 			continue
 		}
 		m.Value = math.Floor(m.Value)

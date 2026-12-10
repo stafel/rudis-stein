@@ -29,14 +29,16 @@ func Services() []string {
 		ServiceShopWeb, ServiceShopAPI, ServiceCatalog, ServiceCart,
 		ServiceCheckout, ServiceCustomer, ServiceNewsletter,
 		ServiceMailRelay, ServiceMail01, ServicePostgres, ServiceDelivery,
-		ServiceTicketing,
+		ServiceTicketing, ServiceKubeState,
 	}
 }
 
 // UntracedServices never emit spans. mail01 is a legacy mail server: its
 // absence from trace data is a deliberate correlation gap, not an omission.
+// kube-state-metrics reports object state, which is not a request anyone can
+// trace.
 func UntracedServices() []string {
-	return []string{ServiceMail01, ServiceTicketing}
+	return []string{ServiceMail01, ServiceTicketing, ServiceKubeState}
 }
 
 // The shop's ordinary mail, the traffic that flows through the relay outside the
@@ -458,6 +460,40 @@ func Families() []Family {
 			Name: "postfix.process.uptime_seconds", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "s", Cardinality: 3,
 			Doc: "process age; falls to zero at the maintenance restart, without a log grep",
+		},
+		{
+			// cAdvisor's per-container CPU, in the OTel convention: a gauge in
+			// cores. A rate over it is the same number, which is why it is not a
+			// counter: what an operator wants is "how much of a core is this pod
+			// using now", not an integral since boot.
+			Name: "container.cpu.usage", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "{cpu}", Cardinality: 11,
+			Also: PodServices()[1:],
+			Doc:  "per-pod CPU in cores; the newsletter worker drops to ~0 when the spool blocks it",
+		},
+		{
+			Name: "container.memory.working_set", Service: ServiceShopWeb, Instrument: Gauge,
+			Unit: "By", Cardinality: 11,
+			Also: PodServices()[1:],
+			Doc:  "per-pod resident memory; the API tier climbs while it holds the connection storm",
+		},
+		{
+			// kube-state-metrics reports object state, so these are what an
+			// operator queries before they query anything else: was the pod
+			// replaced, and is the deployment actually ready.
+			Name: "kube.pod.start_time", Service: ServiceKubeState, Instrument: Gauge,
+			Unit: "s", Cardinality: 11,
+			Doc: "start time of the current pod; a deploy produces a new one",
+		},
+		{
+			Name: "kube.pod.container.status.restarts_total", Service: ServiceKubeState,
+			Instrument: Counter, Unit: "{restart}", Cardinality: 11,
+			Doc: "container restarts; zero here, which is why the outage was not a crash loop",
+		},
+		{
+			Name: "kube.deployment.status.replicas_ready", Service: ServiceKubeState,
+			Instrument: Gauge, Unit: "{replica}", Cardinality: 10,
+			Doc: "ready replicas per deployment: 1 everywhere, so a rollout is visible as a replace",
 		},
 	}
 }

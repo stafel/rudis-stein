@@ -440,6 +440,31 @@ these are the extra temptations, and each one resolves:
 The test for all five: does the signal move **before** the incident, or with it?
 Only the queue age and the row count do.
 
+## 10b. Which pod broke, and is the cluster the problem?
+
+**Expectation.** The shop is ten single-replica deployments in namespace `shop` on
+two nodes, and the cluster is *not* the problem: no pod restarts, one ready
+replica per deployment throughout. What the cluster layer does show is the shape
+of the failure — a worker that is blocked rather than busy, and a database that
+is doing all the work.
+
+```promql
+container_cpu_usage{k8s_container_name="newsletter-worker"}   # 1.1 cores, then 0.03
+container_cpu_usage{k8s_container_name="shop-api"}            # falls to ~0.02 during the outage
+container_cpu_usage{k8s_container_name="postgres"}            # ~0.95 while 96 clients wait
+kube_pod_container_status_restarts_total                      # 0 everywhere
+kube_deployment_status_replicas_ready                         # 1 per deployment
+kube_pod_start_time{k8s_container_name="newsletter-worker"}   # a new pod at the deploy
+```
+
+`container_cpu_usage` is the one to reach for when someone says "the worker is
+overloaded": at 0.03 cores it is *waiting on the MTA*, not computing, and the fix
+is on the mail host. `kube_pod_start_time` is how a release shows up as a new pod
+rather than a renamed one. And a restart count of zero is a finding: it rules out
+the crash loop that the 5xx flood looks like from the outside.
+
+---
+
 ## 11. The shop kept selling — did the customers hear about it?
 
 **Expectation.** No. This is the second correlation signal, and it is the one a

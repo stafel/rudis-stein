@@ -27,7 +27,14 @@ def _go_metrics() -> set[str]:
 
 
 def _go_services() -> set[str]:
-    text = (ROOT / "internal" / "model" / "metrics.go").read_text()
+    """Every service constant the model declares.
+
+    They now live in two files: the shop and mail vocabulary in ``metrics.go`` and
+    the cluster identity in ``kubernetes.go`` (kube-state-metrics is a scrape
+    target of its own, exactly like the postfix exporter on mail01).
+    """
+    text = "".join((ROOT / "internal" / "model" / name).read_text()
+                   for name in ("metrics.go", "kubernetes.go"))
     return set(re.findall(r'Service\w+\s*=\s*"([a-z0-9-]+)"', text))
 
 

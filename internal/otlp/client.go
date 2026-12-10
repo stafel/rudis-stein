@@ -13,7 +13,6 @@ package otlp
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -335,7 +334,13 @@ func resourceBase(cfg Config) []*commonpb.KeyValue {
 }
 
 // assembleResource completes the run-wide attributes with the identity of one
-// service at one version.
+// service at one version, plus - for a service that runs in the cluster - the
+// Kubernetes identity a collector's k8sattributes processor would resolve.
+//
+// It belongs on the resource because it describes the process, and because a
+// namespace, a node and a pod are what every other cluster signal is joined on.
+// A dataset that runs `kubectl` in its deploy log and never carries a single
+// k8s.* attribute describes a cluster that does not exist.
 func assembleResource(base []*commonpb.KeyValue, service, version string) *resourcepb.Resource {
 	attrs := append([]*commonpb.KeyValue{}, base...)
 	attrs = append(attrs,
@@ -343,6 +348,9 @@ func assembleResource(base []*commonpb.KeyValue, service, version string) *resou
 		kv("service.version", version),
 		kv("service.instance.id", instanceIDFor(service, version)),
 	)
+	for _, a := range model.KubernetesAttrs(service, version) {
+		attrs = append(attrs, kv(a.Key, a.Val))
+	}
 	return &resourcepb.Resource{Attributes: attrs}
 }
 
@@ -394,16 +402,19 @@ func (c *Client) versionOf(service string, at time.Time) string {
 // Kubernetes deployment produces. Deriving it from the seed keeps a run
 // reproducible.
 func instanceIDFor(service, version string) string {
-	if service == model.ServiceMail01 {
+	switch service {
+	case model.ServiceMail01:
+		// A host, not a pod: its instance is the hostname node_exporter runs on.
 		return "mail01.rudisauto.ch"
+	case model.ServiceTicketing:
+		// A bought SaaS: the tenant, not a workload of the shop's.
+		return "zammad.rudisauto.ch"
 	}
-	// A version change is a new pod, and a pod has a new id: keeping the id
-	// across a deploy would claim the same process changed its own binary.
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(service))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(version))
-	return fmt.Sprintf("%s-%x", service, h.Sum32())
+	// A pod's instance is its pod name, which is what an operator greps for and
+	// what the k8s.pod.name attribute says. A version change produces a new pod,
+	// so keeping the id across a deploy would claim the same process changed its
+	// own binary.
+	return model.PodName(service, version)
 }
 
 func resourceOf(resources map[string]*resourcepb.Resource, service string) *resourcepb.Resource {

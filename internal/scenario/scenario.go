@@ -103,6 +103,16 @@ type Cast struct {
 	BackupLabel       string   `yaml:"backup_label"`
 }
 
+// Cluster is the platform the shop runs on. It exists because the data already
+// speaks Kubernetes - the deploy log runs `kubectl -n shop set image` and the
+// rollout reports pods - and a dataset that names a deployment without ever
+// showing a pod is a dataset whose owner will ask where the cluster metrics are.
+type Cluster struct {
+	Name      string   `yaml:"name"`
+	Namespace string   `yaml:"namespace"`
+	Nodes     []string `yaml:"nodes"`
+}
+
 // Volume scales traffic and fan-out. It never changes the story or its timings.
 type Volume struct {
 	BaselineRPS    float64  `yaml:"baseline_rps"`
@@ -127,6 +137,7 @@ type Scenario struct {
 	APIVersion     string              `yaml:"apiVersion"`
 	Metadata       Metadata            `yaml:"metadata"`
 	Cast           Cast                `yaml:"cast"`
+	Cluster        Cluster             `yaml:"cluster"`
 	Volume         Volume              `yaml:"volume"`
 	DefaultVariant string              `yaml:"default_variant"`
 	Variants       map[string]*Variant `yaml:"variants"`
@@ -224,6 +235,18 @@ func (s *Scenario) validate() error {
 	}
 	if len(s.Phases) == 0 {
 		return fmt.Errorf("at least one phase is required")
+	}
+	// The cluster block defaults to something plausible: a scenario that never
+	// mentions a platform still has to produce pods with a namespace and a node,
+	// because every pod-shaped signal needs them.
+	if s.Cluster.Namespace == "" {
+		s.Cluster.Namespace = "shop"
+	}
+	if s.Cluster.Name == "" {
+		s.Cluster.Name = "shop-lab"
+	}
+	if len(s.Cluster.Nodes) == 0 {
+		s.Cluster.Nodes = []string{"shop-node-1", "shop-node-2"}
 	}
 
 	seen := map[string]bool{}

@@ -94,6 +94,7 @@ DEFECTS = {
     "cpu_slope": "The CPU counter advances faster than the hardware can",
     "restart_is_observable": "The restart leaves no trace outside the log",
     "cpu_modes": "The CPU modes do not say whether the host computes or waits on the disk",
+    "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
     "relay_retry_attempt": "The relay promises a retry it never attempts",
@@ -1200,8 +1201,12 @@ class Oracle:
         for s in series:
             by_mode.setdefault(s.labels.get("mode", ""), {})[s.labels.get("cpu", "")] = \
                 [v for _, v in s.points]
+        # A mode that is uniformly zero (steal on a quiet host) is not evidence of
+        # anything; the tell is four *moving* curves that are the same curve.
         identical = [mode for mode, per_cpu in by_mode.items()
-                     if len(per_cpu) > 1 and len({tuple(v) for v in per_cpu.values()}) == 1]
+                     if len(per_cpu) > 1
+                     and len({tuple(v) for v in per_cpu.values()}) == 1
+                     and len(set(next(iter(per_cpu.values())))) > 1]
         if identical:
             problems.append("every core reports the same value in mode "
                             + ", ".join(sorted(identical)) + ", which no host does")
@@ -1466,6 +1471,57 @@ class Oracle:
                                 "apart, so they describe different restarts")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
+
+    def check_cluster_identity(self, c: Check) -> None:
+        """The shop runs in a cluster, and the data says which pod and node"""
+        c.category, c.severity = "semconv", "medium"
+        c.expected = ("k8s.namespace.name / pod / node on every pod-shaped signal, with "
+                      "service.instance.id equal to the pod name - and no pod for the mail host "
+                      "or the bought helpdesk")
+        c.evidence = [{"query": "describe_dataset"}, {"query": "container.cpu.usage"},
+                      {"query": "kube.pod.start_time"}]
+        keys = ('k8s.namespace.name', 'k8s.pod.name', 'k8s.node.name', 'k8s.container.name')
+        rows = self.wh.conn.execute(
+            "SELECT service, resource FROM metric_points"
+            " WHERE name = 'container.cpu.usage' GROUP BY service, resource").fetchall()
+        if not rows:
+            c.status = "fail"
+            c.actual = "no container.cpu.usage: the cluster layer is missing entirely"
+            c.detail = ("the deploy log runs `kubectl -n shop` and the rollout reports pods, so a "
+                        "dataset with no k8s.* attribute describes a cluster that does not exist")
+            return
+        problems = []
+        pods = set()
+        for service, resource in rows:
+            res = json.loads(resource or "{}")
+            missing = [k for k in keys if not res.get(k)]
+            if missing:
+                problems.append(f"{service}: resource lacks {', '.join(missing)}")
+                continue
+            pods.add(service)
+            if res.get("service.instance.id") != res.get("k8s.pod.name"):
+                problems.append(f"{service}: instance {res.get('service.instance.id')!r} is not the "
+                                f"pod name {res.get('k8s.pod.name')!r}, so `instance` does not "
+                                "identify the pod")
+        # A pod for the mail server or the SaaS helpdesk would be a fiction: one is
+        # a host, the other is not in this cluster at all.
+        for absent in ("mail01", "ticketing"):
+            if absent in pods:
+                problems.append(f"{absent} carries pod attributes, and it is not a pod")
+        for family in ("container.memory.working_set", "kube.pod.start_time",
+                       "kube.deployment.status.replicas_ready"):
+            if not self._series_any(family):
+                problems.append(f"no {family}")
+        # The deploy has to be visible as a new pod, not only as a new version.
+        starts = self._series_any("kube.pod.start_time")
+        worker = [s for s in starts if s.labels.get("k8s.container.name") == "newsletter-worker"]
+        if len(worker) < 2:
+            problems.append("the newsletter worker never gets a new pod, so the release is not "
+                            "observable in the cluster layer")
+        c.actual = (f"{len(pods)} pods with k8s identity; "
+                    f"{len(worker)} newsletter-worker pods across the story")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems[:4])
 
     def check_node_exporter_shape(self, c: Check) -> None:
         """Host metrics carry the labels a real node_exporter emits"""

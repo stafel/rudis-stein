@@ -17,13 +17,13 @@ from __future__ import annotations
 SERVICES = [
     "shop-web", "shop-api", "catalog", "cart", "checkout", "customer",
     "newsletter-worker", "mail-relay", "mail01", "postgres", "delivery",
-    "ticketing",
+    "ticketing", "kube-state-metrics",
 ]
 
 # Services that must never emit spans: Postfix/Dovecot have no OTel
 # instrumentation, and the helpdesk is a bought product. This asymmetry is the
 # lesson, not an omission.
-UNTRACED_SERVICES = ["mail01", "ticketing"]
+UNTRACED_SERVICES = ["mail01", "ticketing", "kube-state-metrics"]
 
 # Metric families the documentation names. ``documents`` is where a claim comes
 # from, so a failure can point the author at the sentence that is now wrong.
@@ -77,6 +77,11 @@ DOCUMENTED_METRICS = {
     "postfix.process.open_fds": "DESIGN §7 (per-daemon descriptor pressure, the exhaustion someone can act on)",
     "postfix.process.max_fds": "DESIGN §7 (the limit qmgr is read against)",
     "postfix.process.uptime_seconds": "DESIGN §7 (a restart visible without a log grep)",
+    "container.cpu.usage": "DESIGN §7 (the pod layer; a blocked worker and a busy worker look different)",
+    "container.memory.working_set": "DESIGN §7 (resident memory per pod)",
+    "kube.pod.start_time": "DESIGN §7 (a release is a new pod, and it says so)",
+    "kube.pod.container.status.restarts_total": "DESIGN §7 (zero here: the outage was never a crash loop)",
+    "kube.deployment.status.replicas_ready": "DESIGN §7 (one replica per deployment)",
 }
 
 # Families the documentation promises that the emitter does not produce. Kept as

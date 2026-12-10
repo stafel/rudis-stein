@@ -32,6 +32,15 @@ cast:
   previous_version: v1.3.9      # exists in git, artifact was never kept
   backup_label: "2024-11-29 (Freitag)"  # last backup, before the deploy
 
+# The platform. The shop is a handful of single-replica deployments in one
+# namespace on a two-node cluster, which is what a shop of this size runs and what
+# the deploy log already implies (kubectl, pods). mail01 is a host of its own and
+# the helpdesk is a bought SaaS, so neither is a pod.
+cluster:
+  name: shop-lab
+  namespace: shop
+  nodes: [shop-node-1, shop-node-2]
+
 volume:
   baseline_rps: 3.2             # shop requests per simulated second
   metric_interval: 15s          # one scrape worth of samples per tick
