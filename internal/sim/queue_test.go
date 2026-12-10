@@ -34,6 +34,67 @@ func TestQueueHeadlineIsNotZero(t *testing.T) {
 	}
 }
 
+// TestQueueMovesInBothVariants closes the blind spot the control week exposed:
+// 12 755 messages went through the spool while the queue gauge read zero and the
+// filesystem gauge was byte-identical on every scrape. Nothing failed, because
+// every check compared the series with itself. A queue exists to absorb a batch,
+// so a healthy campaign builds a backlog and drains it - and an incident pins it.
+// Only "the gauge responds to the mail" makes "stuck" a measurable state.
+func TestQueueMovesInBothVariants(t *testing.T) {
+	for _, variant := range []string{"clean-run", "leak-to-field"} {
+		rec, _ := runScenario(t, runConfig{variant: variant})
+
+		spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
+		received := findSeries(rec, "postfix.smtpd.messages_received_total", nil)
+		queue := findSeries(rec, "postfix.qmgr.messages", nil)
+		if len(spool) == 0 || len(received) == 0 || len(queue) == 0 {
+			t.Fatalf("%s: the queue, the spool or the inbound counter is missing", variant)
+		}
+		inbound := received[len(received)-1].Value - received[0].Value
+		if inbound < 1000 {
+			t.Fatalf("%s: only %.0f messages received, the test proves nothing", variant, inbound)
+		}
+		distinct := map[float64]bool{}
+		for _, m := range spool {
+			distinct[m.Value] = true
+		}
+		if len(distinct) < 4 {
+			t.Fatalf("%s: the spool takes %d distinct values over %.0f received messages",
+				variant, len(distinct), inbound)
+		}
+		if maxValue(queue) < 100 {
+			t.Fatalf("%s: the queue never exceeds %.0f messages", variant, maxValue(queue))
+		}
+	}
+}
+
+// TestHealthyCampaignDrains is the other half: in the control week the backlog
+// has to be gone by the end, with nothing left waiting. A dataset where a healthy
+// week ends with a two-day-old queue would make the incident unfalsifiable.
+func TestHealthyCampaignDrains(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "clean-run"})
+
+	queue := findSeries(rec, "postfix.qmgr.messages", nil)
+	if len(queue) < 20 {
+		t.Fatalf("only %d queue samples", len(queue))
+	}
+	peak := maxValue(queue)
+	last := queue[len(queue)-1].Value
+	if peak < 100 {
+		t.Fatalf("the healthy queue peaks at %.0f messages: there is no backlog to drain", peak)
+	}
+	if last > peak*0.05 {
+		t.Fatalf("the queue ends at %.0f of a %.0f peak: a healthy week drains", last, peak)
+	}
+	age := findSeries(rec, "postfix.qmgr.queue_age_seconds", nil)
+	if len(age) == 0 {
+		t.Fatal("no queue age series")
+	}
+	if end := age[len(age)-1].Value; end > 3600 {
+		t.Fatalf("the healthy queue ends with a %.0f-second-old message", end)
+	}
+}
+
 // TestQueueAgeGrows is the alerting signal the exercise asks for: the age of the
 // oldest message, which says how long the queue has been stuck, not how big it is.
 func TestQueueAgeGrows(t *testing.T) {

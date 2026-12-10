@@ -94,6 +94,8 @@ DEFECTS = {
     "cpu_slope": "The CPU counter advances faster than the hardware can",
     "restart_is_observable": "The restart leaves no trace outside the log",
     "cpu_modes": "The CPU modes do not say whether the host computes or waits on the disk",
+    "spool_follows_mail": "The spool does not move while mail flows through it",
+    "queue_drains_when_healthy": "A healthy week never shows a backlog, so 'stuck' is unmeasurable",
     "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
@@ -135,6 +137,9 @@ APPLIES_WHEN = {
     # The other direction: this check only makes sense on a capture that declares
     # no fault at all, which is what makes it the dataset-level false-positive test.
     "control_week_is_quiet": [("mta_fault", ("none",)), ("operator_action", ("none",))],
+    # The queue is supposed to drain when nothing is wrong: on an incident capture
+    # it does not, and demanding that it does would report the fault as a defect.
+    "queue_drains_when_healthy": [("mta_fault", ("none",))],
     "slo_budget_is_alive": [("operator_action", ("db_delete_where",))],
 }
 
@@ -842,6 +847,72 @@ class Oracle:
         c.detail = "" if peak_total >= peak_deferred else (
             "the metric named 'messages' reports only the in-flight queue, so it reads 0 while "
             "thousands of messages are stuck")
+
+    def check_spool_follows_mail(self, c: Check) -> None:
+        """The spool moves while mail flows through it"""
+        c.category, c.severity = "wrong_data", "high"
+        received = self._series_any("postfix.smtpd.messages_received_total")
+        spool = self._series_any("postfix.qmgr.spool_used_bytes")
+        queue = self._series_any("postfix.qmgr.messages")
+        c.expected = ("a queue and a filesystem that respond to the mail passing through them: "
+                      "a gauge that never moves while thousands of messages are queued is not "
+                      "measuring the disk")
+        c.evidence = [{"query": "postfix.smtpd.messages_received_total"},
+                      {"query": "postfix.qmgr.spool_used_bytes"},
+                      {"query": "postfix.qmgr.messages"}]
+        if not received or not spool:
+            c.status = "skip"
+            c.detail = "the inbound counter or the spool gauge is missing"
+            return
+        inbound = received[0].points[-1][1] - received[0].points[0][1]
+        distinct = len({v for _, v in spool[0].points})
+        peak_spool = max((v for _, v in spool[0].points), default=0)
+        peak_queue = max((v for _, v in queue[0].points), default=0) if queue else 0
+        c.actual = (f"{inbound:.0f} messages received, spool peak {peak_spool / 2**20:.0f} MiB in "
+                    f"{distinct} distinct values, queue peak {peak_queue:.0f}")
+        problems = []
+        if inbound > 1000 and distinct < 4:
+            problems.append(f"the spool takes {distinct} distinct values over {inbound:.0f} received "
+                            "messages: the filesystem does not respond to the mail")
+        if inbound > 1000 and peak_queue <= 0:
+            problems.append("the queue gauge never rises above zero while thousands of messages are "
+                            "in flight")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_queue_drains_when_healthy(self, c: Check) -> None:
+        """A campaign with no fault queues and then drains"""
+        c.category, c.severity = "misleading", "medium"
+        queue = self._series_any("postfix.qmgr.messages")
+        age = self._series_any("postfix.qmgr.queue_age_seconds")
+        c.expected = ("a backlog that builds during the campaign and is gone by the end of the "
+                      "week: a queue that never forms makes 'stuck' unmeasurable")
+        c.evidence = [{"query": "postfix.qmgr.messages"},
+                      {"query": "postfix.qmgr.queue_age_seconds"}]
+        if not queue:
+            c.status = "skip"
+            c.detail = "no queue series in the capture"
+            return
+        points = [v for _, v in queue[0].points]
+        peak, last = max(points), points[-1]
+        c.actual = f"peak {peak:.0f}, last {last:.0f}"
+        if peak < 100:
+            c.status = "fail"
+            c.detail = ("the queue never holds more than a handful of messages, so the control week "
+                        "cannot show what a healthy backlog looks like")
+            return
+        if last > peak * 0.05:
+            c.status = "fail"
+            c.detail = f"the queue ends at {last:.0f} of a {peak:.0f} peak: a healthy week drains"
+            return
+        if age and age[0].points:
+            last_age = age[0].points[-1][1]
+            c.actual += f", queue age ends at {last_age:.0f}s"
+            if last_age > 3600:
+                c.status = "fail"
+                c.detail = "the queue still holds an hour-old message at the end of a healthy week"
+                return
+        c.status = "pass"
 
     def check_queue_age_series(self, c: Check) -> None:
         """Queue age exists and grows while the backlog does"""

@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"math"
 	"time"
 
 	"github.com/rudisstein/shop-sim/internal/model"
@@ -402,9 +403,17 @@ func (w *World) integrate() {
 	dt := worldStep.Seconds()
 
 	const (
-		sendRate  = 3.0            // campaign messages per second (3.1 MB each, ~75 Mbit/s uplink)
-		drainRate = 3.0            // deliveries per second; the relay is paced by the MTA
-		localRate = 40.0 / 86400.0 // shared mailboxes, messages per second
+		sendRate = 3.0 // campaign messages per second (3.1 MB each, ~75 Mbit/s of the uplink)
+		// Deliveries are bounded by concurrency, not by the sender: four parallel
+		// SMTP transactions, each taking ~1.6 s for a 3.1 MB message over a
+		// contended uplink. That is ~2.5/s against a 3/s sender, so even a
+		// *healthy* campaign builds a backlog and drains it afterwards - which is
+		// what a queue is for. Making the two rates equal let every message appear
+		// and disappear inside one integration step, so the queue gauge read zero
+		// and the spool gauge did not move while 12 755 messages went through them.
+		drainConcurrency = 4
+		drainResidence   = 1600 * time.Millisecond
+		localRate        = 40.0 / 86400.0 // shared mailboxes, messages per second
 	)
 
 	blockedShare := 0.0
@@ -569,7 +578,7 @@ func (w *World) integrate() {
 		if deliverable < 0 {
 			deliverable = 0
 		}
-		n := drainRate * dt
+		n := float64(drainConcurrency) * dt / drainResidence.Seconds()
 		if n > deliverable {
 			n = deliverable
 		}
@@ -595,7 +604,12 @@ func (w *World) integrate() {
 		}
 
 		// ---- spool ----------------------------------------------------------------------
-		queueBytes := int64((queued + localQueued) * float64(f.MessageBytes))
+		// A queue is made of files, so the footprint counts whole ones: half a message
+		// in the model is one queue file on disk, and rounding it away made the spool
+		// gauge byte-identical across a campaign of 12 755 messages - a disk that
+		// never moves while mail flows is the tell that nobody is measuring it.
+		queueFiles := math.Ceil(queued + localQueued)
+		queueBytes := int64(queueFiles) * f.MessageBytes
 		spoolUsed := queueBytes + f.LocalMailBytes
 		if spoolUsed >= f.SpoolMax {
 			spoolUsed = f.SpoolMax
@@ -870,7 +884,9 @@ func (w *World) integrate() {
 		}
 		s.QueueActive = inFlight
 		s.QueueDeferred = max(0, int(blockedQueued))
-		s.QueueTotal = max(0, int(queued))
+		// `postqueue -p` counts files, so the headline is the number of queued files
+		// and not the fractional backlog the integrator carries.
+		s.QueueTotal = max(0, int(queueFiles))
 		if blockedQueued > 0 && firstBlockedAt >= 0 {
 			s.QueueAge = (story - firstBlockedAt).Seconds()
 		}
