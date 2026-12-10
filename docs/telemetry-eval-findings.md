@@ -8,8 +8,9 @@ pass](#second-pass-black-box), [third
 pass](#third-pass-2026-12-08-every-known-issue-closed-and-the-first-usable-judge)
 and [fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up).
 
-KI-01…KI-26 and KI-30…KI-38 are **fixed**; the oracle reports **62/62 on both
-variants**, at `--window 45m` and at `--window 15m`. KI-27 (the compressed
+KI-01…KI-26 and KI-30…KI-46 are **fixed**; the oracle reports **64/64 on
+`leak-to-field`, `clean-run` and `bounce-storm`**, at `--window 45m` and
+`--window 15m`. KI-27 (the compressed
 replay's artefacts), KI-28 (the 550 retry is the fault, not a defect) and KI-29
 (healthy 500s at `ERROR`) are deliberate and stay in `known_issues.yaml` so a
 later round classifies them instead of re-filing them.
@@ -38,8 +39,10 @@ make eval-oracle          # writes eval/reports/<id>/{report.md,findings.yaml,or
 | (fourth pass) medium | 1 | every relay Message-ID borrowed the campaign id |
 | (fifth pass) high | 4 | the CPU counter ran on eighty cores, a cluster layer that did not exist, and a control week whose spool and queue never moved |
 | (fifth pass) medium | 3 | descriptors attributed to the wrong process, an incomplete filesystem family, an incomplete CPU mode set |
+| (fifth pass, black box) high | 4 | an empty deferred queue through 148 deferrals, error counters with no history, a budget that contradicted its own burn rate, and a judge verdict thrown away |
+| (fifth pass, black box) medium | 4 | frozen sibling filesystems, an off-by-one in the campaign fates, a histogram named for the wrong thing, a double-wrapped `rate()` |
 
-KI-01…KI-26 and KI-30/KI-38 are closed. KI-27, KI-28 and KI-29 are open on purpose:
+KI-01…KI-26 and KI-30/KI-46 are closed. KI-27, KI-28 and KI-29 are open on purpose:
 they are deliberate traits, recorded so the next round *classifies* them instead of
 rediscovering them (see [the fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up)).
 
@@ -651,6 +654,80 @@ every variant it can describe. What is left is scope, not correctness:
   gauges, impossible CPU slope) are now not just fixed but *checkable*, and one
   previous `agent_error` (the control week's flat spool) was the dataset's fault
   after all - KI-38 says so explicitly.
+
+## Fifth pass, second half (2026-12-10): what the two black-box runs found
+
+The machine and cluster work above was verified by the oracle first and by two
+full model-backed runs second. Those runs are the point of this section: **six of
+the eight defects below were invisible to 62 green oracle checks** and were found
+by an investigator reading the data, and **two of them the judge initially
+overruled** because the check that should have settled the question was skipping.
+
+### The two runs
+
+Same seed, window (`45m`), profile (`vm`) and model; only the variant differs.
+Both produced a verdict on the first judge attempt and both report **0 open
+findings**.
+
+| | `leak-to-field` | `clean-run` |
+|---|---|---|
+| Oracle | **64/64 pass** | **64/64 pass** |
+| Tool calls / tokens | 43 / 302 k | 58 / 300 k |
+| Scores (timeline, root cause, impact, detection gap, remediation, critique) | 3, 2, 3, 4, 2, 3 | 4, 5, 5, 4, 3, 2 |
+| Open / known / rejected / unreviewed | **0** / 1 / 4 / 2 | **0** / 2 / 4 / 2 |
+
+The four unreviewed items in both runs are confirmations rather than defects -
+including the queue age at 4.26 days, which the investigator independently derived
+from the compression factor. That is the intended reading of the number.
+
+### What they found
+
+| Id | Defect | How it surfaced |
+|---|---|---|
+| **KI-39** | `postfix.qmgr.messages_deferred` read 0 through a week that deferred 148 messages: greylisting was a rate, never a stock | The investigator filed it; the judge overruled it citing `O-deferred-matches-result`, **which was skipping** because one of the two series was empty. The check was disabled by the exact shape of the defect it existed to catch |
+| **KI-40** | `db.client.query.errors_total{error.type="syntax"}` appeared six story minutes into the outage already holding 2 160 errors - KI-23's shape, left in place for the row and error families | "runs at 132/min from the very first datapoint, before any incident" |
+| **KI-41** | `/` and `/var/log` frozen at exact powers of two for 180 samples on a host that wrote 45 000 log lines | "avail_bytes is bit-identical at every sample" |
+| **KI-42** | The error budget divided the *instantaneous* error ratio by the budget as if it had held for 30 days, so a healthy week lost 24 % while `slo.burn_rate` read 0.2 | Filed as an open finding on the control week, with the arithmetic |
+| **KI-43** | A completed campaign reported `pending = 1` forever: float drift floored to 12 399, and in `bounce-storm` the DSNs the rejection created leaked into `delivered` | "Campaign never completes: pending stuck at 1" |
+| **KI-44** | `newsletter.campaign.duration` observed one SMTP submission, so its p50 was 4.2 s against a 189 s campaign | "an on-call reading this would think the campaign took 4 seconds" |
+| **KI-45** | The report discarded a judge that answered with the axes flat instead of under `scores`: a real verdict silently became "nothing was classified" | `completion_tokens` of exactly 24 000 and an empty Scores table |
+| **KI-46** | `rate()` queries came back named `rate(rate(x[5m]))` | "the query engine double-wrapped my rate() expression" |
+
+### What that says about the harness
+
+The pattern repeats KI-17's lesson one level up. A check that compares a series
+with itself passes on a dataset where nothing moves, and a check that skips on an
+empty series is *silently* absent exactly when the data is most broken. Three
+guards were tightened in this round, and each is paired with a negative test that
+proves it fires on the old data:
+
+- `O-deferred-matches-result` no longer skips: it fails a capture that deferred
+  messages and reports an empty queue.
+- `O-counter-appears-with-history` fails an enumerated family that only appears
+  once it has fired.
+- `O-slo-budget-matches-burn` fails a budget and a burn rate that disagree by an
+  order of magnitude.
+
+### What is still thin
+
+- **`bounce-storm` and `spam-block-loop` needed the contract relaxed to pass.**
+  Five checks described `retry_on_550` and were being run against every variant;
+  `APPLIES_WHEN` and `VARIANT_ABSENT_LOG_MARKERS` now cover `bounce_after_5xx` as
+  well. That is a real narrowing of what the oracle asserts on those presets -
+  correct, but it means the bounce variant is checked less thoroughly than the
+  incident, and `spam-block-loop` still has no run at all.
+- **The judge's per-finding verdicts are still lost to truncation.** KI-45 makes
+  the *scores* survive a flat answer, but a 24 000-token cap that truncates the
+  verdict list leaves `finding_verdicts` empty, and the run reports every finding
+  as `unreviewed`. The scores are now visible, which is what made this diagnosable
+  at all, but the verdict list needs the same treatment.
+- **The cluster layer is present and unused.** Both investigators listed
+  `kube-state-metrics` and one queried `container.cpu.usage` and
+  `postfix.process.uptime_seconds`, but no run reasoned about pods, nodes or
+  container memory. `describe_dataset` now names the three signal layers, which is
+  the cheapest available nudge; whether it works is the next run's question.
+- **No black-box run is green on `remediation`.** 2/5 and 3/5 in this pair; it is
+  the axis with the least headroom, as the fourth pass said.
 
 ## What to do next
 

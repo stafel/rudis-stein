@@ -827,3 +827,210 @@ issues:
       still pins both at the limit. O-spool-follows-mail fails a gauge that does
       not respond to inbound mail, and O-queue-drains-when-healthy fails a control
       week that never shows a backlog - or never clears one.
+  # ---------------------------------------------------------------------------
+  # Fifth pass, second half (2026-12-10): what the first full black-box runs over
+  # the machine and cluster layer found. Every one of these was reported by an
+  # investigator or by the judge, not by reading the code - and two of them the
+  # judge initially overruled because the oracle check that should have decided the
+  # question was skipping.
+  # ---------------------------------------------------------------------------
+
+  - id: KI-39
+    status: fixed
+    title: The deferred queue read zero through a week that deferred 148 messages
+    category: wrong_data
+    severity: high
+    area: mail01
+    oracle_check: O-deferred-matches-result
+    aliases:
+      - postfix.qmgr.messages_deferred is flat zero while messages are deferred
+      - A queue-depth alert would never have fired on the control week
+      - Transient greylisting never enters the deferred queue
+      - The deferred queue holds messages but its age reads zero
+    patterns:
+      - "(deferred|messages_deferred).*(flat|zero|0).*(deferred|greylist)"
+      - "queue[- ]depth alert.*never (fire|fired)"
+    note: >
+      Greylisting was counted as a rate and never held as a stock, so 148 messages
+      answered 450 and `postfix.qmgr.messages_deferred` read 0 at all 180 scrapes.
+      The investigator reported it, and the judge overruled it citing
+      O-deferred-matches-result - which was *skipping*, because the check bailed out
+      when one of the two series was empty. The only check that could have settled
+      the question was disabled by the shape of the defect it was written for.
+    fix_hint: >
+      Done: a greylisted message waits greyHoldSteps story minutes in the deferred
+      queue and is then accepted, so the gauge and its age move in a healthy week
+      and the incident still pins them at 6 607. O-deferred-matches-result no longer
+      skips: it fails a capture that deferred messages and reports an empty queue,
+      and fails a queue that reports an age of zero while holding messages.
+
+  - id: KI-40
+    status: fixed
+    title: DB error counters appeared mid-capture already holding thousands of errors
+    category: wrong_data
+    severity: high
+    area: postgres
+    oracle_check: O-counter-appears-with-history
+    aliases:
+      - db.client.query.errors_total{error.type=syntax} runs at 132/min from the first datapoint
+      - The syntax error class exists before the incident starts
+      - A counter starts at a value it never accumulated in the capture
+    patterns:
+      - "syntax.*(error|errors).*(baseline|first datapoint|before)"
+      - "errors_total.*(appears|starts).*(non-zero|holding)"
+    note: >
+      The row and error families were emitted only for non-zero values, so `syntax`
+      first appeared six story minutes into the outage already holding 2 160
+      errors. The scrapes before it never accounted for those events, and every
+      `increase()` derived from the first point was wrong. This is KI-23's shape,
+      which was fixed for the mail counters and left in place here.
+    fix_hint: >
+      Done: every row operation and error class is reported from the first scrape
+      with 0. `syntax` now reads 0 for the whole story, which is what rules out a
+      bad-migration theory during a connection storm, and it is only an answer
+      because the series is there.
+
+  - id: KI-41
+    status: fixed
+    title: The sibling filesystems were frozen at exact powers of two
+    category: unrealistic
+    severity: low
+    area: mail01
+    oracle_check: O-node-exporter-shape
+    aliases:
+      - /var/log avail_bytes is bit-identical across 180 samples
+      - The filesystem took 45 000 log lines and never moved
+      - A gauge sits on an exact power-of-two boundary for the whole capture
+    patterns:
+      - "(filesystem|avail_bytes|/var/log).*(constant|frozen|identical|never (change|move))"
+    note: >
+      `/` and `/var/log` were declared as constants: 17 GiB and 4 GiB, unchanged
+      across every scrape, on a host that wrote 45 000 log lines during the
+      incident. Capacity reasoning on those disks was impossible and the values
+      read as a formula.
+    fix_hint: >
+      Done: both drift with the story (logs grow, the root volume churns) plus a
+      deterministic per-scrape wobble. O-node-exporter-shape now also fails a
+      mountpoint whose gauge never changes at all.
+
+  - id: KI-42
+    status: fixed
+    title: The error budget and the burn rate contradicted each other
+    category: contradiction
+    severity: high
+    area: shop-web
+    oracle_check: O-slo-budget-matches-burn
+    aliases:
+      - The budget loses 24% in an evening while burn_rate reads 0.2
+      - slo.error_budget.remaining falls far faster than the burn rate explains
+      - The two SLO gauges are computed against different windows
+    patterns:
+      - "(budget|error_budget).*(burn[- ]?rate).*(disagree|contradict|inconsistent)"
+      - "budget.*(24%|quarter).*(gone|spent|lost)"
+    note: >
+      `slo.error_budget.remaining` divided the *current* error ratio by the budget,
+      as if that instant's rate had applied for all thirty days. A healthy week
+      therefore reported a quarter of the budget spent while `slo.burn_rate` - the
+      same ratio, correctly unscaled - read 0.2. An alert on either gauge fired when
+      the other said everything was fine.
+    fix_hint: >
+      Done: the budget is spent over time, weighted by the fraction of the 30-day
+      window the capture covers. A healthy week now loses 3 % at a burn rate of 0.2;
+      the incident still exhausts it. O-slo-budget-matches-burn fails a pair that
+      disagree by an order of magnitude.
+
+  - id: KI-43
+    status: fixed
+    title: A completed campaign reported one recipient pending forever
+    category: wrong_data
+    severity: medium
+    area: newsletter-worker
+    oracle_check: O-newsletter-counter-overlap
+    aliases:
+      - The campaign never completes, pending stuck at 1
+      - delivered is 12399 of 12400 in a week where everything arrived
+      - The fates sum to the campaign size minus one
+    patterns:
+      - "pending.*(stuck|stays|never (reaches|hits)) *(at )?1"
+      - "campaign.*never (completes|finished)"
+      - "fates? sum.*(minus one|12399|12400)"
+    note: >
+      The integrator carries deliveries as the float sum of per-step rates, which
+      drifts by a few ten-thousandths over seven thousand steps; flooring that put
+      a completed campaign at 12 399 of 12 400 with `pending = 1` for the rest of
+      the capture. In a bounce variant the same arithmetic was 68 recipients high,
+      because `delivered` also carries the backscattered DSNs the rejection itself
+      created.
+    fix_hint: >
+      Done: the fates are rounded rather than floored, and the campaign's delivered
+      share is capped at what the campaign can still account for, so no population
+      leaks into the family. All three variants partition exactly at 12 400, and
+      the control week completes.
+
+  - id: KI-44
+    status: fixed
+    title: newsletter.campaign.duration measured one message, not the campaign
+    category: naming
+    severity: medium
+    area: newsletter-worker
+    oracle_check: ""
+    aliases:
+      - newsletter.campaign.duration p50 is 4.2s, not the campaign's 189s
+      - The campaign duration histogram matches the single-recipient test send
+      - A metric named campaign.duration measures per-message submits
+    patterns:
+      - "campaign[._ ]duration.*(single|per[- ]message|test send|4\\.2)"
+    note: >
+      The family observed one SMTP submission per recipient, so its p50 was a few
+      seconds, and its own documentation said so - while the name invited a reader
+      to compare it with the campaign span and conclude the data was broken. The
+      whole-batch duration is `newsletter.job.duration` and the campaign's wall time
+      is the span.
+    fix_hint: >
+      Done: renamed to `newsletter.message.submit.duration`, which is what it
+      measures. The answer key names all three so the distinction is explicit.
+
+  - id: KI-45
+    status: fixed
+    title: The report discarded a judge that answered with the axes flat
+    category: other
+    severity: high
+    area: harness
+    oracle_check: ""
+    aliases:
+      - The judge returned scores but the report shows none
+      - Every finding is unreviewed although the judge answered
+      - A truncated verdict loses all per-finding classifications
+    patterns:
+      - "judge.*(score|verdict).*(missing|discarded|not shown)"
+    note: >
+      On a truncated answer the judge emitted the six axes at the top level instead
+      of under `scores`. The report reads `scores`, found nothing, printed no score
+      table and left every finding `unreviewed` - a real verdict silently thrown
+      away, and the run looked like a harness failure rather than one bad JSON
+      shape.
+    fix_hint: >
+      Done: the payload is normalised before use (flat axes hoisted into `scores`,
+      `verdicts` accepted as `finding_verdicts`), and the coercion is recorded in
+      the run's errors. Two tests pin both the flat and the documented shape.
+
+  - id: KI-46
+    status: fixed
+    title: A rate() query came back named rate(rate(...))
+    category: other
+    severity: low
+    area: harness
+    oracle_check: ""
+    aliases:
+      - The query engine double-wrapped my rate() expression
+      - A series is named rate(rate(metric[5m]))
+    patterns:
+      - "rate\\(rate\\("
+      - "(double|twice)[- ]wrap"
+    note: >
+      The width function is already part of the rendered node, so prefixing it again
+      named every rate result `rate(rate(x[5m]))`. The values were right and the
+      name lied, which is worse: a model cannot tell whether it applied rate twice,
+      and an investigator spent a paragraph on it.
+    fix_hint: >
+      Done: the series is named by `render(node)`, which includes the function once.
