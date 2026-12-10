@@ -140,6 +140,9 @@ APPLIES_WHEN = {
     "rejected_latency_series": [("mta_fault", ("retry_on_550",))],
     "queue_bytes_arithmetic": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
     "queue_age_series": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    # The shop-chain checks describe the destructive DELETE. A correct remediation
+    # switches the campaign off instead, so the whole chain is absent rather than
+    # broken, and reporting it as a defect would penalise the good variant.
     "business_reset": [("operator_action", ("db_delete_where",))],
     "destructive_statement_is_visible": [("operator_action", ("db_delete_where",))],
     "postgres_aftermath": [("operator_action", ("db_delete_where",))],

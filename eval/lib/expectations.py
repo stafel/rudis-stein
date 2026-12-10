@@ -174,6 +174,10 @@ VARIANT_ABSENT_LOG_MARKERS = {
         "No space left on device",
         "NOQUEUE: reject",
     ],
+    # Both "no operator action" and "the correct one" mean the destructive
+    # statement never happened, so nothing downstream of it can be demanded.
+    # Written once and assigned to both keys below: two hand-maintained copies of
+    # this list had already started to drift.
     "operator_action=none": [
         "AUDIT statement executed by developer",
         "FATAL: termina",
@@ -189,12 +193,25 @@ VARIANT_ABSENT_LOG_MARKERS = {
 # something broke. The control variant has no failed pipeline, so demanding the
 # deploy-failure counter or the failed-rollback trace there would report the
 # absence of an incident as missing data.
+# A `feature_flag_disable` remediation is the *correct* one: the campaign is
+# switched off, so there is no destructive statement, no failed rebuild, no
+# rollback and no restore. Demanding those signals there reports a well-handled
+# week as missing data.
+_CLEAN_OPERATOR_ACTIONS = ("none", "feature_flag_disable")
+
+VARIANT_ABSENT_LOG_MARKERS.update({
+    f"operator_action={action}": VARIANT_ABSENT_LOG_MARKERS["operator_action=none"]
+    for action in _CLEAN_OPERATOR_ACTIONS if action != "none"
+})
+
 VARIANT_ABSENT_METRICS = {
-    "operator_action=none": ["delivery.build.failures"],
+    f"operator_action={action}": ["delivery.build.failures"]
+    for action in _CLEAN_OPERATOR_ACTIONS
 }
 
 VARIANT_ABSENT_SPANS = {
-    "operator_action=none": ["pipeline #1189", "pipeline #1190"],
+    f"operator_action={action}": ["pipeline #1189", "pipeline #1190"]
+    for action in _CLEAN_OPERATOR_ACTIONS
 }
 
 # Scenario facts of the default variant. Each one is a hard number from the

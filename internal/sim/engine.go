@@ -124,7 +124,11 @@ type engine struct {
 	// relaySubmissions counts the ordinary transactional messages the relay handed
 	// to the MTA, so `origin="submission"` covers the shop's own mail and not only
 	// the campaign.
-	relaySubmissions   float64
+	relaySubmissions float64
+	// greyLoggedFor is the point in the transient-failure counter the log has
+	// already explained. A cursor, not a delta, so a slow trickle still produces
+	// its line eventually.
+	greyLoggedFor      float64
 	acctLoginAttempts  float64
 	acctLoginFailures  float64
 	acctPasswordResets float64
@@ -584,6 +588,55 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 
 	e.mailTraffic(at, ts, cur, ev)
 
+	// Transient deferrals carry a line of their own. They used to exist only as a
+	// counter, so `attempts_total{code="450"}` climbed with nothing in the log to
+	// explain who answered 4xx and why - and the honest reading of an unexplained
+	// 4xx is "we are blacklisted", which is the wrong answer twice over: a
+	// greylisting hold and a full mailbox are neither permanent nor reputation.
+	// Gated on a cumulative cursor rather than on the per-minute delta: a
+	// reputation-only variant trickles 0.8 holds per minute, so a delta test would
+	// never reach 1 and the counter would stay unexplained there - which is the
+	// exact defect this line exists to close.
+	if d := cur.TempByClass[providerGreylist] - e.greyLoggedFor; d >= 1 {
+		lines := int(d)
+		if lines > 4 {
+			lines = 4 // the hold is background, not the incident
+		}
+		e.greyLoggedFor = cur.TempByClass[providerGreylist]
+		stride := e.mailLogStride()
+		for k := 0; k < lines; k++ {
+			domain := theGreylistDomain(e.sc.Cast.BlockedDomains)
+			seq := int(cur.Recipients[recipBlocked]) - k
+			if seq < 0 {
+				seq = 0
+			}
+			if seq%stride != 0 {
+				// The same stride the accept lines use: a 4xx may only name a
+				// message whose "queued as" line the student can actually find.
+				continue
+			}
+			addr, _ := e.recipient(seq)
+			// The id is the one the "queued as" line carried, so a 450 can be
+			// followed back to its submission exactly like a 550 can. Inventing a
+			// fresh id here would make the 4xx the one rejection a student cannot
+			// correlate.
+			submitted := e.world.SubmitStory(seq)
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: e.eventTime(at, worldStep, e.rng, "grey",
+					int64(at/time.Minute), strconv.Itoa(k)),
+				Severity: "INFO",
+				Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=0, delays=0.4/0/0/0, dsn=4.2.0, status=deferred (host %s[%s] said: %s (in reply to RCPT TO command))",
+					e.queueID(submitted, seq), addr, domain, mxIP(e.rng, domain), domain,
+					mxIP(e.rng, domain), greylistCode),
+				Attrs: emit.Attrs("smtp.status", "deferred", "smtp.status_code", "450",
+					"dsn.class", "4.2.0", "remote.domain", domain,
+					"email.queue_id", e.queueID(submitted, seq),
+					"provider.class", ProviderClasses[providerGreylist],
+					"queue", "deferred", "host.name", e.sc.Cast.MailHost),
+			})
+		}
+	}
+
 	// Messages handed to the MTA: one "queued as" line per new message. The
 	// recipient address is here (and only here) - a student who greps for it
 	// finds the disclosure in the default variant.
@@ -701,50 +754,6 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 			addr, domain := e.recipient(k)
 			e.rejectionLine(m, at, e.world.SubmitStory(k), k, addr, domain, outcome, sev, emitted, ev)
 			emitted++
-		}
-	}
-
-	// Transient deferrals carry a line of their own. They used to exist only as a
-	// counter, so `attempts_total{code="450"}` climbed with nothing in the log to
-	// explain who answered 4xx and why - and the honest reading of an unexplained
-	// 4xx is "we are blacklisted", which is the wrong answer twice over: a
-	// greylisting hold and a full mailbox are neither permanent nor reputation.
-	if d := cur.TempByClass[providerGreylist] - prev.TempByClass[providerGreylist]; d >= 1 {
-		lines := int(d)
-		if lines > 4 {
-			lines = 4 // the hold is background, not the incident
-		}
-		stride := e.mailLogStride()
-		for k := 0; k < lines; k++ {
-			domain := theGreylistDomain(e.sc.Cast.BlockedDomains)
-			seq := int(cur.Recipients[recipBlocked]) - k
-			if seq < 0 {
-				seq = 0
-			}
-			if seq%stride != 0 {
-				// The same stride the accept lines use: a 4xx may only name a
-				// message whose "queued as" line the student can actually find.
-				continue
-			}
-			addr, _ := e.recipient(seq)
-			// The id is the one the "queued as" line carried, so a 450 can be
-			// followed back to its submission exactly like a 550 can. Inventing a
-			// fresh id here would make the 4xx the one rejection a student cannot
-			// correlate.
-			submitted := e.world.SubmitStory(seq)
-			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, worldStep, e.rng, "grey",
-					int64(at/time.Minute), strconv.Itoa(k)),
-				Severity: "INFO",
-				Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=0, delays=0.4/0/0/0, dsn=4.2.0, status=deferred (host %s[%s] said: %s (in reply to RCPT TO command))",
-					e.queueID(submitted, seq), addr, domain, mxIP(e.rng, domain), domain,
-					mxIP(e.rng, domain), greylistCode),
-				Attrs: emit.Attrs("smtp.status", "deferred", "smtp.status_code", "450",
-					"dsn.class", "4.2.0", "remote.domain", domain,
-					"email.queue_id", e.queueID(submitted, seq),
-					"provider.class", ProviderClasses[providerGreylist],
-					"queue", "deferred", "host.name", e.sc.Cast.MailHost),
-			})
 		}
 	}
 
