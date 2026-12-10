@@ -146,6 +146,8 @@ DOCUMENTED_LOG_MARKERS = {
     "Onlineshop nicht erreichbar": "docs/answers §5",
     "MANIFEST_UNKNOWN": "docs/answers note",
     "Restore from backup": "docs/answers §7",
+    "Newsletter-Verteiler offengelegt": "docs/answers §8 (the disclosure report)",
+    "CAB: Datenschutzvorfall bestätigt": "docs/answers §8 (the CAB declares the incident)",
     "order-sync": "docs/answers §7",
     "Stundenbericht": "docs/answers §7",
     "still waiting for AccessExclusiveLock": "docs/answers §5 (the DELETE's lock, so the outage has a mechanism)",
@@ -156,7 +158,14 @@ DOCUMENTED_LOG_MARKERS = {
 # drops them when the capture declares the healthy value of the axis, so the
 # control variant can be put through the same checks - which is what makes the
 # cross-variant false-positive test possible.
+# The disclosure report and the CAB meeting only exist when the campaign really
+# leaked the recipients. Emitting them in a Bcc variant is KI-30's shape: a
+# control week that contains a confirmed data-protection incident.
 VARIANT_ABSENT_LOG_MARKERS = {
+    "recipient_disclosure=bcc_ok": [
+        "Newsletter-Verteiler offengelegt",
+        "CAB: Datenschutzvorfall bestätigt",
+    ],
     # A bounce variant honours the 550, so the message leaves the queue and the
     # spool never fills: no 452, no ENOSPC, no rejection at RCPT, and local
     # delivery never defers. The asymmetry *is* the variant.

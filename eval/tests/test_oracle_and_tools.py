@@ -503,3 +503,39 @@ def test_provider_classes_must_reconcile_with_the_aggregate(tmp_path):
     # Two classes exist and a 4xx is counted, so the only thing left to fail on is
     # the reconciliation itself.
     assert "sum to" in check.detail, check.detail
+
+
+def test_non_ascii_log_marker_is_searchable(tmp_path):
+    """German log statements have to be findable.
+
+    The marker query escaped non-ASCII with `json.dumps`'s default, so
+    "bestätigt" was searched as the literal `best\\u00e4tigt` and never matched.
+    Every German marker in the contract - most of them - was unsearchable, and the
+    failure looked like a missing log line rather than a broken query.
+    """
+    import sys
+    from pathlib import Path as P
+
+    from conftest import log, write_capture
+
+    sys.path.insert(0, str(P(__file__).resolve().parent.parent))
+    from lib.capture import build
+    from lib.warehouse import WarehouseView
+
+    logs = [log(1, "ticketing", "CAB: Datenschutzvorfall bestätigt, Änderung rückgängig machen",
+                severity="WARN")]
+    cap = write_capture(tmp_path / "capture", [], logs, [])
+    wh = build(cap, tmp_path / "w.db")
+    try:
+        view = WarehouseView(wh)
+        import json as _json
+        for marker in ("CAB: Datenschutzvorfall bestätigt", "Änderung rückgängig"):
+            ok = _json.dumps(marker, ensure_ascii=False)
+            esc = _json.dumps(marker)
+            found = view.logs.search('{service_name=~".+"} |=' + ok, 0, 2**63 - 1, limit=1)["matched"]
+            assert found == 1, marker
+            if esc != ok:
+                assert view.logs.search('{service_name=~".+"} |=' + esc, 0, 2**63 - 1,
+                                        limit=1)["matched"] == 0
+    finally:
+        wh.close()

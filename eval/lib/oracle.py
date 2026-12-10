@@ -395,7 +395,12 @@ class Oracle:
                     skipped.append(marker)
         missing = {}
         for marker, source in markers.items():
-            if self._log_count('{service_name=~".+"} |=' + json.dumps(marker)) == 0:
+            # ensure_ascii=False: the markers are German, and the default escapes
+            # "bestätigt" to "best\u00e4tigt", which no log line contains. That made
+            # every non-ASCII marker unsearchable - the failure looked like a missing
+            # log line rather than a broken query.
+            query = '{service_name=~".+"} |=' + json.dumps(marker, ensure_ascii=False)
+            if self._log_count(query) == 0:
                 missing[marker] = source
         c.expected = f"{len(markers)} queryable log statements (variant-specific markers included)"
         c.actual = "missing: " + (", ".join(missing) if missing else "none")

@@ -1383,7 +1383,13 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 			}
 		}
 	case "cab-detection":
-		if at == e.world.phaseStart("cab-detection") {
+		// The disclosure report and the CAB meeting are the *incident's* events, so
+		// they exist only when the campaign actually leaked the recipients. Emitting
+		// them unconditionally is the KI-30 bug: a control week whose brief says
+		// nothing broke then contains a confirmed data-protection incident, and an
+		// investigator is right to conclude the data contradicts itself.
+		if at == e.world.phaseStart("cab-detection") &&
+			e.res.Axes.RecipientDisclosure != scenario.DisclosureBCC {
 			add(model.ServiceMail01, "INFO",
 				"Mail von externer Adresse an <security@rudisauto.ch>: Newsletter-Verteiler offengelegt (gesendet Montagabend)",
 				emit.Attrs("mailbox", "security@rudisauto.ch", "mail.direction", "inbound"))
