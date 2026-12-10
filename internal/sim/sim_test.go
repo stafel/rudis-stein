@@ -393,7 +393,7 @@ func TestSpoolExhaustionStopsLocalMail(t *testing.T) {
 	}
 
 	// Deferred queue never drains in this variant.
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	if len(deferred) == 0 || deferred[len(deferred)-1].Value == 0 {
 		t.Fatal("deferred queue drained, but retry_on_550 should keep it non-empty")
 	}
@@ -531,7 +531,7 @@ func TestVariantBounceStorm(t *testing.T) {
 	if end := spool[len(spool)-1].Value; end > 2*1024*1024*1024 {
 		t.Fatalf("spool never recovered in bounce-storm: %.0f bytes at the end", end)
 	}
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	if len(deferred) == 0 {
 		t.Fatal("no deferred queue series")
 	}
@@ -602,7 +602,7 @@ func TestFeatureFlagVariantKeepsShopUp(t *testing.T) {
 		t.Fatalf("spam-block-loop should still produce 550 attempts, got %v", v)
 	}
 	// Local mail is still starved, because the spool still fills.
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	if len(deferred) == 0 || maxValue(deferred) == 0 {
 		t.Fatal("expected a deferred queue in spam-block-loop")
 	}

@@ -128,7 +128,7 @@ def sample_capture(tmp_path: Path) -> Path:
     metrics += metric("http.server.request.count", "shop-web", unit="{request}",
                       labels={"http.route": "/", "http.response.status_code": "500"},
                       points=[(0, 0), (15, 0), (30, 0)])
-    metrics += metric("postfix.qmgr.messages_deferred", "mail01", mtype="gauge",
+    metrics += metric("postfix.qmgr.messages", "mail01", mtype="gauge",
                       unit="{message}", labels={"queue": "deferred"},
                       points=[(0, 0), (15, 500), (30, 900)])
     metrics += metric("smtp.delivery.attempts_total", "mail01", unit="{attempt}",

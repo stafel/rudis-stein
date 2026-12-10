@@ -11,7 +11,7 @@ import (
 // MTA is untraced, so this list *is* its observability surface.
 var mtaFamilies = []string{
 	"postfix.qmgr.messages",
-	"postfix.qmgr.messages_deferred",
+	"postfix.qmgr.messages",
 	"postfix.qmgr.queue_bytes",
 	"postfix.qmgr.spool_used_bytes",
 	"smtp.delivery.attempts_total",
@@ -52,7 +52,7 @@ func TestMailServerEmitsItsMetricFamilies(t *testing.T) {
 	// The two delivery counters are conditional by design; the queue metrics are
 	// not, and a student watching a live run must see them from the first tick.
 	for _, always := range []string{
-		"postfix.qmgr.messages", "postfix.qmgr.messages_deferred",
+		"postfix.qmgr.messages", "postfix.qmgr.messages",
 		"postfix.qmgr.spool_used_bytes", "node_filesystem_avail_bytes",
 	} {
 		if seen[always] < 10 {

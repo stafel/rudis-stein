@@ -684,7 +684,7 @@ from the compression factor. That is the intended reading of the number.
 
 | Id | Defect | How it surfaced |
 |---|---|---|
-| **KI-39** | `postfix.qmgr.messages_deferred` read 0 through a week that deferred 148 messages: greylisting was a rate, never a stock | The investigator filed it; the judge overruled it citing `O-deferred-matches-result`, **which was skipping** because one of the two series was empty. The check was disabled by the exact shape of the defect it existed to catch |
+| **KI-39** | `postfix.qmgr.messages{queue="deferred"}` read 0 through a week that deferred 148 messages: greylisting was a rate, never a stock | The investigator filed it; the judge overruled it citing `O-deferred-matches-result`, **which was skipping** because one of the two series was empty. The check was disabled by the exact shape of the defect it existed to catch |
 | **KI-40** | `db.client.query.errors_total{error.type="syntax"}` appeared six story minutes into the outage already holding 2 160 errors - KI-23's shape, left in place for the row and error families | "runs at 132/min from the very first datapoint, before any incident" |
 | **KI-41** | `/` and `/var/log` frozen at exact powers of two for 180 samples on a host that wrote 45 000 log lines | "avail_bytes is bit-identical at every sample" |
 | **KI-42** | The error budget divided the *instantaneous* error ratio by the budget as if it had held for 30 days, so a healthy week lost 24 % while `slo.burn_rate` read 0.2 | Filed as an open finding on the control week, with the arithmetic |

@@ -248,15 +248,31 @@ class Oracle:
                                                60 * timeutil.NS)
         return series
 
-    def _queue_total(self) -> list:
-        """postfix.qmgr.messages without a `queue` label: the whole queue.
+    def _queue_parts(self) -> dict[str, list]:
+        """mailq's queues by name, as separate series."""
+        return {s.labels.get("queue", ""): s for s in self._series_any("postfix.qmgr.messages")}
 
-        The family now also carries mailq's split, and indexing an arbitrary one of
-        the resulting series would test the active queue and call it "the queue" -
-        which is the very mistake KI-19 was about.
+    def _queue_total(self) -> list:
+        """The whole queue, summed from its parts.
+
+        There is no unlabelled total: a total next to its own parts double-counts on
+        `sum()`, which is the overlap KI-03 removed from the newsletter outcomes. So
+        the headline is derived here, exactly as a student would derive it.
         """
-        return [s for s in self._series_any("postfix.qmgr.messages")
-                if not s.labels.get("queue")]
+        parts = [s for s in self._series_any("postfix.qmgr.messages") if s.labels.get("queue")]
+        if not parts:
+            return []
+        by_time: dict[int, float] = {}
+        for s in parts:
+            for t, v in s.points:
+                by_time[t] = by_time.get(t, 0.0) + v
+        from .querylang import ResultSeries
+        out = ResultSeries(metric="postfix.qmgr.messages{__name__=~\".+\"}", labels={})
+        out.points = sorted(by_time.items())
+        return [out]
+
+    def _queue_deferred(self) -> list:
+        return self._series_any("postfix.qmgr.messages", {"queue": "deferred"})
 
     def _spans(self, **kwargs) -> dict:
         return self.view.spans.search(start_ns=self.wh.start_ns, end_ns=self.wh.end_ns,
@@ -660,7 +676,10 @@ class Oracle:
         """The deferred queue is the first signal, before the first 550"""
         c.category, c.severity = "missing_data", "medium"
         first_550 = self._first_log('{service_name="mail01"} |= "550 5.7.1"')
-        series = self._series_any("postfix.qmgr.messages_deferred")
+        # The *deferred* queue, by name: the headline is the sum of the split, and
+        # the active queue legitimately holds the campaign backlog before anything
+        # is refused. What has to grow first is the deferred one.
+        series = self._queue_deferred()
         if not first_550 or not series:
             c.status = "skip"
             c.detail = "missing the 550 line or the deferred gauge"
@@ -675,7 +694,7 @@ class Oracle:
         clipped = all(p[0] > t for p in before)
         c.expected = "deferred > 0 before the first rejection is logged"
         c.actual = f"max before first 550: {max((v for _, v in before), default=0):.0f}"
-        c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
+        c.evidence = [{"query": "postfix.qmgr.messages"},
                       {"query": '{service_name="mail01"} |= "550 5.7.1"'}]
         c.status = "pass" if before and max(v for _, v in before) > 0 else "warn"
         if clipped and c.status == "pass":
@@ -876,7 +895,7 @@ class Oracle:
         """The queue metric called "messages" counts the whole queue"""
         c.category, c.severity = "misleading", "high"
         total = self._queue_total()
-        deferred = self._series_any("postfix.qmgr.messages_deferred")
+        deferred = self._queue_deferred()
         if not total or not deferred:
             c.status = "skip"
             c.detail = "queue series missing"
@@ -887,7 +906,7 @@ class Oracle:
                       "contains, so an on-call reading it cannot conclude the queue is empty")
         c.actual = f"peak messages {peak_total:.0f}, peak deferred {peak_deferred:.0f}"
         c.evidence = [{"query": "postfix.qmgr.messages"},
-                      {"query": "postfix.qmgr.messages_deferred"}]
+                      {"query": "postfix.qmgr.messages"}]
         c.status = "pass" if peak_total >= peak_deferred else "fail"
         c.detail = "" if peak_total >= peak_deferred else (
             "the metric named 'messages' reports only the in-flight queue, so it reads 0 while "
@@ -1155,7 +1174,7 @@ class Oracle:
     def check_deferred_matches_result(self, c: Check) -> None:
         """The deferred gauge and the deferred outcome describe the same messages"""
         c.category, c.severity = "contradiction", "high"
-        gauge = self._series_end("postfix.qmgr.messages_deferred") or 0
+        gauge = self._series_end("postfix.qmgr.messages") or 0
         # The gauge counts *messages in the deferred queue*, which is a queue of
         # messages waiting for another attempt - it is a stock, and it is small
         # next to the cumulative count of deferrals that have happened. What has to
@@ -1167,14 +1186,14 @@ class Oracle:
         transient = self._series_any("smtp.delivery.result_total",
                                      {"outcome": "deferred", "queue": "incoming"})
         transient_end = transient[0].points[-1][1] if transient and transient[0].points else 0
-        gauge_series = self._series_any("postfix.qmgr.messages_deferred")
+        gauge_series = self._queue_deferred()
         gauge_points = [v for _, v in gauge_series[0].points] if gauge_series else []
         c.expected = ("a deferred queue that holds what is waiting for another attempt: non-zero "
                       "while transient deferrals are in flight, and tracking the 550-stuck "
                       "population when there is one")
         c.actual = (f"gauge last {gauge:.0f} peak {max(gauge_points, default=0):.0f}, "
                     f"stuck counter {stuck:.0f}, transient deferrals {transient_end:.0f}")
-        c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
+        c.evidence = [{"query": "postfix.qmgr.messages"},
                       {"query": 'smtp.delivery.result_total{outcome="deferred",queue=~"deferred|incoming"}'}]
         if not gauge_points:
             c.status = "skip"

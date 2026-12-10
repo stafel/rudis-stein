@@ -25,13 +25,13 @@ arrive **cumulative**, so `rate(..._bucket[5m])` is the right way to read them.
 **Expectation.** The first `550` rejection is in the `spam-loop` phase, minutes
 after the campaign starts — on Saturday, **not** on Monday when the tickets
 appear. The very first signal is neither: it is the queue metric
-(`postfix.qmgr.messages_deferred`) rising during `campaign`.
+(`postfix.qmgr.messages{queue="deferred"}`) rising during `campaign`.
 
 Queries:
 
 ```promql
 sum by (code) (rate(smtp_delivery_attempts_total[5m]))
-sum(postfix_qmgr_messages_deferred)
+sum(postfix_qmgr_messages{queue="deferred"})
 ```
 
 **Note on empty results.** The MTA emits eleven metric families, but the two
@@ -82,7 +82,7 @@ inbound or local — can be written. Local delivery is refused with
 ```promql
 postfix_qmgr_spool_used_bytes / 21474836480          # 1.0 = full
 node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool/postfix"} # approaches 0
-postfix_qmgr_messages_deferred{queue="deferred"}
+postfix_qmgr_messages{queue="deferred"}{queue="deferred"}
 ```
 
 ```logql
@@ -177,12 +177,12 @@ counter never dropped, because the messages never left.
 ```
 
 The false hope is the tell: the spool gauge drops (the queue is rewritten,
-which frees space) while `postfix_qmgr_messages_deferred` does not move at all.
+which frees space) while `postfix_qmgr_messages{queue="deferred"}` does not move at all.
 Two signals, one action, opposite conclusions — and only the deferred gauge is
 right.
 
 ```promql
-postfix_qmgr_messages_deferred           # unchanged across the restart
+postfix_qmgr_messages{queue="deferred"}           # unchanged across the restart
 postfix_process_uptime_seconds{postfix_process="master"}   # falls to 0, then climbs
 ```
 
@@ -381,7 +381,7 @@ Good answers cluster around:
    ```
    A count says how much is stuck; the age says for how long, and only the age
    would have paged on Saturday night rather than Monday morning. Pair it with
-   `postfix_qmgr_messages_deferred > 1000` if you want the size too.
+   `postfix_qmgr_messages{queue="deferred"} > 1000` if you want the size too.
 3. **Spool fullness** — predicts the local-mail outage before it happens.
    ```promql
    postfix_qmgr_spool_used_bytes / 21474836480 > 0.9   # 20 GiB spool, see cast
@@ -400,7 +400,7 @@ Good answers cluster around:
 
 Ask for the measured noise level: the healthy 5xx baseline is ~0.02 % of requests
 (it is deliberately an order of magnitude inside the 99.9 % objective), so 5 % is a
-safe threshold; `postfix_qmgr_messages_deferred` is 0 for days, so >1000 has
+safe threshold; `postfix_qmgr_messages{queue="deferred"}` is 0 for days, so >1000 has
 essentially no false positives.
 
 ---
@@ -735,7 +735,7 @@ oldest deferred message; Postfix also logs the same number per message as
 `delay=`. A count cannot distinguish "1 000 messages for a second" from "1 000
 messages for two days", and only the age makes the weekend visible:
 `postfix_qmgr_queue_age_seconds > 86400` is Saturday's outage, still there on
-Monday. Compare it with `postfix_qmgr_messages_deferred`, which has been above
+Monday. Compare it with `postfix_qmgr_messages{queue="deferred"}`, which has been above
 6 000 since Saturday and never drains.
 
 **C. Fastest distinguishing metric.** `smtp_delivery_attempts_total{code="550"}`
@@ -778,6 +778,6 @@ kind of finding a naive analysis files against a real exporter.
   with `resource` manipulation) — not a simulator bug.
 - The trap that catches most groups: reading `postfix_qmgr_messages` (the whole
   queue) without asking *which* queue or *how old* its messages are. The next
-  question is `postfix_qmgr_messages_deferred` and
+  question is `postfix_qmgr_messages{queue="deferred"}` and
   `postfix_qmgr_queue_age_seconds`; the counts describe the backlog, the age
   describes how long it has been there.

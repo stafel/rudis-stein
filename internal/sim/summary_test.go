@@ -23,7 +23,7 @@ func summary(t *testing.T, variant string) string {
 
 	// spool and queue
 	spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	active := findSeries(rec, "postfix.qmgr.messages", nil)
 	if len(spool) > 0 {
 		peak := 0.0

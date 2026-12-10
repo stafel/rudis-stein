@@ -170,7 +170,8 @@ func TestRestartGivesVisibleRelief(t *testing.T) {
 	// ... and the queue did not shrink: nothing was actually fixed.
 	var deferred emit.Metric
 	for _, m := range rec.metrics {
-		if m.Name == "postfix.qmgr.messages_deferred" && m.Time.Equal(restart.Time) {
+		if m.Name == "postfix.qmgr.messages" && m.Attrs["queue"] == "deferred" &&
+			m.Time.Equal(restart.Time) {
 			deferred = m
 		}
 	}

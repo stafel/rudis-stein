@@ -1098,17 +1098,27 @@ func (w *World) integrate() {
 		// names partition the total, so a student can add them up and get the
 		// headline back - which is what tells them the split is real and not three
 		// independent numbers.
-		s.QueueByQueue[queueActive] = s.QueueActive
+		// `mailq`'s own names, and they partition the queue:
+		//   active   - everything the qmgr is working, including the messages
+		//              waiting for one of the four delivery slots. A backlog that
+		//              has not failed yet lives here, which is what makes a healthy
+		//              campaign visible as a number instead of as silence.
+		//   deferred - messages that failed at least once and wait for a retry.
+		//   incoming - arrived, not yet routed.
 		s.QueueByQueue[queueDeferred] = s.QueueDeferred
-		// Incoming is mail that arrived and has not been routed: at most the
-		// in-flight handover, which is why it never carries the incident.
+		active := int(math.Ceil(queued - blockedQueued))
+		if active < 0 {
+			active = 0
+		}
+		s.QueueByQueue[queueActive] = active
 		incoming := 0
 		if campaignLeft > 0 && !spoolFull {
 			incoming = 1
 		}
 		s.QueueByQueue[queueIncoming] = incoming
-		s.QueueTotal = max(s.QueueTotal,
-			s.QueueByQueue[queueActive]+s.QueueByQueue[queueDeferred]+incoming)
+		// The headline is the sum of its parts, not a fourth number: a total next
+		// to the split is what makes `sum()` double-count.
+		s.QueueTotal = s.QueueByQueue[queueActive] + s.QueueByQueue[queueDeferred] + incoming
 		// Two acceptance streams, on different ports, from different senders. The
 		// shop's relay submits; the outside world delivers to the MX. A settings
 		// change aimed at the campaign hits the first one, and the shop's order

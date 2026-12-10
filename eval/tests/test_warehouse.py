@@ -30,7 +30,7 @@ def test_metric_inventory_and_labels(warehouse_view: WarehouseView):
 
 def test_raw_selector_returns_points_in_order(warehouse_view: WarehouseView):
     series, stats = warehouse_view.metrics.evaluate(
-        "postfix.qmgr.messages_deferred", warehouse_view.wh.start_ns,
+        'postfix.qmgr.messages{queue="deferred"}', warehouse_view.wh.start_ns,
         warehouse_view.wh.end_ns, 60 * timeutil.NS)
     assert stats["mode"] == "raw"
     assert len(series) == 1
@@ -107,6 +107,6 @@ def test_missing_metric_is_a_clear_error(warehouse_view: WarehouseView):
     from lib.querylang import QueryError
 
     with pytest.raises(QueryError) as exc:
-        warehouse_view.metrics.evaluate("sum by () (postfix.qmgr.messages_deferred)", warehouse_view.wh.start_ns,
+        warehouse_view.metrics.evaluate("sum by () (postfix.qmgr.messages)", warehouse_view.wh.start_ns,
                                         warehouse_view.wh.end_ns, timeutil.NS)
     assert "by ()" in str(exc.value)

@@ -323,13 +323,8 @@ func Families() []Family {
 			// in-flight count alone reads as "the queue is empty" while thousands
 			// of messages sit deferred, which is the worst possible headline.
 			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{message}", Cardinality: 4,
-			Doc: "queue depth; the unlabelled total plus mailq's active/deferred/incoming split",
-		},
-		{
-			Name: "postfix.qmgr.messages_deferred", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{message}", Cardinality: 1,
-			Doc: "deferred queue, grows and never drains with retry_on_550",
+			Unit: "{message}", Cardinality: 3,
+			Doc: "queue depth by name (active/deferred/incoming); sum them for the total",
 		},
 		{
 			Name: "postfix.qmgr.queue_bytes", Service: ServiceMail01, Instrument: Gauge,

@@ -72,7 +72,7 @@ func TestEveryRedHerringIsResolvable(t *testing.T) {
 	})
 
 	// The real signal: the queue never drains, however the host metrics move.
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	if len(deferred) == 0 || deferred[len(deferred)-1].Value == 0 {
 		t.Fatal("the queue drained, so there is nothing to resolve against")
 	}

@@ -268,7 +268,7 @@ def test_deferred_gauge_flat_zero_with_transient_deferrals_fails(tmp_path):
 
     metrics = []
     # A control week: nothing is stuck, but 148 messages were greylisted.
-    metrics += metric("postfix.qmgr.messages_deferred", "mail01", mtype="gauge",
+    metrics += metric("postfix.qmgr.messages", "mail01", mtype="gauge",
                       unit="{message}", labels={"queue": "deferred"},
                       points=[(0, 0), (15, 0), (30, 0)])
     metrics += metric("smtp.delivery.result_total", "mail01", unit="{message}",
@@ -444,11 +444,10 @@ def test_unsplit_queue_fails_the_partition_check(tmp_path):
     """'The queue is 6 600' without a queue name cannot say whether it moves."""
     from conftest import metric
 
+    # One unlabelled total and nothing else: exactly the shape that cannot say
+    # whether the queue is stuck or moving.
     metrics = metric("postfix.qmgr.messages", "mail01", mtype="gauge", unit="{message}",
                      points=[(0, 0), (15, 3000), (30, 6600)])
-    metrics += metric("postfix.qmgr.messages_deferred", "mail01", mtype="gauge",
-                      unit="{message}", labels={"queue": "deferred"},
-                      points=[(0, 0), (15, 3000), (30, 6600)])
     checks = _checks(tmp_path, metrics)
     check = checks["O-queue-split-partitions"]
     assert check.status == "fail"

@@ -17,7 +17,7 @@ func TestQueueHeadlineIsNotZero(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
 	total := totalQueueSeries(rec)
-	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
+	deferred := queueSeries(rec, "deferred")
 	if len(total) == 0 || len(deferred) == 0 {
 		t.Fatal("the queue series are missing")
 	}
@@ -265,7 +265,7 @@ func TestFilesystemFamilyClosesArithmetically(t *testing.T) {
 func TestDeferredCounterMatchesTheGauge(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
-	gauge, _ := lastValue(rec, "postfix.qmgr.messages_deferred", nil)
+	gauge, _ := lastValue(rec, "postfix.qmgr.messages", map[string]string{"queue": "deferred"})
 	stuck, ok := lastValue(rec, "smtp.delivery.result_total",
 		map[string]string{"outcome": "deferred", "queue": "deferred"})
 	if !ok {
@@ -441,17 +441,39 @@ func TestExporterDescriptorsAreItsOwn(t *testing.T) {
 	}
 }
 
-// totalQueueSeries is postfix.qmgr.messages without a `queue` label: the whole
-// queue, which is what the arithmetic tests want. The labelled siblings are
-// mailq's own split and must not be summed into it.
+// queueSeries is one of mailq's queues. There is no unlabelled total any more:
+// a total next to its own parts double-counts on sum(), which is the overlap
+// KI-03 removed from the newsletter outcomes.
+func queueSeries(rec *recorder, name string) []emit.Metric {
+	return findSeries(rec, "postfix.qmgr.messages", map[string]string{"queue": name})
+}
+
+// totalQueueSeries sums mailq's queues back into the headline the answer key
+// quotes - the number `postqueue -p` prints first.
 func totalQueueSeries(rec *recorder) []emit.Metric {
 	var out []emit.Metric
 	for _, m := range rec.metrics {
-		if m.Name == "postfix.qmgr.messages" && m.Attrs["queue"] == "" {
-			out = append(out, m)
+		if m.Name != "postfix.qmgr.messages" {
+			continue
 		}
+		if i := indexOfTime(out, m.Time); i >= 0 {
+			out[i].Value += m.Value
+			continue
+		}
+		m.Attrs = map[string]string{}
+		out = append(out, m)
 	}
 	return out
+}
+
+// indexOfTime finds the metric at ts, or -1.
+func indexOfTime(ms []emit.Metric, ts time.Time) int {
+	for i, m := range ms {
+		if m.Time.Equal(ts) {
+			return i
+		}
+	}
+	return -1
 }
 
 // lastValueAt reports the last value of a gauge at or before ts.

@@ -1969,14 +1969,18 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	out = append(out,
 		// The headline queue depth: everything in the queue, not only what is in
 		// flight. A student who queries this one gets the queue, not a zero.
-		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueTotal),
-			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 		// `mailq`'s own split, and the one that makes the mistake visible: the
 		// deferred queue is what is stuck, the active queue is what is moving, and
 		// the two together are the newsletter's backlog. A single total cannot say
 		// which, and it cannot show that the campaign's deferred messages are what
 		// starve the shop's submissions.
+		//
+		// There is deliberately *no* unlabelled total in this family. A total next
+		// to its own parts is the overlap KI-03 removed from the newsletter
+		// outcomes: `sum(postfix_qmgr_messages)` then reports a number no queue ever
+		// held, and the sum doubles during exactly the incident it is watched for.
+		// `sum by ()` over the labels *is* the total, and `messages_deferred` is gone
+		// for the same reason - it was `queue="deferred"` under another name.
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueByQueue[queueActive]),
 			Attrs: map[string]string{"queue": Queues[queueActive], "host.name": e.sc.Cast.MailHost}},
@@ -1986,9 +1990,6 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueByQueue[queueIncoming]),
 			Attrs: map[string]string{"queue": Queues[queueIncoming], "host.name": e.sc.Cast.MailHost}},
-		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages_deferred", Unit: "{message}",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueDeferred),
-			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.queue_bytes", Unit: "By",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueBytes),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
