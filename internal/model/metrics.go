@@ -271,9 +271,15 @@ func Families() []Family {
 			Doc: "recipients the running campaign has not handed to the MTA yet",
 		},
 		{
-			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,
-			Unit: "s", Buckets: smtpBuckets(), Cardinality: 2,
-			Doc: "one SMTP transaction per recipient",
+			// Named for what it measures. It observes one SMTP submission per
+			// recipient, so its p50 is a transaction over a 3.1 MB message - a few
+			// seconds - and calling it `campaign.duration` invited a reader to
+			// compare it with the campaign's own span and conclude the data was
+			// broken. The whole-batch duration is `newsletter.job.duration`, and the
+			// campaign's wall time is the span.
+			Name: "newsletter.message.submit.duration", Service: ServiceNewsletter,
+			Instrument: Histogram, Unit: "s", Buckets: smtpBuckets(), Cardinality: 2,
+			Doc: "one SMTP submission per recipient; the batch duration is newsletter.job.duration",
 		},
 		{
 			// How long the batch job took, and whether it finished. During the

@@ -283,3 +283,40 @@ def test_deferred_gauge_flat_zero_with_transient_deferrals_fails(tmp_path):
         assert "never left zero" in check.detail
     finally:
         wh.close()
+
+
+def test_enumerated_counter_must_be_present_from_the_first_scrape(tmp_path):
+    """The DB error classes are a fixed enumeration, so they start at zero.
+
+    This is the incident capture's defect (KI-40): `syntax` was emitted only once
+    it had fired, so it appeared six story minutes into the outage already holding
+    2 160 errors - a total no preceding scrape had accounted for, and a first
+    point that `increase()` silently treats as a baseline.
+    """
+    import sys
+    from pathlib import Path as P
+
+    from conftest import metric, write_capture
+
+    sys.path.insert(0, str(P(__file__).resolve().parent.parent))
+    from lib import oracle
+    from lib.capture import build
+    from lib.warehouse import WarehouseView
+
+    # Two healthy scrapes, then the class appears already holding 2 160.
+    metrics = []
+    metrics += metric("db.client.query.errors_total", "postgres", unit="{error}",
+                      labels={"error.type": "timeout", "db.system": "postgresql"},
+                      points=[(0, 0), (15, 1), (30, 2)])
+    metrics += metric("db.client.query.errors_total", "postgres", unit="{error}",
+                      labels={"error.type": "syntax", "db.system": "postgresql"},
+                      points=[(30, 2160)])
+    cap = write_capture(tmp_path / "capture", metrics, [], [])
+    wh = build(cap, tmp_path / "warehouse.db")
+    try:
+        checks = {c.id: c for c in oracle.run(WarehouseView(wh))}
+        check = checks["O-counter-appears-with-history"]
+        assert check.status == "fail", (check.status, check.detail)
+        assert "syntax" in check.actual
+    finally:
+        wh.close()

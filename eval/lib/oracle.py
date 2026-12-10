@@ -95,6 +95,7 @@ DEFECTS = {
     "restart_is_observable": "The restart leaves no trace outside the log",
     "cpu_modes": "The CPU modes do not say whether the host computes or waits on the disk",
     "spool_follows_mail": "The spool does not move while mail flows through it",
+    "counter_appears_with_history": "A cumulative counter appears mid-capture already holding a total",
     "queue_drains_when_healthy": "A healthy week never shows a backlog, so 'stuck' is unmeasurable",
     "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
@@ -1111,6 +1112,47 @@ class Oracle:
                             "nothing")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
+
+    def check_counter_appears_with_history(self, c: Check) -> None:
+        """An enumerated counter reports every value from the first scrape"""
+        c.category, c.severity = "wrong_data", "high"
+        c.expected = ("the DB row and error families - a fixed enumeration of operations and error "
+                      "classes - report every value from the first scrape, with 0 if nothing has "
+                      "happened yet, so increase() never starts from an unexplained total")
+        c.evidence = [{"query": "db.client.query.errors_total"},
+                      {"query": "db.client.rows_affected_total"}]
+        first_tick = self.wh.conn.execute("SELECT MIN(t_ns) FROM metric_points").fetchone()[0]
+        rows = self.wh.conn.execute(
+            "SELECT p.name, p.labels, MIN(p.t_ns), (SELECT value FROM metric_points p2"
+            " WHERE p2.name=p.name AND p2.labels=p.labels ORDER BY t_ns LIMIT 1)"
+            " FROM metric_points p WHERE p.mtype='sum'"
+            " AND p.name IN ('db.client.query.errors_total','db.client.rows_affected_total')"
+            " GROUP BY p.name, p.labels").fetchall()
+        if not rows:
+            c.status = "skip"
+            c.detail = "the DB row and error families are missing"
+            return
+        late = []
+        for name, labels, first_ns, first_value in rows:
+            if first_ns == first_tick:
+                continue
+            late.append(f"{name}{{{labels}}} starts at {first_value or 0:.0f}, "
+                        f"{self.story.story_ns(first_ns) / 60e9:.0f} story minutes in")
+        # Deliberately no generic "begins late" rule: a request counter whose 500
+        # series first appears with 66 responses in one outage tick is correct, and
+        # a heuristic that flagged it would be a false positive on the very data it
+        # is meant to protect. The enumerations above are the part that can be
+        # asserted without guessing.
+        problems = []
+        if late:
+            problems.append("enumerated families that appear only once something happened: "
+                            + "; ".join(late[:3]))
+        c.actual = ("; ".join(problems) if problems else
+                    f"{len(rows)} enumerated series, all present from the first scrape")
+        c.status = "fail" if problems else "pass"
+        c.detail = ("a cumulative series with no history before its first point has a first value "
+                    "nobody measured, and every increase() derived from it is wrong"
+                    if problems else "")
 
     def check_no_duplicate_samples(self, c: Check) -> None:
         """No two samples share a series and a timestamp"""

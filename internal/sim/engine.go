@@ -1588,7 +1588,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	}
 	for _, outcome := range sortedKeys(ev.campaignDur) {
 		out = append(out, emit.Metric{
-			Service: model.ServiceNewsletter, Name: "newsletter.campaign.duration",
+			Service: model.ServiceNewsletter, Name: "newsletter.message.submit.duration",
 			Unit: "s", Instrument: model.Histogram, Time: ts, Start: ts.Add(-e.in.Interval),
 			Attrs:     map[string]string{"outcome": outcome, "newsletter.id": e.sc.Cast.NewsletterID},
 			Histogram: ev.campaignDur[outcome],
@@ -1622,23 +1622,31 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// Rows and errors: what the database did, not only how long it took. The row
 	// count is the one signal that separates a destructive statement from an
 	// ordinary one, and the error classes say why a query failed.
+	//
+	// Every class and every operation is reported from the first scrape, with 0
+	// if nothing has happened yet. Skipping the zeros until a class first fires is
+	// the KI-23 bug in a cheaper disguise: `syntax` then appears six story minutes
+	// into the outage already holding 2 160 accumulated errors, so its first point
+	// carries a total that the preceding 103 scrapes never accounted for and
+	// `increase()` over the series starts from a number nobody measured. A
+	// cumulative counter reports what it has counted since it started, and these
+	// are a fixed enumeration - unlike a reply code, which only exists once a
+	// message has produced it.
 	for i, op := range DBOpNames {
-		if v := cur.DBRowsAffected[i]; v > 0 {
-			out = append(out, emit.Metric{
-				Service: model.ServicePostgres, Name: "db.client.rows_affected_total",
-				Unit: "{row}", Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"db.operation.name": op, "db.system": "postgresql"},
-			})
-		}
+		out = append(out, emit.Metric{
+			Service: model.ServicePostgres, Name: "db.client.rows_affected_total",
+			Unit: "{row}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: cur.DBRowsAffected[i],
+			Attrs: map[string]string{"db.operation.name": op, "db.system": "postgresql"},
+		})
 	}
 	for i, class := range DBErrorTypes {
-		if v := cur.DBQueryErrors[i]; v > 0 {
-			out = append(out, emit.Metric{
-				Service: model.ServicePostgres, Name: "db.client.query.errors_total",
-				Unit: "{error}", Instrument: model.Counter, Time: ts, Start: e.runStart, Value: v,
-				Attrs: map[string]string{"error.type": class, "db.system": "postgresql"},
-			})
-		}
+		out = append(out, emit.Metric{
+			Service: model.ServicePostgres, Name: "db.client.query.errors_total",
+			Unit: "{error}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: cur.DBQueryErrors[i],
+			Attrs: map[string]string{"error.type": class, "db.system": "postgresql"},
+		})
 	}
 
 	// Opt-in traps are named as literals here for the same reason as the rest of

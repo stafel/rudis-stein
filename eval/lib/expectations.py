@@ -49,7 +49,7 @@ DOCUMENTED_METRICS = {
     "slo.error_budget.remaining": "SCENARIO §4 (outage-noticed: the burn-rate alarm fires)",
     "slo.burn_rate": "SCENARIO §4 (burn rate alarm fires); the rate itself",
     "http.server.active_requests": "DESIGN §7 (saturation; latency alone cannot separate queueing from waiting)",
-    "newsletter.campaign.duration": "DESIGN §7",
+    "newsletter.message.submit.duration": "DESIGN §7 (per-recipient submission latency)",
     "messaging.client.messages.sent": "DESIGN §7",
     "ticketing.tickets.created_total": "DESIGN §7 (the human-detection signal)",
     "messaging.client.send.duration": "DESIGN §7",
