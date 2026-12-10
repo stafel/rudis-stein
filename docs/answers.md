@@ -594,6 +594,12 @@ availability one, which is the ordering the exercise is about.)
    ```promql
    slo_burn_rate > 14.4
    ```
+   `slo_burn_rate` is the instantaneous rate (1 = on plan for the 30-day target);
+   `slo_error_budget_remaining` is the integral of it over the window the capture
+   covers. The two must agree: a healthy week burns at ~0.2 and loses ~3 % of the
+   budget, not a quarter of it. If a group reports that the budget "fell 24 % in an
+   evening while burn rate said 0.2", they have caught a real modelling error —
+   one this dataset had until the fifth evaluation pass.
 4. **The preventive one** — the only alert that fires on the *action* rather than
    the damage:
    ```promql

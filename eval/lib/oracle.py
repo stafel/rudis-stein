@@ -96,6 +96,7 @@ DEFECTS = {
     "cpu_modes": "The CPU modes do not say whether the host computes or waits on the disk",
     "spool_follows_mail": "The spool does not move while mail flows through it",
     "counter_appears_with_history": "A cumulative counter appears mid-capture already holding a total",
+    "slo_budget_matches_burn": "The error budget and the burn rate contradict each other",
     "queue_drains_when_healthy": "A healthy week never shows a backlog, so 'stuck' is unmeasurable",
     "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
@@ -1094,6 +1095,42 @@ class Oracle:
                       {"query": "sum(rate(smtp.delivery.result_total[5m]))"}]
         c.status = "pass" if ratio >= 2 else "warn"
         c.detail = "" if ratio >= 2 else "the retry ladder is not visible in the counters"
+
+    def check_slo_budget_matches_burn(self, c: Check) -> None:
+        """The budget is spent at the burn rate the other gauge reports"""
+        c.category, c.severity = "contradiction", "high"
+        budget = self._series_any("slo.error_budget.remaining")
+        burn = self._series_any("slo.burn_rate")
+        c.expected = ("remaining == 1 - burn_rate x covered/window: the two gauges describe one "
+                      "error stream, so a week that burns at 0.2 cannot lose a quarter of a "
+                      "30-day budget")
+        c.evidence = [{"query": "slo.error_budget.remaining"}, {"query": "slo.burn_rate"}]
+        if not budget or not burn or not budget[0].points:
+            c.status = "skip"
+            c.detail = "one of the two SLO series is missing"
+            return
+        # The window the capture covers, in story time, against the declared 30d.
+        covered = min(self.story.story_ns(self.wh.end_ns) / 1e9 / 86400.0, 30.0)
+        spent = 1.0 - budget[0].points[-1][1]
+        rate = burn[0].points[-1][1] if burn[0].points else 0.0
+        # The budget cannot go below zero, so an exhausted budget and a burn rate
+        # of 348 agree: both say "spent". Clamping before the comparison keeps the
+        # check about contradiction rather than about the floor.
+        implied = min(rate * covered / 30.0, 1.0)
+        c.actual = (f"budget spent {spent:.1%} over {covered:.1f} story days while burn_rate "
+                    f"reads {rate:.2f}, which implies {implied:.1%}")
+        # Tolerance is generous because both gauges are shares of a noisy counter:
+        # the point is a contradiction of orders of magnitude, not a decimal.
+        if implied > 0 and (spent > implied * 4 + 0.05 or spent < implied / 4 - 0.05):
+            c.status = "fail"
+            c.detail = ("the budget and the burn rate disagree by more than an order of magnitude, "
+                        "so an alert on either one fires when the other says everything is fine")
+            return
+        if spent > implied * 4 + 0.05:
+            c.status = "fail"
+            c.detail = "the budget is spent far faster than the burn rate can explain"
+            return
+        c.status = "pass"
 
     def check_deferred_matches_result(self, c: Check) -> None:
         """The deferred gauge and the deferred outcome describe the same messages"""

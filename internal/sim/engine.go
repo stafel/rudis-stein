@@ -938,7 +938,18 @@ func (e *engine) errorBudget(story time.Duration, ts time.Time) (emit.Metric, bo
 	}
 	budget := 1 - sloTarget
 	share := errors / total
-	remaining := 1 - share/budget
+	// The budget is spent *over time*, so the error share has to be weighted by
+	// how much of the 30-day window the capture actually covers. Dividing the
+	// current error ratio straight by the budget treats one instant's rate as if
+	// it had applied for a month: a healthy week then reported 24 % of the budget
+	// gone while the burn-rate gauge - which is that same ratio, unscaled and
+	// correctly so - read 0.2, and the two series contradicted each other in the
+	// one week where they should both say "fine".
+	covered := story
+	if covered > sloWindow {
+		covered = sloWindow
+	}
+	remaining := 1 - (share/budget)*(float64(covered)/float64(sloWindow))
 	if remaining < 0 {
 		remaining = 0
 	}
