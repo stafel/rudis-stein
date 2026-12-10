@@ -93,6 +93,7 @@ DEFECTS = {
     "fd_pressure_direction": "Descriptor pressure falls while the queue grows",
     "cpu_slope": "The CPU counter advances faster than the hardware can",
     "restart_is_observable": "The restart leaves no trace outside the log",
+    "cpu_modes": "The CPU modes do not say whether the host computes or waits on the disk",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
     "relay_retry_attempt": "The relay promises a retry it never attempts",
@@ -1224,6 +1225,49 @@ class Oracle:
                     f"{grown / max(story_total, 1):.2f} core-seconds per story second overall, "
                     f"worst local slope {worst[0]:.2f} in mode={worst[1] or 'n/a'}"
                     + (f"; lockstep modes: {', '.join(sorted(identical))}" if identical else ""))
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_cpu_modes(self, c: Check) -> None:
+        """The CPU modes say whether the host computes or waits for the disk"""
+        c.category, c.severity = "unrealistic", "medium"
+        series = self._series_any("node_cpu_seconds_total")
+        modes = {s.labels.get("mode", "") for s in series}
+        expected_modes = {"user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"}
+        missing = sorted(expected_modes - modes)
+        c.expected = ("every mode node_exporter reports, with iowait dominating the spool rewrite "
+                      "because the incident is I/O bound")
+        c.evidence = [{"query": "list_label_values(node_cpu_seconds_total, mode)"},
+                      {"query": "node_cpu_utilization_ratio"}]
+        if not series:
+            c.status = "skip"
+            c.detail = "no CPU series in the capture"
+            return
+        problems = []
+        if missing:
+            problems.append("missing modes: " + ", ".join(missing)
+                            + ("; without idle the counter cannot be turned into a utilisation"
+                               if "idle" in missing else "")
+                            + ("; without iowait 'busy' and 'waiting on the disk' are the same number"
+                               if "iowait" in missing else ""))
+        # At the busiest interval, iowait has to beat user: a spool rewrite is I/O
+        # bound, and a chart where user time leads sends a reader to the CPU.
+        by_mode: dict[str, dict[str, list[tuple[int, float]]]] = {}
+        for s in series:
+            by_mode.setdefault(s.labels.get("mode", ""), {})[s.labels.get("cpu", "")] = s.points
+        idle = by_mode.get("idle", {}).get("0") or next(iter(by_mode.get("idle", {}).values()), [])
+        iowait = by_mode.get("iowait", {}).get("0") or next(iter(by_mode.get("iowait", {}).values()), [])
+        user = by_mode.get("user", {}).get("0") or next(iter(by_mode.get("user", {}).values()), [])
+        detail = ""
+        if len(idle) > 2 and len(iowait) == len(idle) and len(user) == len(idle):
+            busiest = min(range(1, len(idle)), key=lambda i: idle[i][1] - idle[i - 1][1])
+            d_iowait = iowait[busiest][1] - iowait[busiest - 1][1]
+            d_user = user[busiest][1] - user[busiest - 1][1]
+            detail = f"busiest interval: iowait {d_iowait:.2f}s vs user {d_user:.2f}s"
+            if d_iowait > 0 and d_user > 0 and d_iowait < d_user:
+                problems.append(f"user time leads iowait at the busiest interval ({d_user:.2f}s vs "
+                                f"{d_iowait:.2f}s): a disk-bound rewrite reported as a CPU problem")
+        c.actual = f"{len(modes)} modes ({', '.join(sorted(modes))})" + (f"; {detail}" if detail else "")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
 

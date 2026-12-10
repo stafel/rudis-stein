@@ -82,17 +82,27 @@ const (
 // PostfixProcesses are the label values for postfix.process.*.
 var PostfixProcesses = [numPostfixProcs]string{"master", "qmgr", "local"}
 
-// CPU modes, in the order every tooling displays them.
+// CPU modes, in the order node_exporter and every dashboard built on it
+// displays them. A host that reports only `user` is the first tell that the
+// series was invented: `idle` is what makes `1 - rate(idle)` a utilisation, and
+// `iowait` is what separates "busy" from "waiting for the disk" - which is the
+// distinction this incident turns on.
 const (
 	cpuUser = iota
+	cpuNice
 	cpuSystem
-	cpuIOWait
 	cpuIdle
+	cpuIOWait
+	cpuIrq
+	cpuSoftirq
+	cpuSteal
 	numCPUModes
 )
 
 // CPUModes are the label values for node_cpu_seconds_total.
-var CPUModes = [numCPUModes]string{"user", "system", "iowait", "idle"}
+var CPUModes = [numCPUModes]string{
+	"user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal",
+}
 
 const (
 	replyOK       = 0 // 250, accepted
@@ -815,6 +825,7 @@ func (w *World) integrate() {
 		// than one second of CPU per second, which is the invariant that keeps
 		// rate() sane.
 		mean := s.CPULoad / numCPUs
+		shares := cpuShares(s.CPULoad)
 		busyTotal := 0.0
 		for c := 0; c < numCPUs; c++ {
 			load := mean * coreBias[c] * (1 + cpuJitter(int64(story/worldStep), c))
@@ -833,7 +844,7 @@ func (w *World) integrate() {
 					cpuByCore[c][m] += (1 - load) * dt
 					continue
 				}
-				cpuByCore[c][m] += load * dt * cpuShares[m]
+				cpuByCore[c][m] += load * dt * shares[m]
 			}
 		}
 		s.CPUSecondsByCore = cpuByCore
@@ -846,7 +857,7 @@ func (w *World) integrate() {
 			if m == cpuIdle {
 				continue
 			}
-			util[m] = busyTotal * cpuShares[m] / numCPUs
+			util[m] = busyTotal * shares[m] / numCPUs
 			busyBusy += util[m]
 		}
 		util[cpuIdle] = 1 - busyBusy
@@ -1051,30 +1062,44 @@ func (w *World) ticketRate(story time.Duration) float64 {
 }
 
 // cpuShares splits one core's busy time over the modes a node reports, in the
-// order of the mode constants. It sums to 1, because a core spends every second
-// of its life in exactly one mode - a split that does not add up silently
-// destroys CPU time, and the per-core totals then disagree about how long the
-// host has been up.
+// order of the mode constants. The busy shares sum to 1, because a core spends
+// every second of its life in exactly one mode - a split that does not add up
+// silently destroys CPU time, and the per-core totals then disagree about how
+// long the host has been up.
 //
 // iowait takes the largest share on purpose: the incident is a queue being
 // rewritten on disk, so the host waits on the device far more than it computes.
 // A spool-full MTA whose user time dominates would point a reader at the wrong
 // resource.
-var cpuShares = func() [numCPUModes]float64 {
+func cpuShares(load float64) [numCPUModes]float64 {
 	var shares [numCPUModes]float64
-	shares[cpuUser] = 0.34
-	shares[cpuSystem] = 0.20
-	shares[cpuIOWait] = 0.46
-	shares[cpuIdle] = 0
+	shares[cpuUser] = 0.22
+	shares[cpuNice] = 0.02
+	shares[cpuSystem] = 0.15
+	shares[cpuIOWait] = 0.48
+	shares[cpuIrq] = 0.03
+	shares[cpuSoftirq] = 0.04
+	// Steal is the hypervisor taking the core away, and it only happens when the
+	// host is competing for its own vCPUs. Below that there is nothing to steal,
+	// and a permanent few percent of steal would be a second, smaller red herring.
+	if load > float64(numCPUs)/2 {
+		shares[cpuSteal] = 0.06
+	}
 	var sum float64
 	for m := 0; m < numCPUModes; m++ {
+		if m == cpuIdle {
+			continue
+		}
 		sum += shares[m]
 	}
-	for m := range shares {
+	for m := 0; m < numCPUModes; m++ {
+		if m == cpuIdle {
+			continue
+		}
 		shares[m] /= sum
 	}
 	return shares
-}()
+}
 
 // coreBias keeps the cores from moving in lockstep. A queue manager and the
 // network path land on the first core far more often than on the last, so the

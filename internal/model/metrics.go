@@ -410,8 +410,8 @@ func Families() []Family {
 		},
 		{
 			Name: "node_cpu_seconds_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "s", Cardinality: 4,
-			Doc: "CPU saturation while the spool is rewritten",
+			Unit: "s", Cardinality: 32,
+			Doc: "CPU per core and mode; iowait dominates, because the spool rewrite is I/O",
 		},
 		{
 			// The counter's slope is measured in story seconds, so a compressed
@@ -419,7 +419,7 @@ func Families() []Family {
 			// scale-invariant reading of the same seconds: share of all cores per
 			// mode, summing to 1.
 			Name: "node_cpu_utilization_ratio", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "1", Cardinality: 4,
+			Unit: "1", Cardinality: 8,
 			Doc: "CPU by mode as a share of all cores, so a rate means the same at any compression",
 		},
 		{
