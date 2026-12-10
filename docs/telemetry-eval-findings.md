@@ -8,10 +8,11 @@ pass](#second-pass-black-box), [third
 pass](#third-pass-2026-12-08-every-known-issue-closed-and-the-first-usable-judge)
 and [fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up).
 
-KI-01…KI-26 are **fixed**; the oracle reports **54/54 on both variants**. KI-27
-(the compressed replay's artefacts), KI-28 (the 550 retry is the fault, not a
-defect) and KI-29 (healthy 500s at `ERROR`) are deliberate and stay in
-`known_issues.yaml` so a later round classifies them instead of re-filing them.
+KI-01…KI-26 and KI-30…KI-38 are **fixed**; the oracle reports **62/62 on both
+variants**, at `--window 45m` and at `--window 15m`. KI-27 (the compressed
+replay's artefacts), KI-28 (the 550 retry is the fault, not a defect) and KI-29
+(healthy 500s at `ERROR`) are deliberate and stay in `known_issues.yaml` so a
+later round classifies them instead of re-filing them.
 
 This file is the human-readable companion to `eval/oracle/known_issues.yaml`.
 The YAML is the machine-readable list the harness uses to avoid re-reporting a
@@ -35,8 +36,10 @@ make eval-oracle          # writes eval/reports/<id>/{report.md,findings.yaml,or
 | (third pass) medium | 3 | the disclosure is not alertable, the database log is silent, a gauge reads as a formula |
 | (fourth pass) high | 1 | the control week contained the incident's failed pipelines |
 | (fourth pass) medium | 1 | every relay Message-ID borrowed the campaign id |
+| (fifth pass) high | 4 | the CPU counter ran on eighty cores, a cluster layer that did not exist, and a control week whose spool and queue never moved |
+| (fifth pass) medium | 3 | descriptors attributed to the wrong process, an incomplete filesystem family, an incomplete CPU mode set |
 
-KI-01…KI-26 and KI-30/KI-31 are closed. KI-27, KI-28 and KI-29 are open on purpose:
+KI-01…KI-26 and KI-30/KI-38 are closed. KI-27, KI-28 and KI-29 are open on purpose:
 they are deliberate traits, recorded so the next round *classifies* them instead of
 rediscovering them (see [the fourth pass](#fourth-pass-2026-12-09-the-control-week-and-the-550-heads-up)).
 
@@ -584,6 +587,70 @@ These were not dataset defects, and they mattered as much as the defect list:
 - Compression artefacts are matched by **regex** now
   (`patterns:` in `known_issues.yaml`): the titles of that defect are mostly
   numbers, and the alias list never kept up.
+
+## Fifth pass (2026-12-10): the machine and cluster layer
+
+The first four rounds were driven by black-box runs: an investigator got stuck,
+so a signal was missing or contradictory. This round started from the other
+direction - reading the emitters against what a real `node_exporter`, a real
+process exporter and a real cluster report - and found seven defects that four
+rounds of oracle-green captures could not see, because every check compared a
+series with itself.
+
+Two of them are the ones a competent SRE spots in the first minute with the data
+in front of them: a CPU counter that implies **eighty cores on a four-core host**
+(42 800 at a collapsed gap), and a control week that pushed **12 755 messages
+through a spool whose gauge never changed from 18 432 bytes**.
+
+| Id | Defect | What it looked like | Guard |
+|---|---|---|---|
+| **KI-32** | CPU integrated in story seconds and broadcast to every core | `rate()` implies 80 cores; four identical curves | `O-cpu-slope` |
+| **KI-33** | The exporter's process collector reported Postfix's descriptors; no process age | 1 024 descriptors for a process it cannot see; the restart was one log line | `O-node-exporter-shape`, `O-restart-is-observable` |
+| **KI-34** | Filesystem family was `avail` only; the ENOSPC path named a different mountpoint | no fullness ratio, no inodes; `/var/spool/postfix` vs `/var/spool` | `O-spool-accounting`, `O-enospc-follows-spool` |
+| **KI-35** | Four CPU modes, user time leading an I/O-bound incident | no `nice`/`irq`/`softirq`/`steal`; "CPU saturated" instead of "waiting on the disk" | `O-cpu-modes` |
+| **KI-36** | Declared cardinality ignored the labels that multiply it | `plan` said 206 series for a scrape of 351 | `TestDeclaredCardinalityMatchesTheCapture` |
+| **KI-37** | `kubectl` in the deploy log, no cluster telemetry | no `k8s.*`, no pod, no container CPU; a rollout claiming three replicas that did not exist | `O-cluster-identity` |
+| **KI-38** | The control week's spool and queue never moved | 12 755 messages into a gauge pinned at 18 432 bytes | `O-spool-follows-mail`, `O-queue-drains-when-healthy` |
+
+### What the two captures look like now
+
+| | `leak-to-field` | `clean-run` |
+|---|---|---|
+| Oracle | **62/62 pass** | **62/62 pass** (20 skip: fault-shaped checks) |
+| Metric points | 66 545 | 66 090 |
+| CPU | 4 cores × 8 modes, iowait 144 s vs user 66 s at the busiest interval | same modes, iowait 52 s vs user 24 s |
+| Spool | 20 GiB pinned, `avail` 0, `free` 1.08 GiB of reserve | 6 GiB peak of 20, back to baseline |
+| Queue | 6 607 peak, never drains, age 4.3 days | 1 950 peak, drains to 0, age 0 |
+| Descriptors | qmgr 119 → 971 of 1024, 93 distinct values | qmgr stays low |
+| Restart | uptime resets once, at story minute 6587 | same |
+| Cluster | 10 pods on 2 nodes, 2 newsletter-worker pods | same |
+
+The `--window 15m` runs pass too, which is the specific thing KI-32 was about:
+the counter is now measured against the story clock, so the check does not depend
+on the compression.
+
+### What is still thin
+
+Nothing in the dataset contradicts itself any more, and the oracle is green on
+every variant it can describe. What is left is scope, not correctness:
+
+- **The `bounce-storm` and `spam-block-loop` presets are not gated by the
+  contract.** The oracle reports seven or eight failures on `bounce-storm`
+  (missing `status=deferred`, a queue that never grows, an invisible rejected
+  series), all of them pre-existing and all of them "this check describes the
+  retry variant". `APPLIES_WHEN` and `VARIANT_ABSENT_*` cover `clean-run`; the
+  other two presets need the same treatment before they can be compared.
+- **The cluster layer has one node per pod and one replica per deployment.** That
+  is honest for a shop this size, but it means a rolling update, a node drain and
+  a replica that is not ready cannot be shown. A `node_down` axis would be the
+  natural next exercise.
+- **The model-backed half of the harness was not run this round** (no API key in
+  this environment). The oracle and the Go contract tests are the whole verdict
+  here; the investigator and judge have not seen the new families yet. Expect the
+  telemetry critique to move, because two of its recurring findings (flat queue
+  gauges, impossible CPU slope) are now not just fixed but *checkable*, and one
+  previous `agent_error` (the control week's flat spool) was the dataset's fault
+  after all - KI-38 says so explicitly.
 
 ## What to do next
 

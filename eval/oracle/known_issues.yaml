@@ -637,3 +637,193 @@ issues:
       Done: the local part names the message kind (`shop.order-confirmation.<hex>@…`),
       so ids stay unique per message without borrowing another stream's namespace.
       O-message-id-namespace fails if a non-campaign message carries the campaign id.
+  # ---------------------------------------------------------------------------
+  # Fifth pass (2026-12-10): the machine and cluster layer. These were found by
+  # reading the emitters against what a real node_exporter, a real process
+  # exporter and a real cluster report - not by a black-box run, which is why they
+  # survived four rounds of oracle-green captures.
+  # ---------------------------------------------------------------------------
+
+  - id: KI-32
+    status: fixed
+    title: The CPU counter implied thousands of cores and moved all four cores in lockstep
+    category: wrong_data
+    severity: high
+    area: mail01
+    oracle_check: O-cpu-slope
+    aliases:
+      - node_cpu_seconds_total jumps by days of CPU seconds in one scrape
+      - All four cores report exactly the same value
+      - The implied core count of node_cpu_seconds_total exceeds the host
+    patterns:
+      - "(node_cpu|cpu_seconds).*(impossible|thousands of cores|core count)"
+      - "(all|every) cores? (report|shows?) the same"
+    note: >
+      Two defects behind one symptom. CPU was integrated in *story* seconds, so a
+      45-minute replay of four days implied ~80 cores per wall second and 42 800
+      cores at a collapsed gap - a real counter, measured against the wrong clock.
+      And every core was one aggregate value divided by the CPU count, so the four
+      series were the same curve. A first-pass investigator had already filed the
+      slope ("~3,054 cores") and the fix for monotonicity silently kept it.
+    fix_hint: >
+      Done: per-core CPU with a stable bias and a per-scrape wobble, load gated on
+      the phase so a collapsed idle weekend is not a busy one, and
+      `node_cpu_utilization_ratio` - a gauge that sums to 1 and reads the same at
+      any compression. O-cpu-slope measures the counter against the *story* clock
+      (where it is exact) and fails lockstep cores.
+
+  - id: KI-33
+    status: fixed
+    title: node_exporter's process collector reported Postfix's descriptors, and the restart left no metric
+    category: unrealistic
+    severity: medium
+    area: mail01
+    oracle_check: O-node-exporter-shape
+    aliases:
+      - process_open_fds reports 1024 descriptors for a process it cannot see
+      - process_max_fds is 1024 on a host that starts processes with a million
+      - The maintenance restart is only visible as one log line
+      - There is no process uptime series
+    note: >
+      The KI-06 fix dropped the `process` label but kept the numbers, so the
+      exporter's own table claimed to hold 1 024 descriptors - the pressure that
+      belongs to qmgr. Separately, the restart could only be found by grepping for
+      "restart requested", which is exactly the log-only signal the exercise says
+      an SRE should not need.
+    fix_hint: >
+      Done: `process_open_fds`/`process_max_fds` are the exporter's own (a handful
+      out of 1 MiB), the MTA's pressure moved to `postfix.process.{open,max}_fds`
+      labelled by daemon, and `postfix.process.uptime_seconds` falls to zero at the
+      restart. O-restart-is-observable pins the reset and cross-checks it against
+      the log line.
+
+  - id: KI-34
+    status: fixed
+    title: The filesystem family could not answer "how full is it", and the ENOSPC path named another mountpoint
+    category: missing_data
+    severity: medium
+    area: mail01
+    oracle_check: O-spool-accounting
+    aliases:
+      - Only node_filesystem_avail_bytes is exported, so the fullness ratio is not computable
+      - There is no inode series
+      - The ENOSPC line names /var/spool/postfix while the gauge says /var/spool
+      - avail_bytes and free_bytes are the same number, so the root reserve does not exist
+    note: >
+      `node_filesystem_avail_bytes` alone cannot be divided into anything: the
+      documented 20 GiB spool had to be typed into every query from the answer key,
+      and there was no inode series at all, so "is it inodes?" was unanswerable.
+      The ENOSPC line printed `/var/spool/postfix/A3/…` while the gauge's
+      `mountpoint` was `/var/spool`, so the join the exercise turns on was a prefix
+      match that happened to work.
+    fix_hint: >
+      Done: size/free/avail and the inode pair, with a 5 % ext4 root reserve, so
+      `avail` (the unprivileged view) hits zero while `free` still shows a
+      gigabyte - which is why an alert belongs on avail. The spool is mounted at
+      `/var/spool/postfix`, so the log's `filesystem.path` and the gauge's
+      `mountpoint` are the same string.
+
+  - id: KI-35
+    status: fixed
+    title: Four CPU modes, and user time led an incident that is I/O bound
+    category: unrealistic
+    severity: medium
+    area: mail01
+    oracle_check: O-cpu-modes
+    aliases:
+      - node_cpu_seconds_total has no nice, irq, softirq or steal
+      - User time dominates while the spool is rewritten
+      - The CPU chart points at the CPU when the problem is the disk
+    note: >
+      A Linux host reports eight modes. The capture reported four and put the
+      largest share on user time, so the one conclusion the split exists to
+      support - "this host is waiting on the disk, not computing" - could not be
+      drawn.
+    fix_hint: >
+      Done: all eight modes, with iowait carrying the largest share of busy time
+      (48 % against 22 % user) and steal appearing only when the vCPUs are
+      actually contended. O-cpu-modes requires the full set and iowait > user at
+      the busiest interval.
+
+  - id: KI-36
+    status: fixed
+    title: plan under-reported the series count because declared cardinality ignored labels
+    category: misleading
+    severity: medium
+    area: tooling
+    oracle_check: ""
+    aliases:
+      - plan says 206 series for a capture that carries 351
+      - Cardinality does not count the cpu label or the mountpoints
+      - The volume estimate is lower than the data
+    note: >
+      `Cardinality` was written per service and per family without the labels that
+      multiply it, so `node_cpu_seconds_total` declared 4 for 16 series and the
+      whole registry declared 206 for a scrape of 351. `plan` is the number that
+      decides whether a 4 GB VM survives a run, and it was wrong in the unsafe
+      direction.
+    fix_hint: >
+      Done: every family declares what it emits, summed over the services that
+      export it. TestDeclaredCardinalityMatchesTheCapture fails in both directions
+      - a family that emits more than it declares, and one that declares an order
+      of magnitude more than it emits.
+
+  - id: KI-37
+    status: fixed
+    title: The deploy log ran kubectl on a cluster that emitted no cluster telemetry
+    category: missing_data
+    severity: high
+    area: cluster
+    oracle_check: O-cluster-identity
+    aliases:
+      - No k8s.namespace.name, k8s.pod.name or k8s.node.name anywhere
+      - The shop is deployed with kubectl but has no pod metrics
+      - No container CPU or memory series
+      - A rollout reports three pods but every service has one instance
+      - No kube-state-metrics
+    note: >
+      The CI output runs `kubectl -n shop set image deploy/newsletter-worker` and
+      the rollout reports pods, but no signal carried a single k8s.* attribute:
+      no namespace, no node, no pod, no container CPU or memory, and nothing from
+      kube-state-metrics. Everything downstream of "which pod, on which node"
+      was unanswerable, and the rollout line also claimed three replicas that did
+      not exist.
+    fix_hint: >
+      Done: ten single-replica deployments in namespace `shop` on two nodes, with
+      k8s.* on the resource, `service.instance.id` equal to the pod name,
+      `container.cpu.usage`/`container.memory.working_set` per pod and
+      `kube.pod.start_time`/`kube.pod.container.status.restarts_total`/
+      `kube.deployment.status.replicas_ready` from kube-state-metrics. mail01
+      (a host) and ticketing (a bought SaaS) stay out, and O-cluster-identity
+      fails if either grows a pod. The container series carry the lesson: the
+      worker drops to ~0.03 cores when the spool blocks it, shop-api collapses
+      because a panicking handler does no work, and postgres rises.
+
+  - id: KI-38
+    status: fixed
+    title: The control week pushed 12 755 messages through a spool and a queue that never moved
+    category: wrong_data
+    severity: high
+    area: mail01
+    oracle_check: O-spool-follows-mail
+    aliases:
+      - The queue gauge reads zero while thousands of messages are received
+      - The spool gauge is byte-identical across the whole campaign
+      - A healthy campaign produces no backlog at all
+      - The filesystem gauge never moves while 12 755 messages pass through it
+    note: >
+      Sender and delivery capacity were the same number, so a message appeared and
+      disappeared inside one integration step, and the fractional backlog was
+      truncated away by the byte accounting. The control capture therefore received
+      12 755 messages into a 20 GiB spool whose gauge never changed from 18 432
+      bytes and whose queue never rose above zero - and every oracle check passed,
+      because each one compared a series with itself. A black-box run reported it
+      as "flat gauges during a 12 400-message burst" and the judge ruled the
+      investigator wrong.
+    fix_hint: >
+      Done: deliveries are bounded by concurrency (4 × ~1.6 s = 2.5/s) against a
+      3/s sender, and the queue and spool count whole files. A healthy campaign now
+      builds ~2 000 messages and ~6 GiB, and drains within the hour; the incident
+      still pins both at the limit. O-spool-follows-mail fails a gauge that does
+      not respond to inbound mail, and O-queue-drains-when-healthy fails a control
+      week that never shows a backlog - or never clears one.

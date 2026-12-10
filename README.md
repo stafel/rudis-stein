@@ -21,7 +21,7 @@ make build
 
 | Signal | What is in it |
 |---|---|
-| Metrics | OTel semconv for the shop, Postfix/Dovecot-style names for the mail server, histograms with explicit buckets, business counters, and the relay's own send counters |
+| Metrics | OTel semconv for the shop, Postfix/Dovecot-style names for the mail server, histograms with explicit buckets, business counters, and the relay's own send counters. Two infrastructure layers: a node_exporter-shaped host layer on `mail01` (per-core/per-mode CPU with a compression-independent utilisation gauge, the full filesystem family including inodes, per-daemon descriptors and process age) and a cluster layer for the shop (k8s identity on the resource, per-pod container CPU and memory, kube-state object state) |
 | Traces | HTTP server → client → DB spans on the shop; one campaign job span per run with the sampled SMTP submissions under it; the shop's ordinary mail (order confirmations, password resets, ticket acknowledgements) as ordinary request traces through `mail-relay`; CI pipeline traces including the failed rebuild and rollback. The MTA and the helpdesk are deliberately **untraced** |
 | Logs | access logs, panics, MTA deferrals and `550` replies, IMAP errors, German helpdesk tickets, CAB and audit lines, CI output, and the relay's own send failures (`452 4.3.1 Insufficient system storage` once the spool is full) |
 
