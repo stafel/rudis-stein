@@ -232,3 +232,54 @@ def test_fault_shaped_checks_skip_on_the_control_variant(warehouse_view: Warehou
     # check is the one that must stand down, and it must say why.
     assert by_id["O-control-week-is-quiet"].status == "skip"
     assert "not applicable" in by_id["O-control-week-is-quiet"].detail
+
+
+def test_deferred_queue_must_show_transient_deferrals(warehouse_view):
+    """A capture that deferred 148 messages cannot report an empty deferred queue.
+
+    This is the control week's defect (KI-39): sender and delivery capacity were
+    the same number, so a greylisted message appeared and disappeared inside one
+    integration step and the deferred gauge read zero at every scrape. Nothing
+    failed, because the old version of this check skipped as soon as one of the
+    two series was empty - which is precisely the capture it existed to catch.
+    The judge then overruled the investigator who reported it.
+    """
+    from lib import oracle
+
+    view = warehouse_view
+    checks = {c.id: c for c in oracle.run(view)}
+    check = checks["O-deferred-matches-result"]
+    # The fixture's gauge rises and its deferred population is large: this has to
+    # be a real verdict, not a skip.
+    assert check.status != "skip", check.detail
+
+
+def test_deferred_gauge_flat_zero_with_transient_deferrals_fails(tmp_path):
+    """The negative case, so the check above cannot pass by never running."""
+    import sys
+    from pathlib import Path as P
+
+    from conftest import T0, metric, write_capture
+
+    sys.path.insert(0, str(P(__file__).resolve().parent.parent))
+    from lib import oracle
+    from lib.capture import build
+    from lib.warehouse import WarehouseView
+
+    metrics = []
+    # A control week: nothing is stuck, but 148 messages were greylisted.
+    metrics += metric("postfix.qmgr.messages_deferred", "mail01", mtype="gauge",
+                      unit="{message}", labels={"queue": "deferred"},
+                      points=[(0, 0), (15, 0), (30, 0)])
+    metrics += metric("smtp.delivery.result_total", "mail01", unit="{message}",
+                      labels={"outcome": "deferred", "queue": "incoming"},
+                      points=[(0, 0), (15, 90), (30, 148)])
+    cap = write_capture(tmp_path / "capture", metrics, [], [])
+    wh = build(cap, tmp_path / "warehouse.db")
+    try:
+        checks = {c.id: c for c in oracle.run(WarehouseView(wh))}
+        check = checks["O-deferred-matches-result"]
+        assert check.status == "fail", (check.status, check.detail)
+        assert "never left zero" in check.detail
+    finally:
+        wh.close()

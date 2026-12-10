@@ -230,8 +230,11 @@ class MetricStore:
                     value = inside[-1][1] - inside[0][1]
                 pts.append((ts, value))
             if pts:
-                out.append(ResultSeries(metric=f"{node.func}({render(node)})",
-                                        labels=s.labels, points=pts))
+                # `render` already includes the range function, so prefixing it
+                # again produced a series literally named
+                # `rate(rate(x[5m]))` - values were right, the name lied, and a
+                # model reading it cannot tell whether it applied rate twice.
+                out.append(ResultSeries(metric=render(node), labels=s.labels, points=pts))
         return out
 
     # -- histograms --------------------------------------------------------
@@ -697,6 +700,29 @@ class WarehouseView:
         services |= {r["service"] for r in self.spans.services()}
         services |= {r["service"] for r in self.metrics.metrics()}
         out["services"] = sorted(services)
+        # Name the signal *layers*, not just the services. A model that reads the
+        # service list and stops there never asks whether the host it is told about
+        # has OS metrics, or whether the deployments it is told about have pods -
+        # and both are present. One line per layer costs a few tokens and removes a
+        # whole class of "the dataset does not carry that" conclusions.
+        fams = {r["name"]: r["service"] for r in self.metrics.metrics()}
+        layers = {
+            "host (node_exporter shape, on mail01)": [
+                "node_cpu_seconds_total", "node_cpu_utilization_ratio",
+                "node_filesystem_size_bytes", "node_filesystem_avail_bytes",
+                "node_filesystem_free_bytes", "node_filesystem_files_free",
+                "process_open_fds"],
+            "mail process (per daemon, postfix exporter)": [
+                "postfix.process.open_fds", "postfix.process.max_fds",
+                "postfix.process.uptime_seconds"],
+            "cluster (per pod / kube-state)": [
+                "container.cpu.usage", "container.memory.working_set",
+                "kube.pod.start_time", "kube.deployment.status.replicas_ready"],
+        }
+        out["signal_layers"] = {
+            layer: sorted(n for n in names if n in fams) for layer, names in layers.items()
+        }
+        out["signal_layers"] = {k: v for k, v in out["signal_layers"].items() if v}
         return out
 
 

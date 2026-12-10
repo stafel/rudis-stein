@@ -1071,21 +1071,46 @@ class Oracle:
         """The deferred gauge and the deferred outcome describe the same messages"""
         c.category, c.severity = "contradiction", "high"
         gauge = self._series_end("postfix.qmgr.messages_deferred") or 0
-        # Only the queue="deferred" series describes the same population as the
-        # gauge; greylisting and local defers are counted under queue="incoming".
-        outcome = self._series_end("smtp.delivery.result_total",
-                                   {"outcome": "deferred", "queue": "deferred"}) or 0
-        c.expected = "the same order of magnitude"
-        c.actual = f"gauge {gauge:.0f}, counter {outcome:.0f}"
+        # The gauge counts *messages in the deferred queue*, which is a queue of
+        # messages waiting for another attempt - it is a stock, and it is small
+        # next to the cumulative count of deferrals that have happened. What has to
+        # hold is the shape: a capture with transient deferrals cannot report an
+        # empty deferred queue, and a capture with a stuck queue cannot report one
+        # that drains.
+        stuck = self._series_end("smtp.delivery.result_total",
+                                 {"outcome": "deferred", "queue": "deferred"}) or 0
+        transient = self._series_any("smtp.delivery.result_total",
+                                     {"outcome": "deferred", "queue": "incoming"})
+        transient_end = transient[0].points[-1][1] if transient and transient[0].points else 0
+        gauge_series = self._series_any("postfix.qmgr.messages_deferred")
+        gauge_points = [v for _, v in gauge_series[0].points] if gauge_series else []
+        c.expected = ("a deferred queue that holds what is waiting for another attempt: non-zero "
+                      "while transient deferrals are in flight, and tracking the 550-stuck "
+                      "population when there is one")
+        c.actual = (f"gauge last {gauge:.0f} peak {max(gauge_points, default=0):.0f}, "
+                    f"stuck counter {stuck:.0f}, transient deferrals {transient_end:.0f}")
         c.evidence = [{"query": "postfix.qmgr.messages_deferred"},
-                      {"query": 'smtp.delivery.result_total{outcome="deferred",queue="deferred"}'}]
-        if not gauge or not outcome:
+                      {"query": 'smtp.delivery.result_total{outcome="deferred",queue=~"deferred|incoming"}'}]
+        if not gauge_points:
             c.status = "skip"
-            c.detail = "one of the two series is empty"
+            c.detail = "no deferred queue series"
             return
-        ratio = outcome / gauge
-        c.status = "pass" if 0.5 <= ratio <= 2 else "warn"
-        c.detail = "" if c.status == "pass" else "the queue gauge and the message counter disagree"
+        peak = max(gauge_points)
+        problems = []
+        if stuck > 100 and peak < stuck * 0.5:
+            problems.append(f"the gauge peaks at {peak:.0f} while {stuck:.0f} messages a permanent "
+                            "error stopped: the queue does not show what is stuck in it")
+        # The control-week case: 148 transient deferrals passed through and the
+        # gauge read zero at every scrape, so a queue-depth alert could never fire.
+        if transient_end > 20 and peak <= 0:
+            problems.append(f"{transient_end:.0f} messages were deferred transiently and the "
+                            "deferred gauge never left zero: no queue-depth alert could fire on "
+                            "this week")
+        if stuck <= 0 and transient_end <= 0 and peak > 0:
+            problems.append(f"the deferred gauge peaks at {peak:.0f} on a capture that deferred "
+                            "nothing")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
 
     def check_no_duplicate_samples(self, c: Check) -> None:
         """No two samples share a series and a timestamp"""

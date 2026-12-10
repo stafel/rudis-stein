@@ -69,6 +69,15 @@ const (
 // can be joined with the cluster's own node_exporter instead of colliding with it.
 const numCPUs = 4
 
+// greyShare is the share of deliveries a receiver greylists on the first
+// attempt. Real greylisting hits a few percent of a cold sender, and it is the
+// reason a healthy mail queue is not empty.
+const greyShare = 0.012
+
+// greyHoldSteps is how many story minutes a greylisted message waits before its
+// next attempt: the classic five-minute window.
+const greyHoldSteps = 5
+
 // Postfix daemons whose descriptor table the postfix exporter reads. A real
 // exporter reports each process group separately, because their limits and their
 // usage differ by an order of magnitude: master holds sockets, qmgr holds a
@@ -424,6 +433,10 @@ func (w *World) integrate() {
 	var (
 		queued        float64 // messages in the spool
 		blockedQueued float64 // of those, the ones a 550 will never let go
+		// greyRing is the greylisting hold, one slot per story minute: what entered
+		// the hold greyHoldSteps minutes ago is released now. It is the only state
+		// the transient deferrals need, and being a ring it cannot grow.
+		greyRing [greyHoldSteps]float64
 		localQueued   float64
 		campaignLeft  = float64(f.Subscribers)
 		spoolFull     bool
@@ -583,9 +596,29 @@ func (w *World) integrate() {
 			n = deliverable
 		}
 		queued -= n
-		delivered += n
-		deferred += n * 0.012 // greylisting
-		inbound += n * 0.012
+		// A fraction of every batch answers 450 and is tried again later. Those
+		// messages spend the hold in the *deferred* queue, which is where Postfix
+		// puts them: `postqueue -p` lists a greylisted message under `deferred`
+		// whether the reason was a 4xx or a pile of 5xx. Counting the deferral only
+		// as a counter and never as a queue stock made the deferred gauge read a
+		// flat zero through a control week's 148 tempfails - and the queue-depth
+		// alert the exercise asks for could never have fired there.
+		grey := n * greyShare
+		delivered += n - grey
+		deferred += grey
+		inbound += grey
+		// Whoever entered the hold greyHoldSteps minutes ago is accepted on the
+		// re-attempt now. Each message is therefore counted as delivered exactly
+		// once - now or after the hold - so the terminal fate totals are unchanged
+		// and only the resulting *stock* is new. That stock is what the deferred
+		// gauge reads.
+		slot := i % greyHoldSteps
+		delivered += greyRing[slot]
+		greyRing[slot] = grey
+		transientQueued := 0.0
+		for _, held := range greyRing {
+			transientQueued += held
+		}
 
 		// ---- local mail ----------------------------------------------------------------
 		// Shared mailboxes receive a normal trickle; the helpdesk flood raises it.
@@ -608,7 +641,7 @@ func (w *World) integrate() {
 		// in the model is one queue file on disk, and rounding it away made the spool
 		// gauge byte-identical across a campaign of 12 755 messages - a disk that
 		// never moves while mail flows is the tell that nobody is measuring it.
-		queueFiles := math.Ceil(queued + localQueued)
+		queueFiles := math.Ceil(queued + localQueued + transientQueued)
 		queueBytes := int64(queueFiles) * f.MessageBytes
 		spoolUsed := queueBytes + f.LocalMailBytes
 		if spoolUsed >= f.SpoolMax {
@@ -883,10 +916,13 @@ func (w *World) integrate() {
 			inFlight = min(4, int(deliverable)) // smtpd destination concurrency
 		}
 		s.QueueActive = inFlight
-		s.QueueDeferred = max(0, int(blockedQueued))
+		// The deferred queue holds everything that is waiting for another attempt,
+		// whatever stopped it: a permanent 550 the MTA refuses to bounce, and the
+		// transient 4xx it will retry. Both are `deferred` in `postqueue -p`.
+		s.QueueDeferred = max(0, int(math.Ceil(blockedQueued+transientQueued)))
 		// `postqueue -p` counts files, so the headline is the number of queued files
 		// and not the fractional backlog the integrator carries.
-		s.QueueTotal = max(0, int(queueFiles))
+		s.QueueTotal = max(0, int(math.Ceil(queued+transientQueued)))
 		if blockedQueued > 0 && firstBlockedAt >= 0 {
 			s.QueueAge = (story - firstBlockedAt).Seconds()
 		}
