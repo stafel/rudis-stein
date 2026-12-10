@@ -1364,7 +1364,12 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 	case "campaign":
 		if at == e.world.phaseStart("campaign") {
 			add(model.ServiceNewsletter, "INFO",
-				fmt.Sprintf("Campaign %s started: %d recipients, one message of %d bytes",
+				// The size is the *payload of one submission*, and the count is the
+				// number of submissions. Saying "one message of N bytes" left the
+				// arithmetic ambiguous in the worst place: a reader could conclude a
+				// single SMTP transaction carried the campaign, when the wire shows
+				// 12 400 of them - which is what actually filled the spool.
+				fmt.Sprintf("Campaign %s started: %d recipients, %d bytes per submission",
 					e.sc.Cast.NewsletterID, e.sc.Cast.Subscribers, e.sc.Cast.MessageBytes),
 				emit.Attrs("newsletter.id", e.sc.Cast.NewsletterID,
 					"newsletter.recipients", e.sc.Cast.Subscribers,

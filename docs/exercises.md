@@ -175,9 +175,12 @@ claim.
 
 ## Stretch
 
-- **A.** The campaign was one message of 3.1 MB to 12 400 recipients. Compute how
-  much payload the mail host had to move, and how long that takes at the queue
-  rate you observed. Does the storage numbers fit?
+- **A.** The campaign was 12 400 submissions of 3.1 MB each, and in the default
+  variant every one of them carried the same 12 400-address `To:` header. Compute
+  how much payload the mail host had to move, and how long that takes at the queue
+  rate you observed. Do the storage numbers fit? (Careful: the header is per
+  submission, so the disclosure multiplies the wire cost as well as the privacy
+  cost.)
 - **B.** Write the alert that fires on *queue age* rather than queue size, and
   argue why it is better. Then find the moment the age jumps by days in a single
   step and explain why it is not a defect in the metric. (Hint: look at the
