@@ -1711,9 +1711,27 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	// and `pending` is what is left over rather than an independent number.
 	// Rounding the four separately would leave the family a recipient short of
 	// the campaign, which is exactly the drift a reader notices first.
-	blocked := math.Floor(cur.Recipients[recipBlocked])
-	delivered := math.Floor(cur.Recipients[recipDelivered])
-	bounced := math.Floor(cur.Recipients[recipBounced])
+	// Rounded, not floored: these are whole people, and the integrator carries
+	// them as the float sum of per-step deliveries, which drifts by a few ten-
+	// thousandths over seven thousand steps. Flooring that turned a *completed*
+	// campaign into "12 399 of 12 400 delivered, one recipient pending forever" -
+	// the off-by-one a reader notices first, and it was there in every round.
+	blocked := math.Round(cur.Recipients[recipBlocked])
+	delivered := math.Round(cur.Recipients[recipDelivered])
+	bounced := math.Round(cur.Recipients[recipBounced])
+	// The family describes *the campaign*, and `delivered` is every delivery the
+	// MTA made - which in a bounce variant includes the backscattered DSNs the
+	// rejection itself created. Capping the campaign's share at what the campaign
+	// can still account for keeps the fates a partition without pretending those
+	// deliveries did not happen; the clamp never raises a number, so it cannot
+	// overstate progress.
+	if ceiling := float64(e.sc.Cast.Subscribers) - blocked - bounced -
+		math.Ceil(cur.CampaignLeft); delivered > ceiling {
+		delivered = ceiling
+	}
+	if delivered < 0 {
+		delivered = 0
+	}
 	pending := float64(e.sc.Cast.Subscribers) - blocked - delivered - bounced
 	if pending < 0 {
 		pending = 0

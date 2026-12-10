@@ -152,6 +152,15 @@ DOCUMENTED_LOG_MARKERS = {
 # control variant can be put through the same checks - which is what makes the
 # cross-variant false-positive test possible.
 VARIANT_ABSENT_LOG_MARKERS = {
+    # A bounce variant honours the 550, so the message leaves the queue and the
+    # spool never fills: no 452, no ENOSPC, no rejection at RCPT, and local
+    # delivery never defers. The asymmetry *is* the variant.
+    "mta_fault=bounce_after_5xx": [
+        "status=deferred",
+        "452 4.3.1 Insufficient system storage",
+        "No space left on device",
+        "NOQUEUE: reject",
+    ],
     "mta_fault=none": [
         "550 5.7.1 SPAM filter has blocked this source IP",
         "status=deferred",

@@ -484,8 +484,11 @@ func (w *World) integrate() {
 		newBlocked = make([]float64, len(w.samples))
 
 		// firstBlockedAt is when the oldest message still in the queue was given
-		// its permanent error: the queue age is measured from it.
+		// its permanent error.
 		firstBlockedAt = time.Duration(-1)
+		// firstDeferredAt is when the deferred queue last went from empty to
+		// non-empty, whatever put a message there. The age is measured from it.
+		firstDeferredAt = time.Duration(-1)
 
 		// The last backup predates the deploy: after the restore, the order counter
 		// falls back to this value. That is a real counter reset, not a gap, and it
@@ -608,9 +611,29 @@ func (w *World) integrate() {
 		// flat zero through a control week's 148 tempfails - and the queue-depth
 		// alert the exercise asks for could never have fired there.
 		grey := n * greyShare
-		delivered += n - grey
 		deferred += grey
 		inbound += grey
+		// Nothing is left in a hold when the capture ends: a five-minute retry that
+		// would have expired after the last scrape is an artefact of where the
+		// window closes, not a fact about the system. Without this the control
+		// week's campaign ends a recipient short of complete, and the fates - which
+		// partition the campaign by construction - read as a stuck `pending = 1`.
+		if w.storyEnd-story <= time.Duration(greyHoldSteps+2)*worldStep {
+			delivered += n
+			for slot := range greyRing {
+				delivered += greyRing[slot]
+				greyRing[slot] = 0
+			}
+		} else {
+			delivered += n - grey
+			// Whoever entered the hold greyHoldSteps minutes ago is accepted on the
+			// re-attempt now, so each message is counted as delivered exactly once -
+			// now or after the hold - and only the resulting *stock* is new. That
+			// stock is what the deferred gauge reads.
+			slot := i % greyHoldSteps
+			delivered += greyRing[slot]
+			greyRing[slot] = grey
+		}
 		// Whoever entered the hold greyHoldSteps minutes ago is accepted on the
 		// re-attempt now. Each message is therefore counted as delivered exactly
 		// once - now or after the hold - so the terminal fate totals are unchanged
@@ -931,9 +954,24 @@ func (w *World) integrate() {
 		s.QueueDeferred = max(0, int(math.Ceil(blockedQueued+transientQueued)))
 		// `postqueue -p` counts files, so the headline is the number of queued files
 		// and not the fractional backlog the integrator carries.
-		s.QueueTotal = max(0, int(math.Ceil(queued+transientQueued)))
-		if blockedQueued > 0 && firstBlockedAt >= 0 {
-			s.QueueAge = (story - firstBlockedAt).Seconds()
+		// The headline can never be smaller than the deferred subset it contains,
+		// and rounding the two independently could invert them by one: with every
+		// message blocked, ceil(queued) and ceil(blockedQueued) are the same number
+		// but ceil(queued + transient) and ceil(blockedQueued + transient) need not
+		// be ordered.
+		s.QueueTotal = max(s.QueueDeferred, max(0, int(math.Ceil(queued+transientQueued))))
+		// The age belongs to the *queue*, not to one reason for being in it. A
+		// message inside a greylisting hold is deferred too, so a non-empty deferred
+		// queue reporting an age of zero is a contradiction - and it was one,
+		// because the age was measured from the first permanent 550 only.
+		if s.QueueDeferred == 0 {
+			firstDeferredAt = -1
+			s.QueueAge = 0
+		} else {
+			if firstDeferredAt < 0 {
+				firstDeferredAt = story
+			}
+			s.QueueAge = (story - firstDeferredAt).Seconds()
 		}
 		s.SpoolUsed = spoolUsed
 		// Two views of one disk: the queue files are part of the spool, so the

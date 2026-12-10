@@ -361,3 +361,31 @@ def test_frozen_filesystem_is_not_a_measurement(tmp_path):
         assert "never change" in check.actual
     finally:
         wh.close()
+
+
+def test_flat_judge_scores_are_not_lost():
+    """A judge that answers with the axes flat still scored the run.
+
+    Observed on a truncated answer: the payload carried all six axes at the top
+    level, the report looked for `scores`, found nothing, printed no score table
+    and left every finding `unreviewed` - a real verdict silently discarded.
+    """
+    from lib.judge import _normalise
+
+    errors: list[str] = []
+    out = _normalise({"timeline": 4, "root_cause": 5, "impact": 5, "detection_gap": 3,
+                      "remediation": 2, "telemetry_critique": 2,
+                      "verdicts": [{"index": 0, "verdict": "valid_gap"}]}, errors)
+    assert out["scores"]["root_cause"] == 5
+    assert out["finding_verdicts"] == [{"index": 0, "verdict": "valid_gap"}]
+    assert "timeline" not in out
+    assert errors, "the coercion should be visible in the run's errors"
+
+
+def test_documented_judge_shape_is_untouched():
+    from lib.judge import _normalise
+
+    errors: list[str] = []
+    payload = {"scores": {"timeline": 4}, "finding_verdicts": [{"index": 0}], "summary": "ok"}
+    assert _normalise(payload, errors) == payload
+    assert not errors

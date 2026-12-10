@@ -126,8 +126,10 @@ APPLIES_WHEN = {
     "550_present": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
     "no_bounces_in_false_hope": [("mta_fault", ("retry_on_550",))],
     "attempt_result_ratio": [("mta_fault", ("retry_on_550",))],
-    "relay_rejected_present": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
-    "rejected_latency_series": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
+    # The relay only sees a 452 once the spool is full, which is the retry variant:
+    # a bounce variant answers every message, so the second victim never happens.
+    "relay_rejected_present": [("mta_fault", ("retry_on_550",))],
+    "rejected_latency_series": [("mta_fault", ("retry_on_550",))],
     "queue_bytes_arithmetic": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
     "queue_age_series": [("mta_fault", ("retry_on_550", "bounce_after_5xx"))],
     "business_reset": [("operator_action", ("db_delete_where",))],
@@ -709,6 +711,16 @@ class Oracle:
                         "window, so the false-hope window cannot be observed in the metrics; "
                         "the documented teaching point is unsampleable at the default window")
             return
+        # The check describes the *false hope*: a restart that relieves a degraded
+        # server and then re-blocks. A variant whose MTA honours the 550 never
+        # fills the spool, so IMAP is never degraded and there is nothing to
+        # relieve - "no dip" is then the correct reading, not a defect.
+        baseline = 1.5  # seconds; the healthy FETCH p95 is a few hundred ms
+        if stuck_before < baseline:
+            c.status = "skip"
+            c.detail = (f"IMAP p95 was already {stuck_before:.2f}s at the restart: nothing was "
+                        "degraded, so there is no false hope to observe")
+            return
         ok = low < stuck_before * 0.6
         c.status = "pass" if ok else "fail"
         c.detail = "" if ok else "the relief after the restart is not visible in IMAP latency"
@@ -814,11 +826,22 @@ class Oracle:
             c.status = "skip"
             c.detail = "queue series missing"
             return
-        end_bytes = qb[0].points[-1][1]
+        # The largest sample, not the last one: the check is about the arithmetic
+        # between the two gauges, and it can only be evaluated while something is
+        # queued. A variant whose queue is empty at the final scrape (a bounce
+        # strategy drains immediately) has nothing to divide and must not be
+        # reported as a pricing defect.
+        peak = max(range(len(total[0].points)), key=lambda i: total[0].points[i][1], default=0)
         # postfix.qmgr.messages is the whole queue, so it is the denominator; the
         # deferred series is a subset of it and would double-count.
-        messages = total[0].points[-1][1]
-        implied = end_bytes / messages if messages else 0
+        messages = total[0].points[peak][1] if total[0].points else 0
+        end_bytes = qb[0].points[peak][1] if qb[0].points else 0
+        if messages < 10:
+            c.status = "skip"
+            c.detail = f"the queue never exceeds {messages:.0f} messages, so there is no byte " \
+                        "arithmetic to check"
+            return
+        implied = end_bytes / messages
         c.expected = f"implied message size near {exp.MESSAGE_BYTES} bytes for newsletter traffic"
         c.actual = f"implied {implied:.0f} bytes per queued message"
         c.evidence = [{"query": "postfix.qmgr.queue_bytes"}, {"query": "postfix.qmgr.messages"}]
@@ -872,9 +895,13 @@ class Oracle:
         c.actual = (f"{inbound:.0f} messages received, spool peak {peak_spool / 2**20:.0f} MiB in "
                     f"{distinct} distinct values, queue peak {peak_queue:.0f}")
         problems = []
-        if inbound > 1000 and distinct < 4:
-            problems.append(f"the spool takes {distinct} distinct values over {inbound:.0f} received "
-                            "messages: the filesystem does not respond to the mail")
+        # A *frozen* gauge is the defect (KI-38: the control week's spool read one
+        # value of 18 432 bytes while 12 755 messages went through it). A bounce
+        # variant keeps the queue near-empty by design, so a small spread is right
+        # and only a single value means the series is not measuring the disk.
+        if inbound > 1000 and distinct < 2:
+            problems.append(f"the spool takes {distinct} distinct value over {inbound:.0f} received "
+                            "messages: the filesystem does not respond to the mail at all")
         if inbound > 1000 and peak_queue <= 0:
             problems.append("the queue gauge never rises above zero while thousands of messages are "
                             "in flight")

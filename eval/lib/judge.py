@@ -157,6 +157,43 @@ def run(*, client: ChatClient, brief: str, investigator: dict, checks: list,
     if payload is None:
         result.errors.append("judge did not return a JSON object")
         payload = {}
-    result.payload = payload
+    result.payload = _normalise(payload, result.errors)
     result.usage = client.usage
     return result
+
+
+# The axes the prompt asks to be nested under `scores`.
+AXES = ("timeline", "root_cause", "impact", "detection_gap", "remediation",
+        "telemetry_critique")
+
+# Aliases a model uses when it paraphrases the schema. Accepting them costs
+# nothing and losing a whole verdict because the key was `verdicts` costs a run.
+_VERDICT_KEYS = ("finding_verdicts", "verdicts", "findings")
+
+
+def _normalise(payload: dict, errors: list[str]) -> dict:
+    """Coerce the shapes a model actually returns into the documented one.
+
+    Two have been observed in practice. The first is the flat form: the six axes
+    at the top level instead of under `scores`, which happened on a truncated
+    answer and made the report claim the judge had said nothing while its scores
+    were sitting in the payload. The second is `verdicts` for `finding_verdicts`.
+
+    A normalisation this cheap is not leniency towards the model: the report and
+    the findings list are downstream of these keys, so a shape the reader cannot
+    interpret silently converts a real verdict into "nothing was classified".
+    """
+    if not isinstance(payload, dict):
+        return {}
+    out = dict(payload)
+    if not isinstance(out.get("scores"), dict):
+        flat = {axis: out.pop(axis) for axis in AXES if isinstance(out.get(axis), (int, float))}
+        if flat:
+            out["scores"] = flat
+            errors.append("judge returned the axes flat; hoisted them into `scores`")
+    for key in _VERDICT_KEYS:
+        if isinstance(out.get(key), list) and key != "finding_verdicts":
+            out["finding_verdicts"] = out.pop(key)
+            errors.append(f"judge used {key!r} for finding_verdicts")
+            break
+    return out
