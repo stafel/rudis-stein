@@ -88,8 +88,13 @@ type Family struct {
 	Unit string
 	// Buckets are the explicit histogram boundaries; nil for sums and gauges.
 	Buckets []float64
-	// Cardinality is the number of series the family produces across a full
-	// story, used for the volume estimate and asserted by tests.
+	// Cardinality is the number of distinct series the family produces across a
+	// full story, summed over every service in Also. It is the upper bound the
+	// volume estimate is built from and the answer key is written against, so a
+	// label that multiplies the series count has to change it: declaring four for
+	// a family that emits one series per core under-reported `plan` by the core
+	// count, and an estimate nobody can trust is worse than no estimate.
+	// TestDeclaredCardinalityMatchesTheCapture pins it in both directions.
 	Cardinality int
 	// Doc is a one-line description for `plan` output.
 	Doc string
@@ -131,26 +136,26 @@ func Families() []Family {
 	return []Family{
 		{
 			Name: "http.server.request.duration", Service: ServiceShopWeb, Instrument: Histogram,
-			Unit: "s", Buckets: httpBuckets(), Cardinality: 32,
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 128,
 			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
 			Doc:  "OTel semconv; the 5xx cliff lives here",
 		},
 		{
 			Name: "http.server.request.count", Service: ServiceShopWeb, Instrument: Counter,
-			Unit: "{request}", Cardinality: 32,
+			Unit: "{request}", Cardinality: 128,
 			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
 			Doc:  "request counter, status label makes the outage obvious",
 		},
 		{
 			Name: "http.client.request.duration", Service: ServiceShopAPI, Instrument: Histogram,
-			Unit: "s", Buckets: httpBuckets(), Cardinality: 9,
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 12,
 			Doc: "shop-api to catalog/cart/postgres, by upstream and response status",
 		},
 		{
 			// The CI system is a service too: a failed deploy is an alert, not only
 			// a trace somebody opens after the fact.
 			Name: "delivery.build.failures", Service: ServiceDelivery, Instrument: Counter,
-			Unit: "{pipeline}", Cardinality: 2,
+			Unit: "{pipeline}", Cardinality: 1,
 			Doc: "failed pipelines; the rollback that could not be built or pulled",
 		},
 		{
@@ -164,7 +169,7 @@ func Families() []Family {
 			// indistinguishable from a slow dependency: latency says something is
 			// wrong, concurrency says whether the tier is queueing or waiting.
 			Name: "http.server.active_requests", Service: ServiceShopWeb, Instrument: Gauge,
-			Unit: "{request}", Cardinality: 8,
+			Unit: "{request}", Cardinality: 4,
 			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
 			Doc:  "requests in flight (Little's law: arrival rate x latency)",
 		},
@@ -173,7 +178,7 @@ func Families() []Family {
 			// budget, but only by dividing two series by hand, which no student
 			// should have to do to answer "is this burning".
 			Name: "slo.burn_rate", Service: ServiceShopWeb, Instrument: Gauge,
-			Unit: "1", Cardinality: 2,
+			Unit: "1", Cardinality: 1,
 			Doc: "error share divided by the budget; 1 is on plan, above 14 pages",
 		},
 		{
@@ -182,31 +187,31 @@ func Families() []Family {
 			// The 99.9 % objective has to sit above the healthy 5xx baseline, or the
 			// series is 0 before the incident and cannot report anything.
 			Name: "slo.error_budget.remaining", Service: ServiceShopWeb, Instrument: Gauge,
-			Unit: "1", Cardinality: 2,
+			Unit: "1", Cardinality: 1,
 			Doc: "share of the 30-day availability budget left; ~1 healthy, 0 once the outage spends it",
 		},
 		{
 			Name: "db.client.query.duration", Service: ServicePostgres, Instrument: Histogram,
-			Unit: "s", Buckets: dbBuckets(), Cardinality: 12,
+			Unit: "s", Buckets: dbBuckets(), Cardinality: 4,
 			Doc: "query latency per operation",
 		},
 		{
 			Name: "db.client.connections.usage", Service: ServicePostgres, Instrument: Gauge,
-			Unit: "{connection}", Cardinality: 8,
+			Unit: "{connection}", Cardinality: 2,
 			Doc: "pool usage; saturation during the outage is derived, not scripted",
 		},
 		{
 			// The denominator of the pool SLO. Without it "used / total" is not
 			// expressible and the 40 is a magic number in every query.
 			Name: "db.client.connections.max", Service: ServicePostgres, Instrument: Gauge,
-			Unit: "{connection}", Cardinality: 2,
+			Unit: "{connection}", Cardinality: 1,
 			Doc: "the pool's hard limit; the ceiling usage is read against",
 		},
 		{
 			// The leading indicator: requests queue for a slot before the pool pins
 			// at its limit, so this rises while utilisation still looks tolerable.
 			Name: "db.client.connections.waiting", Service: ServicePostgres, Instrument: Gauge,
-			Unit: "{connection}", Cardinality: 2,
+			Unit: "{connection}", Cardinality: 1,
 			Doc: "requests waiting for a pool slot; rises before usage saturates",
 		},
 		{
@@ -214,17 +219,17 @@ func Families() []Family {
 			// ordinary statements touch one or two rows, and one destructive DELETE
 			// touches the whole campaign.
 			Name: "db.client.rows_affected_total", Service: ServicePostgres, Instrument: Counter,
-			Unit: "{row}", Cardinality: 6,
+			Unit: "{row}", Cardinality: 4,
 			Doc: "rows written or read per statement kind; a bulk DELETE stands out by orders of magnitude",
 		},
 		{
 			Name: "db.client.query.errors_total", Service: ServicePostgres, Instrument: Counter,
-			Unit: "{error}", Cardinality: 4,
+			Unit: "{error}", Cardinality: 3,
 			Doc: "failed queries by class; a healthy database only times out",
 		},
 		{
 			Name: "shop.orders.completed", Service: ServiceCheckout, Instrument: Counter,
-			Unit: "{order}", Cardinality: 4,
+			Unit: "{order}", Cardinality: 1,
 			Doc: "business KPI, drops to zero at the outage",
 		},
 		{
@@ -232,17 +237,17 @@ func Families() []Family {
 			// name, and "CHF" would turn it into shop_revenue_CHF_total. The
 			// currency belongs in the label, where it can be selected.
 			Name: "shop.revenue.total", Service: ServiceCheckout, Instrument: Counter,
-			Unit: "", Cardinality: 2,
+			Unit: "", Cardinality: 1,
 			Doc: "business KPI, currency in the label",
 		},
 		{
 			Name: "shop.cart.abandoned", Service: ServiceCart, Instrument: Counter,
-			Unit: "{cart}", Cardinality: 3,
+			Unit: "{cart}", Cardinality: 1,
 			Doc: "rises with latency",
 		},
 		{
 			Name: "newsletter.recipients", Service: ServiceNewsletter, Instrument: Counter,
-			Unit: "{recipient}", Cardinality: 6,
+			Unit: "{recipient}", Cardinality: 4,
 			Doc: "campaign fan-out by outcome; every outcome is monotone",
 		},
 		{
@@ -260,12 +265,12 @@ func Families() []Family {
 			// to zero at the end of every campaign, so it is a gauge: publishing it
 			// as an outcome of the counter family made that family decrease.
 			Name: "newsletter.campaign.pending", Service: ServiceNewsletter, Instrument: Gauge,
-			Unit: "{recipient}", Cardinality: 2,
+			Unit: "{recipient}", Cardinality: 1,
 			Doc: "recipients the running campaign has not handed to the MTA yet",
 		},
 		{
 			Name: "newsletter.campaign.duration", Service: ServiceNewsletter, Instrument: Histogram,
-			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
+			Unit: "s", Buckets: smtpBuckets(), Cardinality: 2,
 			Doc: "one SMTP transaction per recipient",
 		},
 		{
@@ -282,7 +287,7 @@ func Families() []Family {
 			// humans did" is only countable by grepping a log stream, which leaves
 			// the detection gap without a number and without an alert to build.
 			Name: "ticketing.tickets.created_total", Service: ServiceTicketing, Instrument: Counter,
-			Unit: "{ticket}", Cardinality: 2,
+			Unit: "{ticket}", Cardinality: 1,
 			Doc: "tickets the helpdesk opened; the ramp is when humans noticed",
 		},
 		{
@@ -295,7 +300,7 @@ func Families() []Family {
 		},
 		{
 			Name: "messaging.client.send.duration", Service: ServiceMailRelay, Instrument: Histogram,
-			Unit: "s", Buckets: smtpBuckets(), Cardinality: 3,
+			Unit: "s", Buckets: smtpBuckets(), Cardinality: 6,
 			Doc: "SMTP submission latency, accepted mail only",
 		},
 		{
@@ -303,22 +308,22 @@ func Families() []Family {
 			// in-flight count alone reads as "the queue is empty" while thousands
 			// of messages sit deferred, which is the worst possible headline.
 			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{message}", Cardinality: 4,
+			Unit: "{message}", Cardinality: 1,
 			Doc: "total queue depth, every queue combined (postqueue -p)",
 		},
 		{
 			Name: "postfix.qmgr.messages_deferred", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{message}", Cardinality: 4,
+			Unit: "{message}", Cardinality: 1,
 			Doc: "deferred queue, grows and never drains with retry_on_550",
 		},
 		{
 			Name: "postfix.qmgr.queue_bytes", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "By", Cardinality: 2,
+			Unit: "By", Cardinality: 1,
 			Doc: "bytes queued",
 		},
 		{
 			Name: "postfix.qmgr.spool_used_bytes", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "By", Cardinality: 2,
+			Unit: "By", Cardinality: 1,
 			Doc: "spool usage against spool_max_bytes",
 		},
 		{
@@ -327,7 +332,7 @@ func Families() []Family {
 			// second one is the incident: this is the series an alert on queue age
 			// fires from.
 			Name: "postfix.qmgr.queue_age_seconds", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "s", Cardinality: 2,
+			Unit: "s", Cardinality: 1,
 			Doc: "age of the oldest deferred message; 0 when the queue is clear",
 		},
 		{
@@ -342,7 +347,7 @@ func Families() []Family {
 		},
 		{
 			Name: "smtp.delivery.result_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 3,
+			Unit: "{message}", Cardinality: 4,
 			Doc: "message fate: delivered, deferred, bounced",
 		},
 		{
@@ -355,12 +360,12 @@ func Families() []Family {
 			// turned into a rate, so the pair is drawn together from the same
 			// mailbox sessions.
 			Name: "dovecot.imap.login.attempts", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{attempt}", Cardinality: 2,
+			Unit: "{attempt}", Cardinality: 1,
 			Doc: "IMAP authentication attempts, one per mailbox session",
 		},
 		{
 			Name: "dovecot.imap.login.failures", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{failure}", Cardinality: 2,
+			Unit: "{failure}", Cardinality: 1,
 			Doc: "login failures on Monday morning; failures/attempts is the rate",
 		},
 		{
@@ -368,7 +373,7 @@ func Families() []Family {
 			// received counter and a delivered counter it is only inferable from a
 			// queue that does not move, which is a much weaker signal.
 			Name: "postfix.smtpd.messages_received_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 2,
+			Unit: "{message}", Cardinality: 1,
 			Doc: "messages the MTA accepted for delivery, campaign and ordinary mail together",
 		},
 		{
@@ -377,7 +382,7 @@ func Families() []Family {
 			// rather than a success counter that flatlines and says nothing about
 			// why: on Saturday `sent` stops and `deferred` takes over.
 			Name: "postfix.local.status_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 4,
+			Unit: "{message}", Cardinality: 2,
 			Doc: "mailbox delivery by fate: sent or deferred; their ratio is the delivery SLI",
 		},
 		{
