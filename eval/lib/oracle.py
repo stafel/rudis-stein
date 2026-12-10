@@ -100,6 +100,10 @@ DEFECTS = {
     "queue_drains_when_healthy": "A healthy week never shows a backlog, so 'stuck' is unmeasurable",
     "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
     "golden_signals_per_tier": "A service in the request path has no server-side golden signals",
+    "provider_classes_are_distinguishable": "Every provider is merged into one rate",
+    "tempfail_has_log_evidence": "The counter reports 4xx answers that no log explains",
+    "queue_split_partitions": "The queue cannot be split into stuck and moving",
+    "acceptance_streams_are_split": "Submission and inbound mail are one undifferentiated stream",
     "failure_has_a_denominator": "A failure counter has nothing to be a rate of",
     "login_failures_track_the_mail_outage": "The customer-side face of the incident is invisible",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
@@ -240,6 +244,16 @@ class Oracle:
         series, _ = self.view.metrics.evaluate(expr, self.wh.start_ns, self.wh.end_ns,
                                                60 * timeutil.NS)
         return series
+
+    def _queue_total(self) -> list:
+        """postfix.qmgr.messages without a `queue` label: the whole queue.
+
+        The family now also carries mailq's split, and indexing an arbitrary one of
+        the resulting series would test the active queue and call it "the queue" -
+        which is the very mistake KI-19 was about.
+        """
+        return [s for s in self._series_any("postfix.qmgr.messages")
+                if not s.labels.get("queue")]
 
     def _spans(self, **kwargs) -> dict:
         return self.view.spans.search(start_ns=self.wh.start_ns, end_ns=self.wh.end_ns,
@@ -858,7 +872,7 @@ class Oracle:
     def check_headline_queue_depth(self, c: Check) -> None:
         """The queue metric called "messages" counts the whole queue"""
         c.category, c.severity = "misleading", "high"
-        total = self._series_any("postfix.qmgr.messages")
+        total = self._queue_total()
         deferred = self._series_any("postfix.qmgr.messages_deferred")
         if not total or not deferred:
             c.status = "skip"
@@ -881,7 +895,7 @@ class Oracle:
         c.category, c.severity = "wrong_data", "high"
         received = self._series_any("postfix.smtpd.messages_received_total")
         spool = self._series_any("postfix.qmgr.spool_used_bytes")
-        queue = self._series_any("postfix.qmgr.messages")
+        queue = self._queue_total()
         c.expected = ("a queue and a filesystem that respond to the mail passing through them: "
                       "a gauge that never moves while thousands of messages are queued is not "
                       "measuring the disk")
@@ -915,7 +929,7 @@ class Oracle:
     def check_queue_drains_when_healthy(self, c: Check) -> None:
         """A campaign with no fault queues and then drains"""
         c.category, c.severity = "misleading", "medium"
-        queue = self._series_any("postfix.qmgr.messages")
+        queue = self._queue_total()
         age = self._series_any("postfix.qmgr.queue_age_seconds")
         c.expected = ("a backlog that builds during the campaign and is gone by the end of the "
                       "week: a queue that never forms makes 'stuck' unmeasurable")
@@ -1674,6 +1688,132 @@ class Oracle:
             if drift > 30:
                 problems.append(f"the metric reset and the log line are {drift:.0f} story minutes "
                                 "apart, so they describe different restarts")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_provider_classes_are_distinguishable(self, c: Check) -> None:
+        """A hard block and a greylist are different events, not one aggregate rate"""
+        c.category, c.severity = "missing_data", "high"
+        att = self._series_any("smtp.delivery.provider_attempts_total")
+        c.expected = ("per-provider-class attempt, permfail and tempfail series, so a 4xx that "
+                      "means 'come back later' cannot be read as reputation damage and a "
+                      "greylisting receiver is not averaged into a hard block")
+        c.evidence = [{"query": "smtp.delivery.provider_attempts_total"},
+                      {"query": "smtp.delivery.provider_tempfail_total"},
+                      {"query": "smtp.delivery.provider_permfail_total"}]
+        if not att:
+            c.status = "fail"
+            c.actual = "no provider-class series at all"
+            c.detail = ("the delivery counters carry one aggregate rate, so 'which provider is "
+                        "refusing us, and is it a block or a greylist' is unanswerable")
+            return
+        classes = sorted({s.labels.get("provider.class", "") for s in att})
+        temp = self._series_end("smtp.delivery.provider_tempfail_total",
+                                {"provider.class": "greylist"}) or 0
+        perm = self._series_any("smtp.delivery.provider_permfail_total")
+        per_class = {s.labels.get("provider.class", ""): s.points[-1][1]
+                     for s in perm if s.points}
+        c.actual = (f"classes {classes}; greylist tempfail {temp:.0f}; "
+                    f"permfail {per_class}")
+        problems = []
+        if len(classes) < 2:
+            problems.append(f"only the class {classes} exists, so there is nothing to tell apart")
+        if temp <= 0:
+            problems.append("no 4xx is ever attributed to a greylisting provider, so the "
+                            "counter-example to 'every 4xx is reputation' is missing")
+        # The two blocking classes must differ, or the split is decoration: a
+        # greylister answers 4xx on the first contact and the hard blocker never
+        # does, so their permfail shares cannot be equal.
+        if len(per_class) >= 2 and temp > 0:
+            shares = {k: v / max(1.0, sum(per_class.values())) for k, v in per_class.items()}
+            spread = max(shares.values()) - min(shares.values())
+            if spread < 0.05:
+                problems.append("every blocking provider rejects the same share of its attempts, "
+                                "so the classes describe identical receivers")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_tempfail_has_log_evidence(self, c: Check) -> None:
+        """Every 4xx the counter reports has a line that says who said it"""
+        c.category, c.severity = "contradiction", "high"
+        temp = self._series_end("smtp.delivery.provider_tempfail_total",
+                               {"provider.class": "greylist"}) or 0
+        grey = self._log_count('{service_name="mail01"} |~ "4\\.2\\.0|Greylisted"')
+        c.expected = "a 4xx in the counters is also a 4xx in the log, with the host and the DSN"
+        c.evidence = [{"query": "smtp.delivery.provider_tempfail_total"},
+                      {"query": '{service_name="mail01"} |~ "Greylisted"'}]
+        c.actual = f"counter {temp:.0f}, log lines {grey}"
+        if temp <= 0:
+            c.status = "skip"
+            c.detail = "no transient provider failures in this capture"
+            return
+        # Matching counts exactly is impossible: the log is sampled by --volume and
+        # thinned by a stride. Zero evidence for a non-zero counter is the defect.
+        c.status = "pass" if grey > 0 else "fail"
+        c.detail = "" if grey else (
+            "a counter reports 4xx answers that no log line explains, and the honest reading of "
+            "an unexplained 4xx is 'we are blacklisted'")
+
+    def check_queue_split_partitions(self, c: Check) -> None:
+        """The queue splits by name and the parts add up to the whole"""
+        c.category, c.severity = "contradiction", "high"
+        rows = self.wh.conn.execute(
+            "SELECT labels, value FROM metric_points WHERE name = 'postfix.qmgr.messages'"
+            " AND labels LIKE '%queue%'").fetchall()
+        c.expected = ("postfix.qmgr.messages carries mailq's own split (active, deferred, "
+                      "incoming) and the parts never exceed the unlabelled total")
+        c.evidence = [{"query": "postfix.qmgr.messages"},
+                      {"query": 'postfix.qmgr.messages{queue="deferred"}'}]
+        queues = {json.loads(labels or "{}").get("queue") for labels, _ in rows}
+        queues.discard(None)
+        total = self._series_any("postfix.qmgr.messages")
+        unlabelled = [s for s in total if not s.labels.get("queue")]
+        c.actual = f"queue names {sorted(queues)}"
+        problems = []
+        if not queues:
+            problems.append("no queue-name dimension: 'the queue is 6 600' cannot be turned into "
+                            "'is it stuck or moving'")
+        if {"active", "deferred"} - queues:
+            problems.append("missing " + ", ".join(sorted({"active", "deferred"} - queues)))
+        if unlabelled:
+            by_time: dict[int, dict[str, float]] = {}
+            for s in total:
+                q = s.labels.get("queue")
+                for t, v in s.points:
+                    by_time.setdefault(t, {})[q or "_total"] = v
+            over = [t for t, d in by_time.items()
+                    if "_total" in d and
+                    d.get("active", 0) + d.get("deferred", 0) + d.get("incoming", 0) > d["_total"] + 1]
+            if over:
+                problems.append(f"the split exceeds the total at {len(over)} timestamps")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_acceptance_streams_are_split(self, c: Check) -> None:
+        """Submission and inbound mail are different streams on the same server"""
+        c.category, c.severity = "missing_data", "high"
+        series = self._series_any("postfix.smtpd.messages_received_total")
+        origins = {s.labels.get("origin", "") for s in series}
+        c.expected = ("the accepted messages split by origin - submission (the shop's relay) vs "
+                      "inbound (the outside world) - and the parts sum to the total, so a "
+                      "delivery change can be attributed to the stream it broke")
+        c.evidence = [{"query": 'postfix.smtpd.messages_received_total{origin="submission"}'},
+                      {"query": 'postfix.smtpd.messages_received_total{origin="inbound"}'}]
+        c.actual = f"origins {sorted(origins)}"
+        problems = []
+        if not {"submission", "inbound"} <= origins:
+            problems.append("no submission/inbound split: a policy change aimed at the campaign "
+                            "cannot be shown to starve the shop's own mail")
+        # The partition, exactly like the queue split.
+        by_time: dict[int, dict[str, float]] = {}
+        for s in series:
+            o = s.labels.get("origin", "")
+            for t, v in s.points:
+                by_time.setdefault(t, {})[o] = v
+        skew = [t for t, d in by_time.items()
+                if "all" in d and abs(d.get("submission", 0) + d.get("inbound", 0) - d["all"]) > 2]
+        if skew:
+            problems.append(f"the two origins do not sum to the total at {len(skew)} timestamps")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
 

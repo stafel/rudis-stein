@@ -13,7 +13,8 @@ import (
 func TestMailServerReportsWhatItReceivesAndDelivers(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
-	received := findSeries(rec, "postfix.smtpd.messages_received_total", nil)
+	received := findSeries(rec, "postfix.smtpd.messages_received_total",
+		map[string]string{"origin": "all"})
 	delivered := findSeries(rec, "postfix.local.status_total",
 		map[string]string{"status": "sent"})
 	if len(received) == 0 || len(delivered) == 0 {

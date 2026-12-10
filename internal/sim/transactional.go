@@ -206,6 +206,10 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 	tx := transactionalKind(kind)
 	seq := e.txSent
 	e.txSent++
+	// The relay submits on the shop's behalf, so this is a submission in the MTA's
+	// own accounting: same port, same sender, and the first thing a delivery
+	// policy change breaks.
+	e.relaySubmissions++
 
 	key := func(parts ...string) []string {
 		return append([]string{"tx", strconv.Itoa(seq)}, parts...)

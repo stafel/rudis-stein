@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rudisstein/shop-sim/internal/emit"
+
 	"github.com/rudisstein/shop-sim/internal/model"
 )
 
@@ -14,7 +16,7 @@ import (
 func TestQueueHeadlineIsNotZero(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
-	total := findSeries(rec, "postfix.qmgr.messages", nil)
+	total := totalQueueSeries(rec)
 	deferred := findSeries(rec, "postfix.qmgr.messages_deferred", nil)
 	if len(total) == 0 || len(deferred) == 0 {
 		t.Fatal("the queue series are missing")
@@ -45,8 +47,12 @@ func TestQueueMovesInBothVariants(t *testing.T) {
 		rec, _ := runScenario(t, runConfig{variant: variant})
 
 		spool := findSeries(rec, "postfix.qmgr.spool_used_bytes", nil)
-		received := findSeries(rec, "postfix.smtpd.messages_received_total", nil)
-		queue := findSeries(rec, "postfix.qmgr.messages", nil)
+		// origin="all" is the whole acceptance stream; the two labelled siblings
+		// split it, and indexing an arbitrary one of the three would test a third
+		// of the traffic.
+		received := findSeries(rec, "postfix.smtpd.messages_received_total",
+			map[string]string{"origin": "all"})
+		queue := totalQueueSeries(rec)
 		if len(spool) == 0 || len(received) == 0 || len(queue) == 0 {
 			t.Fatalf("%s: the queue, the spool or the inbound counter is missing", variant)
 		}
@@ -74,7 +80,7 @@ func TestQueueMovesInBothVariants(t *testing.T) {
 func TestHealthyCampaignDrains(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "clean-run"})
 
-	queue := findSeries(rec, "postfix.qmgr.messages", nil)
+	queue := totalQueueSeries(rec)
 	if len(queue) < 20 {
 		t.Fatalf("only %d queue samples", len(queue))
 	}
@@ -433,6 +439,19 @@ func TestExporterDescriptorsAreItsOwn(t *testing.T) {
 	if maxValue(qmgr) <= maxValue(open) {
 		t.Fatal("Postfix's queue manager never exceeds the exporter's own descriptor count")
 	}
+}
+
+// totalQueueSeries is postfix.qmgr.messages without a `queue` label: the whole
+// queue, which is what the arithmetic tests want. The labelled siblings are
+// mailq's own split and must not be summed into it.
+func totalQueueSeries(rec *recorder) []emit.Metric {
+	var out []emit.Metric
+	for _, m := range rec.metrics {
+		if m.Name == "postfix.qmgr.messages" && m.Attrs["queue"] == "" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // lastValueAt reports the last value of a gauge at or before ts.

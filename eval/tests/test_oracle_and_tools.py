@@ -389,3 +389,92 @@ def test_documented_judge_shape_is_untouched():
     payload = {"scores": {"timeline": 4}, "finding_verdicts": [{"index": 0}], "summary": "ok"}
     assert _normalise(payload, errors) == payload
     assert not errors
+
+
+def _checks(tmp_path, metrics, logs=(), name="capture"):
+    import sys
+    from pathlib import Path as P
+
+    from conftest import write_capture
+
+    sys.path.insert(0, str(P(__file__).resolve().parent.parent))
+    from lib import oracle
+    from lib.capture import build
+    from lib.warehouse import WarehouseView
+
+    cap = write_capture(tmp_path / name, metrics, list(logs), [])
+    wh = build(cap, tmp_path / f"{name}.db")
+    try:
+        return {c.id: c for c in oracle.run(WarehouseView(wh))}
+    finally:
+        wh.close()
+
+
+def test_merged_providers_fail_the_class_check(tmp_path):
+    """One aggregate delivery rate is the mistake the split exists to prevent.
+
+    A student who alerts on "the remote rejection rate" cannot tell a hard block
+    from a greylisting hold: the first is a reputation problem on Saturday, the
+    second is normal SMTP flow control. Without the class dimension the data
+    cannot teach the difference, so the check has to fail.
+    """
+    from conftest import metric
+
+    metrics = metric("smtp.delivery.attempts_total", "mail01", unit="{attempt}",
+                     labels={"code": "550"}, points=[(0, 0), (15, 90), (30, 180)])
+    checks = _checks(tmp_path, metrics)
+    assert checks["O-provider-classes-are-distinguishable"].status == "fail"
+
+
+def test_tempfail_without_log_evidence_fails(tmp_path):
+    """A 4xx counter with no line explaining it reads as 'we are blacklisted'."""
+    from conftest import metric
+
+    metrics = metric("smtp.delivery.provider_tempfail_total", "mail01", unit="{attempt}",
+                     labels={"provider.class": "greylist"}, points=[(0, 0), (15, 40), (30, 90)])
+    metrics += metric("smtp.delivery.provider_attempts_total", "mail01", unit="{attempt}",
+                      labels={"provider.class": "greylist"}, points=[(0, 0), (15, 90), (30, 180)])
+    checks = _checks(tmp_path, metrics)
+    check = checks["O-tempfail-has-log-evidence"]
+    assert check.status == "fail"
+    assert "blacklisted" in check.detail
+
+
+def test_unsplit_queue_fails_the_partition_check(tmp_path):
+    """'The queue is 6 600' without a queue name cannot say whether it moves."""
+    from conftest import metric
+
+    metrics = metric("postfix.qmgr.messages", "mail01", mtype="gauge", unit="{message}",
+                     points=[(0, 0), (15, 3000), (30, 6600)])
+    metrics += metric("postfix.qmgr.messages_deferred", "mail01", mtype="gauge",
+                      unit="{message}", labels={"queue": "deferred"},
+                      points=[(0, 0), (15, 3000), (30, 6600)])
+    checks = _checks(tmp_path, metrics)
+    check = checks["O-queue-split-partitions"]
+    assert check.status == "fail"
+    assert "stuck or moving" in check.detail
+
+
+def test_unsplit_acceptance_stream_fails(tmp_path):
+    """Merging submission and inbound hides which stream a policy change broke."""
+    from conftest import metric
+
+    metrics = metric("postfix.smtpd.messages_received_total", "mail01", unit="{message}",
+                     points=[(0, 0), (15, 6000), (30, 12400)])
+    checks = _checks(tmp_path, metrics)
+    check = checks["O-acceptance-streams-are-split"]
+    assert check.status == "fail"
+    assert "starv" in check.detail
+
+
+def test_single_tier_fails_the_golden_signal_check(tmp_path):
+    """A tier in the request path with no server-side signals is unmeasurable."""
+    from conftest import metric
+
+    metrics = metric("http.server.request.duration", "shop-web", mtype="histogram", unit="s",
+                     labels={"http.route": "/", "http.response.status_code": "200"},
+                     hist=([0.1, 1], [1, 1, 0], 2, 0.4), points=[(0, None)])
+    checks = _checks(tmp_path, metrics)
+    check = checks["O-golden-signals-per-tier"]
+    assert check.status == "fail"
+    assert "checkout" in check.detail and "customer-account" in check.detail

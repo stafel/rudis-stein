@@ -121,6 +121,10 @@ type engine struct {
 	// The account area's own denominators, distinct from the mailbox sessions
 	// above: this is the *web* sign-in, a different system from IMAP. Failures are
 	// a share of attempts, so both are counted.
+	// relaySubmissions counts the ordinary transactional messages the relay handed
+	// to the MTA, so `origin="submission"` covers the shop's own mail and not only
+	// the campaign.
+	relaySubmissions   float64
 	acctLoginAttempts  float64
 	acctLoginFailures  float64
 	acctPasswordResets float64
@@ -561,6 +565,19 @@ func (e *engine) routeUpstream(route string, idx string) string {
 	}
 }
 
+// theGreylistDomain is the blocked domain whose provider greylists: the odd one
+// out of the blocking pair. The two are deliberately different kinds of receiver,
+// because merging them is the mistake the exercise wants a student to make.
+func theGreylistDomain(blocked []string) string {
+	if len(blocked) > 1 {
+		return blocked[1]
+	}
+	if len(blocked) == 1 {
+		return blocked[0]
+	}
+	return "gmx.ch"
+}
+
 // mailLogs writes the MTA's own view: terse, vendor style, no trace ids.
 func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev *tickEvents) {
 	m := model.ServiceMail01
@@ -684,6 +701,50 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 			addr, domain := e.recipient(k)
 			e.rejectionLine(m, at, e.world.SubmitStory(k), k, addr, domain, outcome, sev, emitted, ev)
 			emitted++
+		}
+	}
+
+	// Transient deferrals carry a line of their own. They used to exist only as a
+	// counter, so `attempts_total{code="450"}` climbed with nothing in the log to
+	// explain who answered 4xx and why - and the honest reading of an unexplained
+	// 4xx is "we are blacklisted", which is the wrong answer twice over: a
+	// greylisting hold and a full mailbox are neither permanent nor reputation.
+	if d := cur.TempByClass[providerGreylist] - prev.TempByClass[providerGreylist]; d >= 1 {
+		lines := int(d)
+		if lines > 4 {
+			lines = 4 // the hold is background, not the incident
+		}
+		stride := e.mailLogStride()
+		for k := 0; k < lines; k++ {
+			domain := theGreylistDomain(e.sc.Cast.BlockedDomains)
+			seq := int(cur.Recipients[recipBlocked]) - k
+			if seq < 0 {
+				seq = 0
+			}
+			if seq%stride != 0 {
+				// The same stride the accept lines use: a 4xx may only name a
+				// message whose "queued as" line the student can actually find.
+				continue
+			}
+			addr, _ := e.recipient(seq)
+			// The id is the one the "queued as" line carried, so a 450 can be
+			// followed back to its submission exactly like a 550 can. Inventing a
+			// fresh id here would make the 4xx the one rejection a student cannot
+			// correlate.
+			submitted := e.world.SubmitStory(seq)
+			ev.logs = append(ev.logs, emit.Log{
+				Service: m, Time: e.eventTime(at, worldStep, e.rng, "grey",
+					int64(at/time.Minute), strconv.Itoa(k)),
+				Severity: "INFO",
+				Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=0, delays=0.4/0/0/0, dsn=4.2.0, status=deferred (host %s[%s] said: %s (in reply to RCPT TO command))",
+					e.queueID(submitted, seq), addr, domain, mxIP(e.rng, domain), domain,
+					mxIP(e.rng, domain), greylistCode),
+				Attrs: emit.Attrs("smtp.status", "deferred", "smtp.status_code", "450",
+					"dsn.class", "4.2.0", "remote.domain", domain,
+					"email.queue_id", e.queueID(submitted, seq),
+					"provider.class", ProviderClasses[providerGreylist],
+					"queue", "deferred", "host.name", e.sc.Cast.MailHost),
+			})
 		}
 	}
 
@@ -1877,12 +1938,29 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 	})
 
 	// --- MTA ------------------------------------------------------------------
+	// The shop's own relay submits on the same port as the campaign, so the two are
+	// one stream on the wire and two streams in the accounting.
+	submissionTotal := float64(cur.Submission) + e.relaySubmissions
 	out = append(out,
 		// The headline queue depth: everything in the queue, not only what is in
 		// flight. A student who queries this one gets the queue, not a zero.
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueTotal),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		// `mailq`'s own split, and the one that makes the mistake visible: the
+		// deferred queue is what is stuck, the active queue is what is moving, and
+		// the two together are the newsletter's backlog. A single total cannot say
+		// which, and it cannot show that the campaign's deferred messages are what
+		// starve the shop's submissions.
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueByQueue[queueActive]),
+			Attrs: map[string]string{"queue": Queues[queueActive], "host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueByQueue[queueDeferred]),
+			Attrs: map[string]string{"queue": Queues[queueDeferred], "host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages", Unit: "{message}",
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueByQueue[queueIncoming]),
+			Attrs: map[string]string{"queue": Queues[queueIncoming], "host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.messages_deferred", Unit: "{message}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.QueueDeferred),
 			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},
@@ -1911,6 +1989,33 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 				Attrs: map[string]string{"code": code, "host.name": e.sc.Cast.MailHost},
 			})
 		}
+	}
+	// The same attempts, labelled by what kind of receiver answered them. This is
+	// the dimension the aggregate deliberately cannot carry (a per-domain counter
+	// has unbounded cardinality) and the one an operator needs: a hard block and a
+	// greylist are the same 5xx/4xx rate and completely different pages. Each
+	// class reports from the first scrape - a class that appears only once it has
+	// fired arrives holding a total nobody measured.
+	for c := 0; c < numProviderClasses; c++ {
+		class := ProviderClasses[c]
+		out = append(out,
+			emit.Metric{Service: model.ServiceMail01, Name: "smtp.delivery.provider_attempts_total",
+				Unit: "{attempt}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+				Value: cur.AttemptsByClass[c],
+				Attrs: map[string]string{"provider.class": class, "host.name": e.sc.Cast.MailHost}},
+			// Rejections that mean "not you": IP reputation or sender policy.
+			emit.Metric{Service: model.ServiceMail01, Name: "smtp.delivery.provider_permfail_total",
+				Unit: "{attempt}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+				Value: cur.PermByClass[c],
+				Attrs: map[string]string{"provider.class": class, "host.name": e.sc.Cast.MailHost}},
+			// 4xx answers. A greylisting hold and a full mailbox both land here, and
+			// neither is reputation damage - which is exactly why they are counted
+			// apart from the permanent failures.
+			emit.Metric{Service: model.ServiceMail01, Name: "smtp.delivery.provider_tempfail_total",
+				Unit: "{attempt}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+				Value: cur.TempByClass[c],
+				Attrs: map[string]string{"provider.class": class, "host.name": e.sc.Cast.MailHost}},
+		)
 	}
 	// One outcome per message, plus the queue it is sitting in. The `queue` label
 	// is what makes the counter comparable with the gauge: the deferred gauge
@@ -1963,9 +2068,28 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		// What arrived and what reached a mailbox. The incident's headline symptom
 		// is that delivery stops while mail keeps arriving, and without these two
 		// that is only inferable from a queue that does not move.
-		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total", Unit: "{message}",
-			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Inbound,
-			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+		//
+		// Split by origin, because the two streams share nothing but the MTA: a
+		// submission comes from the shop's own relay on 587, inbound mail from the
+		// outside world on 25. A delivery policy aimed at the campaign hits the
+		// first one, and the shop's order confirmations stop with it - which is
+		// invisible in an aggregate count.
+		// The three series partition rather than overlap: submission + inbound is
+		// the whole acceptance stream, so a student can add them up and get the
+		// aggregate back. A total that is not the sum of its parts is worse than no
+		// total, because it makes the split look decorative.
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total",
+			Unit: "{message}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: submissionTotal + float64(cur.InboundMTA),
+			Attrs: map[string]string{"origin": "all", "host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total",
+			Unit: "{message}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: submissionTotal,
+			Attrs: map[string]string{"origin": "submission", "host.name": e.sc.Cast.MailHost}},
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.smtpd.messages_received_total",
+			Unit: "{message}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: float64(cur.InboundMTA),
+			Attrs: map[string]string{"origin": "inbound", "host.name": e.sc.Cast.MailHost}},
 		// Local delivery has two fates, and they partition what it was asked to
 		// do: `sent` is a mailbox write, `deferred` is one that could not happen.
 		// A success ratio is a division of these two, which is what makes "no new

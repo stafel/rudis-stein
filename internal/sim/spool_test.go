@@ -71,7 +71,7 @@ func TestSpoolAndQueueDescribeOneDisk(t *testing.T) {
 func TestQueueBytesPriceTheQueue(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
-	total := findSeries(rec, "postfix.qmgr.messages", nil)
+	total := totalQueueSeries(rec)
 	queue := findSeries(rec, "postfix.qmgr.queue_bytes", nil)
 	if len(total) == 0 || len(queue) != len(total) {
 		t.Fatal("the queue series are not aligned")

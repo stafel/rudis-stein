@@ -323,8 +323,8 @@ func Families() []Family {
 			// in-flight count alone reads as "the queue is empty" while thousands
 			// of messages sit deferred, which is the worst possible headline.
 			Name: "postfix.qmgr.messages", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{message}", Cardinality: 1,
-			Doc: "total queue depth, every queue combined (postqueue -p)",
+			Unit: "{message}", Cardinality: 4,
+			Doc: "queue depth; the unlabelled total plus mailq's active/deferred/incoming split",
 		},
 		{
 			Name: "postfix.qmgr.messages_deferred", Service: ServiceMail01, Instrument: Gauge,
@@ -388,8 +388,8 @@ func Families() []Family {
 			// received counter and a delivered counter it is only inferable from a
 			// queue that does not move, which is a much weaker signal.
 			Name: "postfix.smtpd.messages_received_total", Service: ServiceMail01, Instrument: Counter,
-			Unit: "{message}", Cardinality: 1,
-			Doc: "messages the MTA accepted for delivery, campaign and ordinary mail together",
+			Unit: "{message}", Cardinality: 3,
+			Doc: "accepted messages by origin: submission (the shop's relay) vs inbound (outside)",
 		},
 		{
 			// The mailbox-delivery fates. `sent` over the total is the delivery
@@ -473,6 +473,26 @@ func Families() []Family {
 			Name: "customer.account.password_reset.requested", Service: ServiceCustomerAccount,
 			Instrument: Counter, Unit: "{request}", Cardinality: 1,
 			Doc: "reset requests, each of which is a message for mail-relay to deliver",
+		},
+		{
+			// The remote side, split into the only three classes an exporter can
+			// honestly report: a hard block, a greylist, and a receiver that
+			// accepts. Aggregating them hides that a 4xx from a greylister is not
+			// reputation damage, which is the mistake these series exist to make
+			// possible.
+			Name: "smtp.delivery.provider_attempts_total", Service: ServiceMail01,
+			Instrument: Counter, Unit: "{attempt}", Cardinality: 3,
+			Doc: "every transaction by provider class; the denominator of the two failure series",
+		},
+		{
+			Name: "smtp.delivery.provider_permfail_total", Service: ServiceMail01,
+			Instrument: Counter, Unit: "{attempt}", Cardinality: 3,
+			Doc: "rejections that mean this sender's reputation or policy: 550 5.7.1",
+		},
+		{
+			Name: "smtp.delivery.provider_tempfail_total", Service: ServiceMail01,
+			Instrument: Counter, Unit: "{attempt}", Cardinality: 3,
+			Doc: "4xx answers that are not reputation: a greylisting hold or a full mailbox",
 		},
 		{
 			// Descriptor pressure rises with the queue: the usual "too many open

@@ -78,6 +78,46 @@ const greyShare = 0.012
 // next attempt: the classic five-minute window.
 const greyHoldSteps = 5
 
+// Postfix queue names, in `mailq` order. The split matters because they are not
+// interchangeable: an active queue is work in progress, a deferred queue is work
+// that has failed at least once, and incoming is mail that has not been routed.
+// A single "messages" number cannot tell a stalled server from a busy one.
+const (
+	queueActive = iota
+	queueDeferred
+	queueIncoming
+	numQueues
+)
+
+// Queues are the label values for postfix.qmgr.messages{queue}.
+var Queues = [numQueues]string{"active", "deferred", "incoming"}
+
+// Provider classes. This is the only dimension the delivery counters may carry
+// about the *remote* side, and it is deliberately a closed three-value enum
+// rather than a domain label: a per-domain counter has unbounded cardinality in
+// production and no exporter reports it. The label exists because the four
+// blocking outcomes are not interchangeable - a hard block and a greylist look
+// identical in an aggregate rate and completely different in an alert, which is
+// the mistake the delivery counters have to make possible.
+const (
+	providerBlocklist = iota // refuses this sender's IP outright, 550 on every attempt
+	providerGreylist         // says 4xx first and means "come back later", then blocks
+	providerOpen             // accepts
+	numProviderClasses
+)
+
+// ProviderClasses are the label values for provider.class.
+var ProviderClasses = [numProviderClasses]string{"blocklist", "greylist", "open"}
+
+// greylistCode is what a greylisting receiver answers on the first contact: a
+// 4xx with a DSN class that says "temporary", not "policy". It is the exact
+// counter-example to "every 4xx from a provider is reputation damage".
+const greylistCode = "450 4.2.0 Greylisted, try again later"
+
+// mailboxFullCode is a per-recipient condition: the mailbox is over quota, which
+// is neither this sender's reputation nor a permanent policy decision.
+const mailboxFullCode = "452 4.2.2 Mailbox full"
+
 // Postfix daemons whose descriptor table the postfix exporter reads. A real
 // exporter reports each process group separately, because their limits and their
 // usage differ by an order of magnitude: master holds sockets, qmgr holds a
@@ -198,6 +238,20 @@ type Snapshot struct {
 	// in flight or waiting. The active count alone reads as "queue empty" while
 	// thousands of messages are stuck.
 	QueueTotal int
+	// QueueByQueue is `mailq`'s own split by queue name: active messages are being
+	// delivered now, deferred ones are waiting for another attempt, incoming is
+	// mail that has arrived but has not been routed yet. Without the split, "the
+	// queue is 6 600" cannot be turned into the question that matters - is it
+	// stuck, or is it moving - and a single aggregate cannot show that the
+	// newsletter's queue is starving the transactional one.
+	QueueByQueue [numQueues]int
+	// Submission and inbound are the two streams the MTA accepts on different
+	// ports: submissions come from the shop's own relay and are what a settings
+	// change hurts first; inbound is mail from outside. Merging them is how a
+	// delivery change gets made "to fix the queue" and quietly stops the shop's
+	// order confirmations.
+	Submission int
+	InboundMTA int
 	// QueueAge is how long the oldest deferred message has been waiting, which is
 	// the signal that turns "the queue never drains" into an alert.
 	QueueAge  float64 // seconds
@@ -230,6 +284,14 @@ type Snapshot struct {
 	// the queue gauge counts.
 	DeferredTransient float64
 	PermanentErrors   float64 // cumulative 550 answers
+	// Attempts and permanent rejections per provider class. The split is what
+	// makes "which provider is refusing us, and how" answerable; an aggregate
+	// rate cannot tell a greylist from a blocklist.
+	AttemptsByClass [numProviderClasses]float64
+	PermByClass     [numProviderClasses]float64
+	// TempByClass counts the 4xx answers that are *not* reputation: a greylisting
+	// hold, or a full mailbox. They are attempts, not fates.
+	TempByClass [numProviderClasses]float64
 
 	// Node level
 	FilesystemAvail int64
@@ -446,15 +508,25 @@ func (w *World) integrate() {
 		spoolFull    bool
 		localBlocked bool
 
+		// attempts and answers per provider class
+		attemptsByClass [numProviderClasses]float64
+		permByClass     [numProviderClasses]float64
+		tempByClass     [numProviderClasses]float64
+
 		// cumulative counters
 		cpuSeconds float64
 		cpuByCore  [numCPUs][numCPUModes]float64
 		sends      float64
-		inbound    float64
-		delivered  float64
-		bounced    float64
-		deferred   float64
-		perm550    float64
+		// submissions is what the shop handed over (the campaign); external is what
+		// arrived from outside. They come in on different ports from different
+		// senders, and a delivery-policy change hurts the first one first.
+		submissions float64
+		external    float64
+		inbound     float64
+		delivered   float64
+		bounced     float64
+		deferred    float64
+		perm550     float64
 		// deferredStuck counts the messages that are in the deferred queue because a
 		// permanent error stopped them. It is the population the queue gauge
 		// describes, so the two can be put next to each other; greylisting and
@@ -547,6 +619,7 @@ func (w *World) integrate() {
 			campaignLeft -= sendsThisStep
 			sends += sendsThisStep
 			inbound += sendsThisStep
+			submissions += sendsThisStep
 		}
 		newBlocked[i] = blockedQueued
 		if firstBlockedAt < 0 && blockedQueued > 0 {
@@ -555,14 +628,51 @@ func (w *World) integrate() {
 
 		// ---- the MTA honouring (or ignoring) a permanent 550 ---------------------------
 		// Counts the messages that reach a ladder step during this integration step.
-		// Analytic, so thousands of stuck messages stay O(steps).
+		// Analytic, so thousands of stuck messages stay O(steps). The ladder index
+		// matters: step 0 is the first retry, which is where a greylisting receiver
+		// answers 4xx instead of 5xx.
 		retriesThisStep := float64(0)
-		for _, delay := range retryLadder {
+		firstRetry := float64(0)
+		for step, delay := range retryLadder {
 			lag := int(delay / worldStep)
 			if i-lag-1 < 0 {
 				continue
 			}
-			retriesThisStep += newBlocked[i-lag] - newBlocked[i-lag-1]
+			// Clamped per rung: a variant that honours the rejection clears the
+			// blocked set, so a rung's delta can be negative. Negative retries are
+			// not a thing, and a counter built from them would fall.
+			n := newBlocked[i-lag] - newBlocked[i-lag-1]
+			if n < 0 {
+				n = 0
+			}
+			retriesThisStep += n
+			if step == 0 {
+				firstRetry = n
+			}
+		}
+		// The two blocking domains split the blocked recipients evenly, and they
+		// are different kinds of block. Counting them apart is what makes "which
+		// provider, and how" answerable; an aggregate rate cannot tell a greylist
+		// from a blocklist.
+		const half = 0.5
+		// Clamped, because a variant that *honours* the rejection empties the
+		// blocked set every step: a negative delta there is "the queue was cleared",
+		// not negative traffic, and a counter may never go backwards.
+		firstSendsThisStep := float64(0)
+		if i > 0 {
+			if d := newBlocked[i] - newBlocked[i-1]; d > 0 {
+				firstSendsThisStep = d
+			}
+		}
+		attemptsByClass[providerBlocklist] += firstSendsThisStep*half + retriesThisStep*half
+		attemptsByClass[providerGreylist] += firstSendsThisStep*half + retriesThisStep*half
+		// A greylisting receiver answers the first contact with a 4xx and only
+		// refuses on the retry, so the 450 arrives *before* the 550 - which is the
+		// order a dashboard that merges the providers destroys.
+		tempByClass[providerGreylist] += firstSendsThisStep * half
+		permByClass[providerBlocklist] += retriesThisStep * half
+		if perm := retriesThisStep * half; perm > firstRetry*half {
+			permByClass[providerGreylist] += perm - firstRetry*half
 		}
 
 		switch fault {
@@ -582,6 +692,7 @@ func (w *World) integrate() {
 				bounced += blockedQueued
 				campBounced += blockedQueued
 				inbound += blockedQueued
+				external += blockedQueued // backscatter arrives from outside
 				queued -= blockedQueued
 				blockedQueued = 0
 			}
@@ -613,6 +724,7 @@ func (w *World) integrate() {
 		grey := n * greyShare
 		deferred += grey
 		inbound += grey
+		external += grey // a greylisted message comes back as inbound mail
 		// Nothing is left in a hold when the capture ends: a five-minute retry that
 		// would have expired after the last scrape is an artefact of where the
 		// window closes, not a fact about the system. Without this the control
@@ -656,10 +768,12 @@ func (w *World) integrate() {
 		if localBlocked {
 			// Nothing can be written to the spool: every inbound local message defers.
 			inbound += rate * dt
+			external += rate * dt
 			deferred += rate * dt
 			localDeferred += rate * dt
 		} else {
 			inbound += rate * dt
+			external += rate * dt
 			localDelivered += rate * dt
 		}
 
@@ -960,6 +1074,27 @@ func (w *World) integrate() {
 		// but ceil(queued + transient) and ceil(blockedQueued + transient) need not
 		// be ordered.
 		s.QueueTotal = max(s.QueueDeferred, max(0, int(math.Ceil(queued+transientQueued))))
+		// `mailq`'s own split. The invariant that keeps it honest: the three queue
+		// names partition the total, so a student can add them up and get the
+		// headline back - which is what tells them the split is real and not three
+		// independent numbers.
+		s.QueueByQueue[queueActive] = s.QueueActive
+		s.QueueByQueue[queueDeferred] = s.QueueDeferred
+		// Incoming is mail that arrived and has not been routed: at most the
+		// in-flight handover, which is why it never carries the incident.
+		incoming := 0
+		if campaignLeft > 0 && !spoolFull {
+			incoming = 1
+		}
+		s.QueueByQueue[queueIncoming] = incoming
+		s.QueueTotal = max(s.QueueTotal,
+			s.QueueByQueue[queueActive]+s.QueueByQueue[queueDeferred]+incoming)
+		// Two acceptance streams, on different ports, from different senders. The
+		// shop's relay submits; the outside world delivers to the MX. A settings
+		// change aimed at the campaign hits the first one, and the shop's order
+		// confirmations stop with it.
+		s.Submission = int(math.Ceil(submissions))
+		s.InboundMTA = int(math.Ceil(external))
 		// The age belongs to the *queue*, not to one reason for being in it. A
 		// message inside a greylisting hold is deferred too, so a non-empty deferred
 		// queue reporting an age of zero is a contradiction - and it was one,
@@ -1003,6 +1138,13 @@ func (w *World) integrate() {
 		s.Replies[replyOK] = delivered
 		s.Replies[replyTempFail] = deferred
 		s.Replies[replyPermFail] = perm550
+		// An accepted delivery is an attempt that an open receiver answered 250 to,
+		// so the class is not empty and the three classes together account for every
+		// transaction the MTA made.
+		attemptsByClass[providerOpen] = delivered
+		s.AttemptsByClass = attemptsByClass
+		s.PermByClass = permByClass
+		s.TempByClass = tempByClass
 
 		s.Outcomes[outcomeDelivered] = delivered
 		// A message's fate: the deferred outcome is the one a permanent error
@@ -1214,7 +1356,25 @@ func cpuJitter(step int64, core int) float64 {
 	return (fdNoise(step*int64(numCPUs+1)+int64(core+1)) - 0.5) * 0.24
 }
 
-// DomainName maps a domain index to a hostname.
+// ProviderClass maps a recipient's domain to the class of receiver behind it. The
+// two blocking domains are deliberately different kinds of block: one refuses the
+// sender's IP on the first attempt, the other greylists first and refuses later.
+// Merging them into one rate is what hides the difference.
+func ProviderClass(domain string, sc *scenario.Scenario) int {
+	blocked := sc.Cast.BlockedDomains
+	for i, d := range blocked {
+		if d != domain {
+			continue
+		}
+		if i%2 == 1 {
+			return providerGreylist
+		}
+		return providerBlocklist
+	}
+	return providerOpen
+}
+
+// DomainName maps a domain index to a hostname.// DomainName maps a domain index to a hostname.
 func (w *World) DomainName(idx int) string {
 	f := w.facts
 	switch idx {
