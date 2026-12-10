@@ -47,7 +47,7 @@ func transactionalKind(kind string) txMail {
 	case model.MailOrderConfirmation:
 		return txMail{kind: kind, caller: model.ServiceCheckout, span: "POST /checkout", sizeBytes: 4980}
 	case model.MailPasswordReset:
-		return txMail{kind: kind, caller: model.ServiceCustomer, span: "send password reset", sizeBytes: 3120}
+		return txMail{kind: kind, caller: model.ServiceCustomerAccount, span: "send password reset", sizeBytes: 3120}
 	default:
 		return txMail{kind: model.MailTicketNotification, caller: model.ServiceShopAPI, span: "POST /api/v1/support", sizeBytes: 6400}
 	}
@@ -107,7 +107,7 @@ func (e *engine) customerLogs(at time.Duration, ts time.Time, ev *tickEvents, wh
 	user := fmt.Sprintf("kunde.%05d", e.rng.Intn(12000, key("user")...))
 	ms := 3 + e.rng.Intn(60, key("ms")...)
 	ev.logs = append(ev.logs, emit.Log{
-		Service:  model.ServiceCustomer,
+		Service:  model.ServiceCustomerAccount,
 		Time:     e.eventTime(at, worldStep, e.rng, "custlog", int64(at/time.Minute), strconv.Itoa(idx)),
 		Severity: "INFO",
 		Body: fmt.Sprintf("customer: %s user=%s duration=%dms ip=10.%d.%d.%d",

@@ -482,7 +482,7 @@ outgoing mail, and the newsletter is only the loudest part of it:
 |---|---|---|
 | `order_confirmation` | `checkout`, one per completed order | ~1/min while the shop is up |
 | `ticket_notification` | `shop-api`, after posting a ticket | follows the helpdesk |
-| `password_reset` | `customer` | a few per hour |
+| `password_reset` | `customer-account` | a few per hour |
 
 ```promql
 sum by (messaging_email_kind, smtp_outcome) (rate(messaging_client_messages_sent_total[5m]))

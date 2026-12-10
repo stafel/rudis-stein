@@ -18,17 +18,17 @@ type podProfile struct {
 // ticketing are absent on purpose: the mail server is a host and the helpdesk is
 // a bought SaaS, so neither is a pod.
 var podBase = map[string]podProfile{
-	model.ServiceShopWeb:    {cpu: 0.28, memMiB: 180},
-	model.ServiceShopAPI:    {cpu: 0.22, memMiB: 240},
-	model.ServiceCatalog:    {cpu: 0.10, memMiB: 120},
-	model.ServiceCart:       {cpu: 0.07, memMiB: 90},
-	model.ServiceCheckout:   {cpu: 0.06, memMiB: 140},
-	model.ServiceCustomer:   {cpu: 0.03, memMiB: 70},
-	model.ServiceNewsletter: {cpu: 0.04, memMiB: 320},
-	model.ServiceMailRelay:  {cpu: 0.02, memMiB: 60},
-	model.ServicePostgres:   {cpu: 0.42, memMiB: 1200},
-	model.ServiceDelivery:   {cpu: 0.01, memMiB: 200},
-	model.ServiceKubeState:  {cpu: 0.02, memMiB: 90},
+	model.ServiceShopWeb:         {cpu: 0.28, memMiB: 180},
+	model.ServiceShopAPI:         {cpu: 0.22, memMiB: 240},
+	model.ServiceCatalog:         {cpu: 0.10, memMiB: 120},
+	model.ServiceCart:            {cpu: 0.07, memMiB: 90},
+	model.ServiceCheckout:        {cpu: 0.06, memMiB: 140},
+	model.ServiceCustomerAccount: {cpu: 0.03, memMiB: 70},
+	model.ServiceNewsletter:      {cpu: 0.04, memMiB: 320},
+	model.ServiceMailRelay:       {cpu: 0.02, memMiB: 60},
+	model.ServicePostgres:        {cpu: 0.42, memMiB: 1200},
+	model.ServiceDelivery:        {cpu: 0.01, memMiB: 200},
+	model.ServiceKubeState:       {cpu: 0.02, memMiB: 90},
 }
 
 // podSample is one pod's container footprint at a scrape.

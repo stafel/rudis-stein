@@ -40,7 +40,7 @@ func TestRelayHasABaselineToSpikeFrom(t *testing.T) {
 	if len(callers) < 3 {
 		t.Fatalf("only %d callers besides the campaign: %v", len(callers), callers)
 	}
-	for _, want := range []string{model.ServiceCheckout, model.ServiceShopAPI, model.ServiceCustomer} {
+	for _, want := range []string{model.ServiceCheckout, model.ServiceShopAPI, model.ServiceCustomerAccount} {
 		if callers[want] == 0 {
 			t.Fatalf("%s never sends mail through the relay: %v", want, callers)
 		}

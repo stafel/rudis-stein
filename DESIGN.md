@@ -292,7 +292,8 @@ receive nothing since Saturday. Nothing about "internal mail stops" is scripted.
 ## 7. Signal inventory
 
 Services (all `service.name` values): `shop-web`, `shop-api`, `catalog`,
-`cart`, `checkout`, `customer`, `newsletter-worker`, `mail-relay` (the shop's
+`cart`, `checkout`, `customer-account` (the account area: web sign-in and
+password reset), `newsletter-worker`, `mail-relay` (the shop's
 SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 `ticketing` (helpdesk).
 
@@ -348,7 +349,7 @@ Log text is written as the system would write it, not as the postmortem would:
 |---|---|---|
 | `mail01` | everyday `postfix/smtpd`/`postfix/local`/`dovecot` traffic from the first minute, then the 550 retries (or, when the 550 is honoured, `status=bounced` plus one `postfix/bounce` DSN per message), the `452` rejects once the spool is full, and `ENOSPC` — all in the same terse vendor style | why the queue is stuck |
 | `ticketing` | `New ticket #8123 created: <subject>`, assignments and closes, one subject per customer complaint | that the subject is a symptom of something |
-| `customer` | `customer: login succeeded user=… duration=…ms`, `customer: password reset requested …` | anything about the mail it triggers |
+| `customer-account` | `customer-account: login succeeded user=… duration=…ms`, `customer-account: login failed reason=bad_credentials …`, `customer-account: password reset requested …` | anything about the mail it triggers |
 | `cart`, `catalog` | no application log — metrics and traces only (the instrumentation exists, the logging does not) | — |
 | `checkout` | an hourly `Stundenbericht` (orders, revenue, abandoned carts) and an `order-sync` line comparing its sequence with the ERP | that data was lost |
 | `mail-relay` | `send order_confirmation to <…> failed: 452 4.3.1 Insufficient system storage (will retry)` and nothing on success | that the spool is the reason, or that the MTA is at fault |
@@ -452,7 +453,7 @@ call:
 |---|---|---|
 | `newsletter campaign` (producer) | `newsletter-worker` | the batch job, `newsletter.recipients=12400`, `newsletter.mode`, message size; it stays open as long as the worker is handing messages over |
 | `SMTP submit` (client) | `mail-relay` | one submission per message (sampled at `span_sampling`), parented to the job, **status OK** — the MTA answered 250; `email.queue_id` matches the `queued as` line in the MTA log |
-| `POST /checkout`, `POST /api/v1/support`, `send password reset` | `checkout`, `shop-api`, `customer` | the ordinary request that sends a confirmation, ticket acknowledgement or reset; the request itself is `OK` |
+| `POST /checkout`, `POST /api/v1/support`, `send password reset` | `checkout`, `shop-api`, `customer-account` | the ordinary request that sends a confirmation, ticket acknowledgement or reset; the request itself is `OK` |
 | `SMTP submit` under those | `mail-relay` | the same submission span, but **`Error` with `smtp.status_code=452`** once the spool is full: the second correlation signal |
 | `newsletter test send` | `newsletter-worker` | the developer's own test message, one recipient |
 | `pipeline #1184` + stage jobs | `delivery` | build, push, roll out — all green |

@@ -12,9 +12,11 @@ to find, and "nothing was broken" is a valid, good answer.
 ## What you have
 
 The shop is `shop-web` / `shop-api` behind a load balancer, backed by
-PostgreSQL. Mail is a self-hosted Postfix/Dovecot server, `mail01`. Outgoing
-application mail goes through `mail-relay`, the shop's own SMTP client. CI/CD is
-`delivery`. The helpdesk product is `ticketing`.
+PostgreSQL, with `catalog`, `cart`, `checkout` and `customer-account` (the
+account area: web sign-in and password reset) as separate services. Mail is a
+self-hosted Postfix/Dovecot server, `mail01`. Outgoing application mail goes
+through `mail-relay`, the shop's own SMTP client. CI/CD is `delivery`. The
+helpdesk product is `ticketing`.
 
 Telemetry only: metrics, logs and traces, through the provided tools. You cannot
 log in to anything, read the source, or ask a colleague.

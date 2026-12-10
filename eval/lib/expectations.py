@@ -15,7 +15,7 @@ the contract.
 from __future__ import annotations
 
 SERVICES = [
-    "shop-web", "shop-api", "catalog", "cart", "checkout", "customer",
+    "shop-web", "shop-api", "catalog", "cart", "checkout", "customer-account",
     "newsletter-worker", "mail-relay", "mail01", "postgres", "delivery",
     "ticketing", "kube-state-metrics",
 ]

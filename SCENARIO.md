@@ -18,7 +18,8 @@ security report — are German. Students must handle both.
 | Company / shop | Rüdis Auto AG, `www.rudisauto.ch` (shop), `shop-api` behind it |
 | Mail infra | `mail01.rudisauto.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced**: no spans, only metrics and log lines without `trace_id` |
 | Shop SMTP path | `mail-relay` (the app's instrumented SMTP client wrapper) → `mail01`; the submissions are traced, the deliveries are not |
-| Ordinary mail | `mail-relay` sends order confirmations (`checkout`, one per order), ticket acknowledgements (`shop-api`) and password resets (`customer`): ~1.3 messages per active story minute, all week |
+| Ordinary mail | `mail-relay` sends order confirmations (`checkout`, one per order), ticket acknowledgements (`shop-api`) and password resets (`customer-account`): ~1.3 messages per active story minute, all week |
+| Shop services | `shop-web` (the storefront), `shop-api` (the order API behind it), `cart`, `checkout`, `catalog` (product data), `customer-account` (account area: web login and password reset). Each is a single-replica deployment in namespace `shop`, and each exports the HTTP golden signals — except `customer-account`, whose sign-in page is the one place a *shopper* interacts with the shop by name |
 | Newsletter | feature "Kunden-Newsletter", `newsletter-worker` batch job, deployed Friday evening as `v1.4.0` |
 | Recipients | **12 400** verified customers, 6 external domains + own domain |
 | Message | single message, **3.1 MB** (inline images), all recipients in `To:` (in the default preset) |

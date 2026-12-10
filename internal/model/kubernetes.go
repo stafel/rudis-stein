@@ -33,7 +33,7 @@ const ClusterNamespace = "shop"
 func PodServices() []string {
 	return []string{
 		ServiceShopWeb, ServiceShopAPI, ServiceCatalog, ServiceCart,
-		ServiceCheckout, ServiceCustomer, ServiceNewsletter, ServiceMailRelay,
+		ServiceCheckout, ServiceCustomerAccount, ServiceNewsletter, ServiceMailRelay,
 		ServicePostgres, ServiceDelivery,
 	}
 }

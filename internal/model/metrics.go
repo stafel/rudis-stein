@@ -9,25 +9,29 @@ package model
 
 // Service names used as service.name.
 const (
-	ServiceShopWeb    = "shop-web"
-	ServiceShopAPI    = "shop-api"
-	ServiceCatalog    = "catalog"
-	ServiceCart       = "cart"
-	ServiceCheckout   = "checkout"
-	ServiceCustomer   = "customer"
-	ServiceNewsletter = "newsletter-worker"
-	ServiceMailRelay  = "mail-relay"
-	ServiceMail01     = "mail01"
-	ServicePostgres   = "postgres"
-	ServiceDelivery   = "delivery"
-	ServiceTicketing  = "ticketing"
+	ServiceShopWeb  = "shop-web"
+	ServiceShopAPI  = "shop-api"
+	ServiceCatalog  = "catalog"
+	ServiceCart     = "cart"
+	ServiceCheckout = "checkout"
+	// ServiceCustomerAccount is the shop's self-service area: web login and password
+	// reset. It is *not* a shopper and not the shop front, and calling it "customer"
+	// made an investigator guess what it was from a log string, so the name says what
+	// the service does.
+	ServiceCustomerAccount = "customer-account"
+	ServiceNewsletter      = "newsletter-worker"
+	ServiceMailRelay       = "mail-relay"
+	ServiceMail01          = "mail01"
+	ServicePostgres        = "postgres"
+	ServiceDelivery        = "delivery"
+	ServiceTicketing       = "ticketing"
 )
 
 // Services lists every service that emits telemetry, in emission order.
 func Services() []string {
 	return []string{
 		ServiceShopWeb, ServiceShopAPI, ServiceCatalog, ServiceCart,
-		ServiceCheckout, ServiceCustomer, ServiceNewsletter,
+		ServiceCheckout, ServiceCustomerAccount, ServiceNewsletter,
 		ServiceMailRelay, ServiceMail01, ServicePostgres, ServiceDelivery,
 		ServiceTicketing, ServiceKubeState,
 	}
