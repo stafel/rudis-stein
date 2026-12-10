@@ -80,6 +80,30 @@ healthy during the outage. Two of the three pods in the causal chain behave in
 opposite directions — which ones, and what does that tell you about where the fix
 belongs? A restart count of zero is an answer, not a missing signal: say why.
 
+## 9c. Four ways to get mail monitoring wrong
+
+Each of these is a *plausible* move that the data can refute. For every one:
+make the move, show what the data did, and name the series that proves you
+wrong.
+
+1. **Alert on queue depth without queue age.** Write the depth alert. Then find
+   the healthy week it fires in, and the incident window where depth alone
+   cannot tell you whether the queue is moving or stuck.
+2. **Combine every provider into one rejection rate.** Compute the single rate,
+   then split it. Which provider is refusing you, and are all of them refusing
+   you for the same reason? What does the merged rate hide about *when* the
+   failures started?
+3. **Treat every 4xx as reputation damage.** There is at least one 4xx in the
+   data that has nothing to do with your reputation. Find its DSN class, the
+   host that sent it, and what it means. Then check the `provider.class` split:
+   does the greylisting provider's permanent-failure share match the hard
+   blocker's?
+4. **Change a delivery setting before naming the affected stream.** Before you
+   touch anything, work out *who* is actually hurt: the campaign, the shop's
+   order confirmations, password resets, local delivery, or inbound mail. Then
+   show why a queue-wide change (a shorter `maximal_queue_lifetime`, say) would
+   have hit the stream you did not mean to touch.
+
 ## 10. Which signals were actively unhelpful?
 
 Find at least two places where the telemetry made your life harder rather than

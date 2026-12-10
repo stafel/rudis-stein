@@ -405,6 +405,62 @@ essentially no false positives.
 
 ---
 
+## 9c. The four mail-monitoring mistakes, and the series that refute them
+
+**A. Queue depth without queue age.** Depth alone fires on the healthy week
+(`postfix_qmgr_messages` peaks ~1 950 during a normal campaign) and says nothing
+in the incident (pinned at 6 607 for days). The refutation is
+`postfix_qmgr_queue_age_seconds`: 0 through the healthy campaign, 368 220 s
+(4.26 days) in the incident. Depth says *how much*, age says *how long*, and only
+the second one separates "busy" from "stuck". Alert on the age.
+
+**B. Combining all providers into one rate.** The single rate hides the two
+things that matter. Split it:
+
+```promql
+rate(smtp_delivery_provider_permfail_total[5m]) by (provider_class)
+ / rate(smtp_delivery_provider_attempts_total[5m]) by (provider_class)
+```
+
+The `blocklist` provider refuses from its first attempt. The `greylist` provider
+answers 4xx first and only refuses on the retry, so its permanent-failure share
+is *lower* (19 819 of 26 425 against 23 122 of 26 425) even though it blocks
+exactly as hard in the end. A merged rate averages those two into a number that
+describes neither, and it moves on a different schedule than either of them —
+which is what makes "the rejections started at 10:00" wrong for one provider.
+
+**C. Every 4xx is reputation damage.** There are two 4xx classes in the data and
+neither is reputation:
+
+- `450 4.2.0 Greylisted, try again later` — a greylisting hold. Normal SMTP flow
+  control, and the greylisting provider sends it *before* it ever blocks you.
+- `452 4.3.1 Insufficient system storage` — our own spool, refused at RCPT. The
+  MTA is refusing to *store* the message; the remote has not been consulted.
+
+The series that proves it is `smtp_delivery_provider_tempfail_total{provider_class="greylist"}`,
+and every one of those has a matching log line naming the host, the DSN class and
+the queue id. `provider_permfail_total` is the reputation series: it only moves
+on `550 5.7.1`. If a student alerts on "any 4xx from a provider", they page on
+the greylisting churn *and* on their own full disk.
+
+**D. Changing a delivery setting before naming the stream.** Four streams share
+the MTA and only one is hurt:
+
+| Stream | Signal | In the incident |
+|---|---|---|
+| campaign submissions | `newsletter.recipients`, `messages{queue="deferred"}` | blocked, 6 606 stuck |
+| shop submissions | `postfix_smtpd_messages_received_total{origin="submission"}` | keeps arriving, refused with 452 |
+| inbound from outside | `…{origin="inbound"}` | refused at RCPT once the spool is full |
+| local delivery | `postfix_local_status_total{status="deferred"}` | stops — the actual symptom |
+
+The refutation is the `origin` split plus `postfix_qmgr_messages{queue}`. A
+queue-wide change — a shorter `maximal_queue_lifetime`, a bigger
+`queue_run_delay` — is aimed at the *deferred* queue, which is the campaign's.
+The stream that pays for it is `origin="submission"`: the shop's order
+confirmations, which the same relay hands over that same MTA and which are
+already being refused with 452. The queue names and the origin split are what
+make that argument a measurement instead of an opinion.
+
 ## 10. Which signals were unhelpful?
 
 Expected answers:
