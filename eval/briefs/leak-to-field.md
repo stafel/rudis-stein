@@ -13,8 +13,9 @@ before you look at any telemetry.
 - **Privacy.** This morning an external customer wrote to `security@` claiming
   that a newsletter sent by the shop exposed the email addresses of all
   recipients. Nobody inside the company reported this before.
-- **Shop.** Also this morning the online shop stopped responding: pages time
-  out, orders cannot be completed. The first helpdesk tickets about the shop
+- **Shop.** Also this morning the online shop stopped working: customers see
+  an error page and cannot complete an order. Nobody has described it more
+  precisely than "it's broken", and the first helpdesk tickets about the shop
   arrived roughly an hour after it broke.
 - **Release engineering.** An attempt to redeploy the previous release failed.
   The team is discussing a restore from backup.

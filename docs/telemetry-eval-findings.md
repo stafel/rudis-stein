@@ -729,6 +729,80 @@ proves it fires on the old data:
 - **No black-box run is green on `remediation`.** 2/5 and 3/5 in this pair; it is
   the axis with the least headroom, as the fourth pass said.
 
+## Sixth pass (2026-12-10): golden signals and the four mail-monitoring mistakes
+
+This round was driven by a question rather than a defect: **can a student train
+the four golden signals on this estate, and do the four classic mail-monitoring
+mistakes actually show up as mistakes?** The answer is now yes for both, with two
+exceptions noted below.
+
+### Golden signals, per service
+
+| Service | Latency | Errors | Traffic | Saturation |
+|---|---|---|---|---|
+| `shop-web`, `shop-api`, `cart`, `catalog`, `checkout`, `customer-account` | histogram by route+status | status label on the counter | `request.count` | `active_requests` + container |
+| `mail01` | IMAP histogram | `attempts_total{code}`, `local.status_total` | `received_total{origin}`, attempts | queue (by name) + age, spool, FDs, CPU |
+| `postgres` | query histogram | `errors_total{error_type}` | rows, connections | pool usage/max/waiting |
+| `mail-relay` | `send.duration{kind,outcome}` | same label set | `messages.sent{kind}` | container |
+| `newsletter-worker` | job + submit duration | `recipients{outcome}` | `campaign.pending` | container |
+| `delivery` | pipeline duration | `build.failures` | — | container |
+| `customer-account` | sign-in + reset | `login.failures` **with** `login.attempts` | `login.attempts`, `password_reset.requested` | container |
+| `ticketing` | — | — | tickets/min | — |
+
+`O-golden-signals-per-tier` fails a tier in the request path that answers no
+requests `measurably`, and `O-failure-has-a-denominator` fails a failure counter
+with nothing to be a rate of. `checkout` and `customer-account` were added this
+round for exactly that reason: both carried business meaning (`shop.orders.completed`
+is the data-loss proof; sign-in is the customer-side face of the mail outage) and
+neither exported a single golden signal of its own.
+
+### The four mistakes, and what refutes them
+
+| Mistake | Refuted by |
+|---|---|
+| Alert on queue depth without queue age | depth fires on the healthy week (peak ~1 950) and says nothing in the incident (pinned 6 607); age is 0 vs 368 220 s |
+| Combine all providers into one rate | `provider.class` split: the `blocklist` provider refuses from its first attempt, the `greylist` one answers `450 4.2.0` first, so their permanent-failure shares differ (23 122 vs 19 819 of 26 425) and their onsets differ |
+| Treat every 4xx as reputation damage | two 4xx classes, neither reputation: `450 4.2.0 Greylisted` and `452 4.3.1 Insufficient system storage` (our own disk). `provider_tempfail_total` is separate from `provider_permfail_total`, and every tempfail has a log line naming host, DSN class and queue id |
+| Change a setting before naming the stream | `received_total{origin=submission\|inbound}` and `messages{queue=active\|deferred\|incoming}`; the campaign's deferred backlog and the shop's submissions are two streams on one MTA |
+
+### What the passes cost, and what they found
+
+Seven commits, seven oracle checks added, and one flaw the *investigator* caught
+that the oracle could not: the first version of the queue split emitted an
+unlabelled total **next to** its own labelled parts, so `sum(postfix_qmgr_messages)`
+reported a number no queue ever held and doubled during the incident it was
+watched for. That is KI-03's overlap pattern, reintroduced. The fix removes the
+total and the now-redundant `postfix.qmgr.messages_deferred` — `messages{queue}`
+is the only series, `sum by ()` over it is the headline, and `O-queue-split-partitions`
+asserts the parts partition rather than exceed it.
+
+Two smaller things the black-box runs surfaced, both now fixed:
+
+- **The brief described a failure mode the data does not have.** It said the shop
+  "stopped responding / pages time out"; the shop fails *fast* (500s in 60–200 ms)
+  on an exhausted pool. An investigator correctly flagged the contradiction, so
+  the brief now says only "customers see an error page", which is what a helpdesk
+  would actually relay.
+- **`feature_flag_disable` is a correct remediation**, so demanding the failed
+  pipeline, the rollback and the destructive-statement markers on that variant
+  reported a well-handled week as missing data. `spam-block-loop` now passes
+  from one source of truth (`_CLEAN_OPERATOR_ACTIONS`) rather than two hand-kept
+  copies of the same list.
+
+### Still thin
+
+- **`ticketing` has one metric and no severity.** A critical data-protection
+  ticket is only a log line, so "was it urgent" is unqueryable. It is the last
+  service with no golden signals at all, and the case for adding them is weaker
+  than for `checkout` was — the helpdesk is a bought product and its API exposes
+  what it exposes.
+- **`delivery` has no traffic signal.** Pipeline count is derivable from the
+  duration histogram's sample count, which is not a thing anyone does.
+- **There is no reputation signal anywhere.** "Are we on a blocklist" is
+  deliberately unanswerable, which is a lesson in itself but worth saying out
+  loud in the exercise rather than leaving a student to conclude the data is
+  missing.
+
 ## What to do next
 
 - **Run the pair again on the next round of fixes.** Both captures are cheap; the
