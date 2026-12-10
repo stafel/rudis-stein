@@ -478,3 +478,29 @@ def test_single_tier_fails_the_golden_signal_check(tmp_path):
     check = checks["O-golden-signals-per-tier"]
     assert check.status == "fail"
     assert "checkout" in check.detail and "customer-account" in check.detail
+
+
+def test_provider_classes_must_reconcile_with_the_aggregate(tmp_path):
+    """The split has to add up to the number it splits.
+
+    Two views of one event that disagree is the defect a split *invites*: a
+    student who sums the per-class permanent failures and gets a different total
+    from `attempts_total{code="550"}` has found a contradiction, and reconciling
+    the two is one of the exercises.
+    """
+    from conftest import metric
+
+    metrics = metric("smtp.delivery.provider_attempts_total", "mail01", unit="{attempt}",
+                     labels={"provider.class": "blocklist"}, points=[(0, 0), (30, 180)])
+    metrics += metric("smtp.delivery.provider_permfail_total", "mail01", unit="{attempt}",
+                      labels={"provider.class": "blocklist"}, points=[(0, 0), (30, 90)])
+    metrics += metric("smtp.delivery.provider_tempfail_total", "mail01", unit="{attempt}",
+                      labels={"provider.class": "greylist"}, points=[(0, 0), (30, 40)])
+    metrics += metric("smtp.delivery.attempts_total", "mail01", unit="{attempt}",
+                      labels={"code": "550"}, points=[(0, 0), (30, 400)])
+    checks = _checks(tmp_path, metrics)
+    check = checks["O-provider-classes-are-distinguishable"]
+    assert check.status == "fail"
+    # Two classes exist and a 4xx is counted, so the only thing left to fail on is
+    # the reconciliation itself.
+    assert "sum to" in check.detail, check.detail

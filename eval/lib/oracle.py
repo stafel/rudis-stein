@@ -1698,6 +1698,8 @@ class Oracle:
         """A hard block and a greylist are different events, not one aggregate rate"""
         c.category, c.severity = "missing_data", "high"
         att = self._series_any("smtp.delivery.provider_attempts_total")
+        if self._series_any("smtp.delivery.provider_permfail_total"):
+            att = att or self._series_any("smtp.delivery.provider_permfail_total")
         c.expected = ("per-provider-class attempt, permfail and tempfail series, so a 4xx that "
                       "means 'come back later' cannot be read as reputation damage and a "
                       "greylisting receiver is not averaged into a hard block")
@@ -1711,28 +1713,46 @@ class Oracle:
                         "refusing us, and is it a block or a greylist' is unanswerable")
             return
         classes = sorted({s.labels.get("provider.class", "") for s in att})
-        temp = self._series_end("smtp.delivery.provider_tempfail_total",
-                                {"provider.class": "greylist"}) or 0
+        temp_any = sum(
+            (self._series_end("smtp.delivery.provider_tempfail_total",
+                              {"provider.class": c}) or 0)
+            for c in classes)
         perm = self._series_any("smtp.delivery.provider_permfail_total")
         per_class = {s.labels.get("provider.class", ""): s.points[-1][1]
                      for s in perm if s.points}
-        c.actual = (f"classes {classes}; greylist tempfail {temp:.0f}; "
+        c.actual = (f"classes {classes}; 4xx {temp_any:.0f}; "
                     f"permfail {per_class}")
         problems = []
         if len(classes) < 2:
             problems.append(f"only the class {classes} exists, so there is nothing to tell apart")
-        if temp <= 0:
-            problems.append("no 4xx is ever attributed to a greylisting provider, so the "
-                            "counter-example to 'every 4xx is reputation' is missing")
+        # Any class can hold a first contact: a blocking greylister holds and then
+        # refuses, an accepting receiver holds and then delivers. What matters is
+        # that *some* 4xx is counted separately from the permanent failures, with
+        # the class that sent it - that is the counter-example to "every 4xx is
+        # reputation", and without it the lesson has nothing to stand on.
+        if temp_any <= 0:
+            problems.append("no 4xx is attributed to any provider class, so the counter-example "
+                            "to 'every 4xx is reputation' is missing")
         # The two blocking classes must differ, or the split is decoration: a
         # greylister answers 4xx on the first contact and the hard blocker never
         # does, so their permfail shares cannot be equal.
-        if len(per_class) >= 2 and temp > 0:
+        # Only meaningful when something was actually refused: in a week with no
+        # blocking every share is zero and they are trivially "identical".
+        if len(per_class) >= 2 and temp_any > 0 and sum(per_class.values()) > 0:
             shares = {k: v / max(1.0, sum(per_class.values())) for k, v in per_class.items()}
             spread = max(shares.values()) - min(shares.values())
             if spread < 0.05:
                 problems.append("every blocking provider rejects the same share of its attempts, "
                                 "so the classes describe identical receivers")
+        # The classes have to reconcile with the aggregate they split: the sum of
+        # the permanent failures is attempts_total{code="550"}. Two numbers for one
+        # event is the defect a split invites, and reconciling them is the exercise.
+        by_code = self._series_end("smtp.delivery.attempts_total", {"code": "550"})
+        if by_code is not None and per_class:
+            total = sum(per_class.values())
+            if abs(total - by_code) > max(2.0, by_code * 0.02):
+                problems.append(f"the classes sum to {total:.0f} permanent failures while "
+                                f"attempts_total{{code=\"550\"}} says {by_code:.0f}")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
 

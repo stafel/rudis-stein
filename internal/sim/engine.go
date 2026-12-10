@@ -125,10 +125,12 @@ type engine struct {
 	// to the MTA, so `origin="submission"` covers the shop's own mail and not only
 	// the campaign.
 	relaySubmissions float64
-	// greyLoggedFor is the point in the transient-failure counter the log has
-	// already explained. A cursor, not a delta, so a slow trickle still produces
-	// its line eventually.
-	greyLoggedFor      float64
+	// greyLoggedFor is the point in each provider class's transient-failure counter
+	// that the log has already explained. A cursor, not a delta, so a slow trickle
+	// still produces its line eventually; per class, so the line can name which
+	// kind of receiver held the message.
+	greyLoggedFor [numProviderClasses]float64
+
 	acctLoginAttempts  float64
 	acctLoginFailures  float64
 	acctPasswordResets float64
@@ -593,47 +595,18 @@ func (e *engine) mailLogs(at time.Duration, ts time.Time, cur, prev Snapshot, ev
 	// explain who answered 4xx and why - and the honest reading of an unexplained
 	// 4xx is "we are blacklisted", which is the wrong answer twice over: a
 	// greylisting hold and a full mailbox are neither permanent nor reputation.
-	// Gated on a cumulative cursor rather than on the per-minute delta: a
-	// reputation-only variant trickles 0.8 holds per minute, so a delta test would
-	// never reach 1 and the counter would stay unexplained there - which is the
-	// exact defect this line exists to close.
-	if d := cur.TempByClass[providerGreylist] - e.greyLoggedFor; d >= 1 {
-		lines := int(d)
-		if lines > 4 {
-			lines = 4 // the hold is background, not the incident
-		}
-		e.greyLoggedFor = cur.TempByClass[providerGreylist]
-		stride := e.mailLogStride()
-		for k := 0; k < lines; k++ {
-			domain := theGreylistDomain(e.sc.Cast.BlockedDomains)
-			seq := int(cur.Recipients[recipBlocked]) - k
-			if seq < 0 {
-				seq = 0
+	//
+	// Both classes can hold: a blocking greylister holds before it refuses, an
+	// accepting receiver holds a first contact before it delivers. Each has its own
+	// cursor, because a single shared one cannot say which class a line belongs to.
+	for _, class := range []int{providerGreylist, providerOpen} {
+		if d := cur.TempByClass[class] - e.greyLoggedFor[class]; d >= 1 {
+			lines := int(d)
+			if lines > 4 {
+				lines = 4 // the hold is background, not the incident
 			}
-			if seq%stride != 0 {
-				// The same stride the accept lines use: a 4xx may only name a
-				// message whose "queued as" line the student can actually find.
-				continue
-			}
-			addr, _ := e.recipient(seq)
-			// The id is the one the "queued as" line carried, so a 450 can be
-			// followed back to its submission exactly like a 550 can. Inventing a
-			// fresh id here would make the 4xx the one rejection a student cannot
-			// correlate.
-			submitted := e.world.SubmitStory(seq)
-			ev.logs = append(ev.logs, emit.Log{
-				Service: m, Time: e.eventTime(at, worldStep, e.rng, "grey",
-					int64(at/time.Minute), strconv.Itoa(k)),
-				Severity: "INFO",
-				Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=0, delays=0.4/0/0/0, dsn=4.2.0, status=deferred (host %s[%s] said: %s (in reply to RCPT TO command))",
-					e.queueID(submitted, seq), addr, domain, mxIP(e.rng, domain), domain,
-					mxIP(e.rng, domain), greylistCode),
-				Attrs: emit.Attrs("smtp.status", "deferred", "smtp.status_code", "450",
-					"dsn.class", "4.2.0", "remote.domain", domain,
-					"email.queue_id", e.queueID(submitted, seq),
-					"provider.class", ProviderClasses[providerGreylist],
-					"queue", "deferred", "host.name", e.sc.Cast.MailHost),
-			})
+			e.greyLoggedFor[class] = cur.TempByClass[class]
+			e.greyLines(at, cur, ev, class, lines)
 		}
 	}
 
@@ -849,6 +822,49 @@ func (e *engine) bounceLines(at time.Duration, when time.Time, originalID string
 // messages, local and outbound deliveries, IMAP sessions. They are the baseline
 // the incident is read against: without them the mail01 log begins at the first
 // 550 and a student has nothing to compare it with.
+// greyLines writes the log evidence for one provider class's 4xx answers: the
+// host that said it, the enhanced status code, and the queue id of the message it
+// held - so a 4xx can be followed back to its submission exactly like a 550 can.
+func (e *engine) greyLines(at time.Duration, cur Snapshot, ev *tickEvents, class, count int) {
+	stride := e.mailLogStride()
+	for k := 0; k < count; k++ {
+		domain := theGreylistDomain(e.sc.Cast.BlockedDomains)
+		if class == providerOpen {
+			// An accepting receiver holds a first contact for its own recipient, so
+			// the address is on the domain that will answer 250, not on a blocker.
+			domain = e.rng.Pick([]string{"sunrise.ch", "hispeed.ch", "outlook.com", "gmail.com"},
+				"greydom", strconv.Itoa(k))
+		}
+		seq := int(cur.Recipients[recipBlocked]) - k
+		if seq < 0 {
+			seq = 0
+		}
+		if seq%stride != 0 {
+			// The same stride the accept lines use: a 4xx may only name a message
+			// whose "queued as" line the student can actually find.
+			continue
+		}
+		addr, _ := e.recipient(seq)
+		if class == providerOpen {
+			addr = fmt.Sprintf("kunde.%05d@%s", seq%12000, domain)
+		}
+		submitted := e.world.SubmitStory(seq)
+		ev.logs = append(ev.logs, emit.Log{
+			Service:  model.ServiceMail01,
+			Time:     e.eventTime(at, worldStep, e.rng, "grey", int64(at/time.Minute), strconv.Itoa(k)),
+			Severity: "INFO",
+			Body: fmt.Sprintf("smtp[4F2A1B]: %s: to=<%s>, relay=%s[%s]:25, delay=0, delays=0.4/0/0/0, dsn=4.2.0, status=deferred (host %s[%s] said: %s (in reply to RCPT TO command))",
+				e.queueID(submitted, seq), addr, domain, mxIP(e.rng, domain), domain,
+				mxIP(e.rng, domain), greylistCode),
+			Attrs: emit.Attrs("smtp.status", "deferred", "smtp.status_code", "450",
+				"dsn.class", "4.2.0", "remote.domain", domain,
+				"email.queue_id", e.queueID(submitted, seq),
+				"provider.class", ProviderClasses[class],
+				"queue", "deferred", "host.name", e.sc.Cast.MailHost),
+		})
+	}
+}
+
 func (e *engine) mailTraffic(at time.Duration, ts time.Time, cur Snapshot, ev *tickEvents) {
 	minute := int64(at / time.Minute)
 	stamp := strconv.FormatInt(minute, 10)

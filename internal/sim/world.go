@@ -664,21 +664,24 @@ func (w *World) integrate() {
 				firstSendsThisStep = d
 			}
 		}
-		attemptsByClass[providerBlocklist] += firstSendsThisStep*half + retriesThisStep*half
-		attemptsByClass[providerGreylist] += firstSendsThisStep*half + retriesThisStep*half
-		// A greylisting receiver answers the first contact with a 4xx and only
-		// refuses on the retry, so the 450 arrives *before* the 550 - which is the
-		// order a dashboard that merges the providers destroys.
-		tempByClass[providerGreylist] += firstSendsThisStep * half
-		permByClass[providerBlocklist] += retriesThisStep * half
-		if perm := retriesThisStep * half; perm > firstRetry*half {
-			permByClass[providerGreylist] += perm - firstRetry*half
-		}
-
 		switch fault {
 		case scenario.MTAFaultRetryOn550:
-			// The bug: a permanent error does not remove the message.
-			perm550 += retriesThisStep
+			// The bug: a permanent error does not remove the message. The greylister's
+			// first retry is still a 450, so it is not a 550 and must not be counted
+			// as one - otherwise the per-class permanent failures and
+			// `attempts_total{code="550"}` describe different totals, and reconciling
+			// the two is exactly what a student is asked to do.
+			attemptsByClass[providerBlocklist] += firstSendsThisStep*half + retriesThisStep*half
+			attemptsByClass[providerGreylist] += firstSendsThisStep*half + retriesThisStep*half
+			// A greylisting receiver answers the first contact with a 4xx and only
+			// refuses on the retry, so its 450 arrives *before* its 550 - the order a
+			// dashboard that merges the providers destroys.
+			tempByClass[providerGreylist] += firstSendsThisStep * half
+			permByClass[providerBlocklist] += retriesThisStep * half
+			if perm := retriesThisStep * half; perm > firstRetry*half {
+				permByClass[providerGreylist] += perm - firstRetry*half
+			}
+			perm550 += retriesThisStep - firstRetry*half
 			if i > 0 {
 				stuck := newBlocked[i] - newBlocked[i-1]
 				campBlocked += stuck
@@ -686,7 +689,15 @@ func (w *World) integrate() {
 			}
 		case scenario.MTAFaultBounceAfter5xx:
 			// Correct behaviour: the message leaves the queue, a bounce is generated,
-			// and the bounce itself arrives as new inbound mail (backscatter).
+			// and the bounce itself arrives as new inbound mail (backscatter). The
+			// greylister still holds first, so the 450/550 order survives here too,
+			// and both classes end up refusing: the permanent failures partition the
+			// blocked messages and their sum is the 550 total.
+			attemptsByClass[providerBlocklist] += blockedQueued * half
+			attemptsByClass[providerGreylist] += blockedQueued * half
+			tempByClass[providerGreylist] += blockedQueued * half
+			permByClass[providerBlocklist] += blockedQueued * half
+			permByClass[providerGreylist] += blockedQueued * half
 			if blockedQueued > 0 {
 				perm550 += blockedQueued
 				bounced += blockedQueued
@@ -697,7 +708,9 @@ func (w *World) integrate() {
 				blockedQueued = 0
 			}
 		case scenario.MTAFaultNone:
-			// Nothing is rejected; the queue drains normally.
+			// Nothing is rejected; the queue drains normally. No permanent failure is
+			// ever attributed to a provider class, so a healthy week reports zero
+			// rejections instead of the ones a fault variant would have produced.
 			blockedQueued = 0
 		}
 
@@ -725,6 +738,13 @@ func (w *World) integrate() {
 		deferred += grey
 		inbound += grey
 		external += grey // a greylisted message comes back as inbound mail
+		// This is a receiver holding the first contact and accepting on the retry,
+		// so it belongs to the open class. The blocking greylister is a different
+		// animal - it holds and then refuses, which is counted in the fault switch.
+		// Keeping them apart is what makes "4xx that ends in 250" and "4xx that
+		// ends in 550" two different readings.
+		attemptsByClass[providerOpen] += n
+		tempByClass[providerOpen] += grey
 		// Nothing is left in a hold when the capture ends: a five-minute retry that
 		// would have expired after the last scrape is an artefact of where the
 		// window closes, not a fact about the system. Without this the control
