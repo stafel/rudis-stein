@@ -436,11 +436,11 @@ func (w *World) integrate() {
 		// greyRing is the greylisting hold, one slot per story minute: what entered
 		// the hold greyHoldSteps minutes ago is released now. It is the only state
 		// the transient deferrals need, and being a ring it cannot grow.
-		greyRing [greyHoldSteps]float64
-		localQueued   float64
-		campaignLeft  = float64(f.Subscribers)
-		spoolFull     bool
-		localBlocked  bool
+		greyRing     [greyHoldSteps]float64
+		localQueued  float64
+		campaignLeft = float64(f.Subscribers)
+		spoolFull    bool
+		localBlocked bool
 
 		// cumulative counters
 		cpuSeconds float64
