@@ -68,8 +68,11 @@ DOCUMENTED_METRICS = {
     "node_filesystem_avail_bytes": "DESIGN §7",
     "node_cpu_seconds_total": "DESIGN §7",
     "node_cpu_utilization_ratio": "DESIGN §7 (the compression-independent reading of the same seconds)",
-    "process_open_fds": "DESIGN §7",
-    "process_max_fds": "DESIGN §7 (node_exporter's process collector shape)",
+    "process_open_fds": "DESIGN §7 (the exporter's own table, which is all node_exporter can read)",
+    "process_max_fds": "DESIGN §7 (node_exporter's own limit, not Postfix's)",
+    "postfix.process.open_fds": "DESIGN §7 (per-daemon descriptor pressure, the exhaustion someone can act on)",
+    "postfix.process.max_fds": "DESIGN §7 (the limit qmgr is read against)",
+    "postfix.process.uptime_seconds": "DESIGN §7 (a restart visible without a log grep)",
 }
 
 # Families the documentation promises that the emitter does not produce. Kept as

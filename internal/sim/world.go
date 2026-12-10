@@ -68,6 +68,20 @@ const (
 // can be joined with the cluster's own node_exporter instead of colliding with it.
 const numCPUs = 4
 
+// Postfix daemons whose descriptor table the postfix exporter reads. A real
+// exporter reports each process group separately, because their limits and their
+// usage differ by an order of magnitude: master holds sockets, qmgr holds a
+// descriptor per queued file, local holds one per mailbox write in progress.
+const (
+	procMaster = iota
+	procQMGR
+	procLocal
+	numPostfixProcs
+)
+
+// PostfixProcesses are the label values for postfix.process.*.
+var PostfixProcesses = [numPostfixProcs]string{"master", "qmgr", "local"}
+
 // CPU modes, in the order every tooling displays them.
 const (
 	cpuUser = iota
@@ -195,13 +209,24 @@ type Snapshot struct {
 
 	// Node level
 	FilesystemAvail int64
-	// OpenFDs is the descriptor usage of the mail server and FDMax the hard limit.
-	// A real exhaustion rises with queued work: every queue file and connection
-	// holds a descriptor.
-	OpenFDs    int
-	FDMax      int
-	CPULoad    float64 // cores busy at this instant
-	CPUSeconds float64 // cumulative CPU seconds, integrated over story time
+	// ExporterOpenFDs and ExporterFDMax are the node exporter's *own* process
+	// collector: a small Go program that holds a handful of descriptors. Postfix's
+	// descriptors are a different process and are reported by the postfix
+	// exporter below, because node_exporter cannot read another process's table.
+	ExporterOpenFDs int
+	ExporterFDMax   int
+	// PostfixOpenFDs is the descriptor usage of each Postfix daemon, in the order
+	// of the process constants. A real exhaustion rises with queued work: every
+	// queue file and every active delivery holds a descriptor.
+	PostfixOpenFDs [numPostfixProcs]int
+	// PostfixFDMax is the hard limit each daemon is started with.
+	PostfixFDMax int
+	// PostfixUptime is the age of each daemon in seconds. It falls to zero when
+	// the service is restarted, which is the only way a restart is visible
+	// without grepping for the one log line that announces it.
+	PostfixUptime [numPostfixProcs]float64
+	CPULoad       float64 // cores busy at this instant
+	CPUSeconds    float64 // cumulative CPU seconds, integrated over story time
 	// CPUSecondsByCore is the same total broken down the way node_exporter
 	// reports it: one cumulative series per cpu and mode, with the cores doing
 	// measurably different amounts of work. Sharing one aggregate value across
@@ -692,9 +717,10 @@ func (w *World) integrate() {
 			s.LoginFailure = 0.004
 		}
 		s.FilesystemAvail = f.SpoolMax - spoolUsed
-		// Descriptor pressure rises with the queue, the way it does on a real MTA:
-		// qmgr holds one descriptor per active delivery and one per queue file it
-		// is rewriting. At full spool the process is close to its hard limit.
+		// Descriptor pressure belongs to Postfix, and it rises with the queue the
+		// way it does on a real MTA: qmgr holds one descriptor per active delivery
+		// and one per queue file it is rewriting. At full spool it is close to its
+		// hard limit - which is the "too many open files" signature.
 		//
 		// The trend alone read as scripted (180 -> 240 -> 1020, 17 distinct values
 		// over 180 scrapes), because a real process opens and closes descriptors
@@ -703,7 +729,7 @@ func (w *World) integrate() {
 		// queued delivery and closes them in a batch when the batch completes. The
 		// noise is a hash of the story step, so the same seed still produces the
 		// same capture byte for byte.
-		s.FDMax = 1024
+		s.PostfixFDMax = 1024
 		trend := 180 + int(820*fullness)
 		if localBlocked {
 			trend += 20
@@ -713,13 +739,47 @@ func (w *World) integrate() {
 		// so the count sawtooths down and climbs back instead of ramping.
 		const batchPeriod = 6 * time.Minute
 		batch := -int(60 * float64(story%batchPeriod) / float64(batchPeriod))
-		s.OpenFDs = trend + jitter + batch
-		if s.OpenFDs > s.FDMax {
+		qmgr := trend + jitter + batch
+		if qmgr > s.PostfixFDMax {
 			// EMFILE: a process at its limit reports the limit, not more.
-			s.OpenFDs = s.FDMax
+			qmgr = s.PostfixFDMax
 		}
-		if s.OpenFDs < 64 {
-			s.OpenFDs = 64
+		if qmgr < 64 {
+			qmgr = 64
+		}
+		s.PostfixOpenFDs[procQMGR] = qmgr
+		// master holds its listening sockets and one per child; it is boring on
+		// purpose, because a descriptor chart where every process climbs is a
+		// chart that hides which process is in trouble.
+		s.PostfixOpenFDs[procMaster] = 11 + int(fdNoise(int64(story/worldStep)+7)*4)
+		// local opens one descriptor per mailbox write; when the spool is full it
+		// holds the failed attempts open instead of retrying them in place.
+		localFDs := 34 + int(26*fullness)
+		if localBlocked {
+			localFDs += 40
+		}
+		s.PostfixOpenFDs[procLocal] = localFDs + int(fdNoise(int64(story/worldStep)+13)*6)
+
+		// The node exporter's own process collector: a handful of descriptors out
+		// of a modern limit. It used to report Postfix's numbers under Postfix's
+		// process name, which no exporter can do - the collector reads its own
+		// /proc entry and nothing else.
+		s.ExporterFDMax = 1 << 20
+		s.ExporterOpenFDs = 9 + int(fdNoise(int64(story/worldStep)+21)*5)
+
+		// Process age. A restart is otherwise only announced by one log line, and
+		// "the service restarted" has to be observable without a log grep.
+		age := story.Seconds()
+		if w.restartAt >= 0 && story >= w.restartAt {
+			age = (story - w.restartAt).Seconds()
+		}
+		for p := 0; p < numPostfixProcs; p++ {
+			// The daemons were not started by this capture: before the restart they
+			// are as old as the host's uptime, which is weeks, not hours.
+			s.PostfixUptime[p] = age + 31*24*3600
+			if w.restartAt >= 0 && story >= w.restartAt {
+				s.PostfixUptime[p] = age
+			}
 		}
 		// CPU load follows the work, and the work follows the phase: a collapsed
 		// weekend with a full spool is a *stuck* MTA, not a busy one. Keeping the

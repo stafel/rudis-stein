@@ -1942,16 +1942,40 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		})
 	}
 	out = append(out,
-		// node_exporter reports the exporter's own descriptor usage with no
-		// process label; the mail server's own descriptors come from Postfix, so
-		// the name says whose they are.
+		// The process collector reads the exporter's *own* /proc entry, so these
+		// are the exporter's descriptors out of its own limit. Reporting Postfix's
+		// numbers under this name is the thing node_exporter cannot do, and it was
+		// the reason a student could not tell whose exhaustion they were looking at.
 		emit.Metric{Service: model.ServiceMail01, Name: "process_open_fds", Unit: "{file_descriptor}",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.OpenFDs),
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.ExporterOpenFDs),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 		emit.Metric{Service: model.ServiceMail01, Name: "process_max_fds", Unit: "{file_descriptor}",
-			Instrument: model.Gauge, Time: ts, Value: float64(cur.FDMax),
+			Instrument: model.Gauge, Time: ts, Value: float64(cur.ExporterFDMax),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
 	)
+
+	// --- postfix --------------------------------------------------------------
+	// One series per daemon, because that is what a process collector reports and
+	// because "which process is running out of descriptors" is the question. qmgr
+	// is the one that climbs with the queue; master stays boring, and that
+	// contrast is the signal.
+	for p := 0; p < numPostfixProcs; p++ {
+		name := PostfixProcesses[p]
+		out = append(out,
+			emit.Metric{Service: model.ServiceMail01, Name: "postfix.process.open_fds",
+				Unit: "{file_descriptor}", Instrument: model.Gauge, Time: ts,
+				Value: float64(cur.PostfixOpenFDs[p]),
+				Attrs: map[string]string{"postfix.process": name, "host.name": e.sc.Cast.MailHost}},
+			emit.Metric{Service: model.ServiceMail01, Name: "postfix.process.max_fds",
+				Unit: "{file_descriptor}", Instrument: model.Gauge, Time: ts,
+				Value: float64(cur.PostfixFDMax),
+				Attrs: map[string]string{"postfix.process": name, "host.name": e.sc.Cast.MailHost}},
+			emit.Metric{Service: model.ServiceMail01, Name: "postfix.process.uptime_seconds",
+				Unit: "s", Instrument: model.Gauge, Time: ts,
+				Value: cur.PostfixUptime[p],
+				Attrs: map[string]string{"postfix.process": name, "host.name": e.sc.Cast.MailHost}},
+		)
+	}
 
 	return wholeCounts(out)
 }

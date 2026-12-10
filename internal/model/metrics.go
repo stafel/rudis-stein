@@ -400,17 +400,36 @@ func Families() []Family {
 			Doc: "CPU by mode as a share of all cores, so a rate means the same at any compression",
 		},
 		{
-			// Descriptor pressure rises with the queue: the usual "too many open
-			// files" signature is that it does, and a series that falls while the
-			// queue grows teaches the opposite reflex.
+			// The process collector reports the exporter's own descriptors, not
+			// another process's: node_exporter cannot read Postfix's table. A few
+			// descriptors out of a modern limit is what it really looks like.
 			Name: "process_open_fds", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{file_descriptor}", Cardinality: 5,
-			Doc: "descriptor usage, rising toward the limit as the spool fills",
+			Unit: "{file_descriptor}", Cardinality: 1,
+			Doc: "the exporter's own descriptor usage, a handful out of its own limit",
 		},
 		{
 			Name: "process_max_fds", Service: ServiceMail01, Instrument: Gauge,
-			Unit: "{file_descriptor}", Cardinality: 2,
-			Doc: "hard descriptor limit, the ceiling the usage is read against",
+			Unit: "{file_descriptor}", Cardinality: 1,
+			Doc: "the exporter's own hard limit (1 MiB descriptors), not Postfix's",
+		},
+		{
+			// Descriptor pressure rises with the queue: the usual "too many open
+			// files" signature is that it does, and a series that falls while the
+			// queue grows teaches the opposite reflex. It is labelled per daemon
+			// because that is the only way to say *which* process is exhausted.
+			Name: "postfix.process.open_fds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{file_descriptor}", Cardinality: 3,
+			Doc: "Postfix descriptor usage per daemon; qmgr rises toward its limit as the spool fills",
+		},
+		{
+			Name: "postfix.process.max_fds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "{file_descriptor}", Cardinality: 3,
+			Doc: "the daemon's hard descriptor limit, the ceiling qmgr is read against",
+		},
+		{
+			Name: "postfix.process.uptime_seconds", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "s", Cardinality: 3,
+			Doc: "process age; falls to zero at the maintenance restart, without a log grep",
 		},
 	}
 }

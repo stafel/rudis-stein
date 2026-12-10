@@ -69,8 +69,8 @@ func TestLoginFailuresHaveADenominator(t *testing.T) {
 func TestDescriptorsRiseWithTheQueue(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
-	fds := findSeries(rec, "process_open_fds", nil)
-	maxFDs := findSeries(rec, "process_max_fds", nil)
+	fds := findSeries(rec, "postfix.process.open_fds", map[string]string{"postfix.process": "qmgr"})
+	maxFDs := findSeries(rec, "postfix.process.max_fds", map[string]string{"postfix.process": "qmgr"})
 	if len(fds) == 0 || len(maxFDs) == 0 {
 		t.Fatal("descriptor series missing")
 	}

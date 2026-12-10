@@ -310,6 +310,7 @@ SMTP client path), `mail01` (MTA + IMAP, untraced), `postgres`, `delivery` (CI),
 | IMAP | `dovecot.imap.command.duration{command="FETCH"}`, `dovecot.imap.login.attempts`, `imap.login.failures` | latency cliff Monday; failures are a share of attempts, one attempt per mailbox session |
 | Mail inbound | `postfix.smtpd.messages_received_total`, `postfix.local.status_total{status}` | the headline symptom: mail keeps arriving, nothing reaches a mailbox; `sent` over the total is the delivery SLI, and the `deferred` half says why it stopped |
 | Host | `node_filesystem_avail_bytes`, `node_cpu_seconds_total` (per core and mode), `node_cpu_utilization_ratio`, `process_open_fds` | the disk-full story at the OS level. The counter accumulates *story* seconds, so its slope is multiplied by the compression factor; the ratio gauge is the share of all cores per mode and sums to 1, so it reads the same at 1x and at 22x. Per-core series differ by a stable bias and a per-scrape wobble, because one aggregate value divided by the CPU count produces four identical curves that no host reports |
+| Process | `postfix.process.open_fds`, `postfix.process.max_fds`, `postfix.process.uptime_seconds` | labelled by daemon (`master`, `qmgr`, `local`), because `node_exporter` can only report its own table: qmgr climbs with the queue and pins at 1024, master stays boring, and the age falls to zero at the restart, so "the service was restarted" needs no log grep |
 | Resource | `service.name`, `service.version`, `service.instance.id`, `telemetry.sdk.{name,language,version}` | the identity every signal inherits; a version here (not on a span) is what makes a deploy joinable to a metric change, and a release produces a new instance id because it is a new pod |
 | Scope | one per emitting library (`otelhttp`, `otelsql`, `postfix_exporter`, `log/slog`, …) | the scope names the library that created the instrument, so "which middleware measured this" has an answer |
 | Traces | HTTP server span → client span → DB span; `newsletter-worker` batch job span with `mail-relay` SMTP client spans under it; `delivery` pipeline traces (successful deploy, failed rebuild, failed rollback) | one trace carries `newsletter.recipients=12400` and `newsletter.mode`; every submission is `OK` because the MTA answered 250, so the trace proves the messages left and never arrived |
@@ -364,6 +365,11 @@ called `instance` is silently dropped. The mail server's node-exporter-style
 series (`node_filesystem_avail_bytes`, `node_cpu_seconds_total`,
 `process_open_fds`) share their names with the cluster's real node_exporter, and
 without the resource attribute they would be indistinguishable inside a `sum()`.
+The `process_*` families are the exporter's *own* table - a handful of
+descriptors out of a 1 MiB limit - because that is all the collector can read.
+Postfix's descriptors, and its process age, come from a per-daemon exporter in
+`postfix.process.*`, which is the only honest way to say which process is
+exhausted.
 The id is the mail host for `mail01` and `<service>-<hash>` for the pods, derived
 from the seed so it stays reproducible.
 

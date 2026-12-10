@@ -183,6 +183,15 @@ right.
 
 ```promql
 postfix_qmgr_messages_deferred           # unchanged across the restart
+postfix_process_uptime_seconds{postfix_process="master"}   # falls to 0, then climbs
+```
+
+`postfix_process_uptime_seconds` is the restart without a log grep: it drops to
+zero at `mta-restart` and climbs afterwards, which is how a real check notices a
+service that was bounced. Note that `process_open_fds` does **not** move — that
+is the *exporter's* own descriptor table, not Postfix's. The exhaustion to look
+at is `postfix_process_open_fds{postfix_process="qmgr"}`, which climbs with the
+queue and pins at its 1024 limit.
 histogram_quantile(0.95, sum by (le) (rate(dovecot_imap_command_duration_seconds_bucket[5m])))
 ```
 

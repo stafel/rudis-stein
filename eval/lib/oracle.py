@@ -92,6 +92,7 @@ DEFECTS = {
     "log_trace_references": "Log lines reference traces that do not exist",
     "fd_pressure_direction": "Descriptor pressure falls while the queue grows",
     "cpu_slope": "The CPU counter advances faster than the hardware can",
+    "restart_is_observable": "The restart leaves no trace outside the log",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
     "relay_retry_attempt": "The relay promises a retry it never attempts",
@@ -1046,7 +1047,10 @@ class Oracle:
     def check_fd_pressure_direction(self, c: Check) -> None:
         """File descriptors tighten as the spool fills, and the count looks measured"""
         c.category, c.severity = "unrealistic", "medium"
-        fds = self._series_any("process_open_fds")
+        # Postfix's own table, not the exporter's: node_exporter reports the
+        # descriptors of the process it *is*, so the pressure that matters is the
+        # one a process collector on the MTA reports.
+        fds = self._series_any("postfix.process.open_fds", {"postfix.process": "qmgr"})
         spool = self._series_any("postfix.qmgr.spool_used_bytes")
         if not fds or not spool:
             c.status = "skip"
@@ -1063,7 +1067,8 @@ class Oracle:
         c.expected = ("open fds rise or stay flat while the queue backs up, with the "
                       "scatter of a real process")
         c.actual = f"{first:.0f} -> {last:.0f} in {len(points)} samples, {distinct} distinct values"
-        c.evidence = [{"query": "process_open_fds"}, {"query": "postfix.qmgr.spool_used_bytes"}]
+        c.evidence = [{"query": 'postfix.process.open_fds{postfix.process="qmgr"}'},
+                      {"query": "postfix.qmgr.spool_used_bytes"}]
         problems = []
         if last < first:
             problems.append("descriptor count falls as pressure rises, which no exporter would report")
@@ -1318,6 +1323,44 @@ class Oracle:
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
 
+    def check_restart_is_observable(self, c: Check) -> None:
+        """A restart is visible in the process age, not only in one log line"""
+        c.category, c.severity = "missing_data", "medium"
+        series = self._series_any("postfix.process.uptime_seconds",
+                                  {"postfix.process": "master"})
+        c.expected = ("a process age that falls to zero exactly once, at the maintenance "
+                      "restart, and climbs again afterwards")
+        c.evidence = [{"query": 'postfix.process.uptime_seconds{postfix.process="master"}'},
+                      {"query": '{service_name="mail01"} |= "restart requested"'}]
+        if not series:
+            c.status = "skip"
+            c.detail = "no process-age series in the capture"
+            return
+        points = series[0].points
+        resets = [(t, v) for (t, v), (_pt, pv) in zip(points[1:], points) if v < pv]
+        c.actual = (f"{len(points)} samples, {len(resets)} resets"
+                    + (f"; first at story minute {self.story.story_ns(resets[0][0]) / 60e9:.0f}"
+                       if resets else ""))
+        problems = []
+        if not resets:
+            problems.append("the process age never falls, so the restart the story depends on leaves "
+                            "no metric trace at all")
+        elif len(resets) > 1:
+            problems.append(f"{len(resets)} resets make 'the process restarted' unreadable")
+        elif resets[0][1] > 3600:
+            problems.append(f"the age falls to {resets[0][1]:.0f}s, which is not a fresh process")
+        elif points[-1][1] <= points[-2][1]:
+            problems.append("the age does not climb after the reset, so the series looks dead")
+        line = self._first_log('{service_name="mail01"} |= "restart requested"')
+        if line and resets:
+            log_ns = timeutil.parse_ns(line["time"])
+            drift = abs(self.story.story_ns(log_ns) - self.story.story_ns(resets[0][0])) / 60e9
+            if drift > 30:
+                problems.append(f"the metric reset and the log line are {drift:.0f} story minutes "
+                                "apart, so they describe different restarts")
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
     def check_node_exporter_shape(self, c: Check) -> None:
         """Host metrics carry the labels a real node_exporter emits"""
         c.category, c.severity = "unrealistic", "medium"
@@ -1344,10 +1387,32 @@ class Oracle:
         fd_labels = {row["label"] for row in self.view.metrics.labels("process_open_fds")}
         if "process" in fd_labels:
             issues.append("process_open_fds is labelled by process name; node_exporter cannot do that")
-        c.expected = "node_exporter-shaped host series (cpu/mode, one series per filesystem, process collector shape)"
+        # The exporter reports its own table: a handful of descriptors out of a
+        # modern limit. Postfix's numbers under this name are the tell that the
+        # collector is reporting another process, which it cannot do.
+        fds = self._series_any("process_open_fds")
+        limit = self._series_any("process_max_fds")
+        if fds:
+            peak = max(p[1] for p in fds[0].points)
+            if peak > 64:
+                issues.append(f"process_open_fds peaks at {peak:.0f}: that is a busy daemon, not "
+                              "the exporter scraping itself")
+        if limit:
+            ceiling = max(p[1] for p in limit[0].points)
+            if ceiling < 65536:
+                issues.append(f"process_max_fds reports {ceiling:.0f}, a limit no modern host "
+                              "starts a process with")
+        # The descriptor pressure a reader can act on has to exist somewhere, and
+        # it has to say which process it belongs to.
+        if not self._series_any("postfix.process.open_fds"):
+            issues.append("no per-process descriptor series: nothing says which daemon is exhausted")
+        c.expected = ("node_exporter-shaped host series (cpu/mode, one series per filesystem, an "
+                      "exporter-sized process collector) plus the per-daemon descriptor and age "
+                      "series a process collector on Postfix would export")
         c.actual = "; ".join(issues) or "shape is plausible"
         c.evidence = [{"query": "list_labels(node_cpu_seconds_total)"},
-                      {"query": "list_labels(process_open_fds)"}]
+                      {"query": "list_labels(process_open_fds)"},
+                      {"query": "list_labels(postfix.process.open_fds)"}]
         c.status = "warn" if issues else "pass"
         c.detail = "; ".join(issues)
 

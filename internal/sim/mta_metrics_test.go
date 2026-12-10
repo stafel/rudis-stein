@@ -20,7 +20,10 @@ var mtaFamilies = []string{
 	"dovecot.imap.login.failures",
 	"node_filesystem_avail_bytes",
 	"node_cpu_seconds_total",
+	"node_cpu_utilization_ratio",
 	"process_open_fds",
+	"postfix.process.open_fds",
+	"postfix.process.uptime_seconds",
 }
 
 // TestMailServerEmitsItsMetricFamilies guards the one thing that would make the
@@ -67,9 +70,14 @@ func TestNodeMetricsCarryTheirHost(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
 	nodeNames := map[string]bool{
-		"node_filesystem_avail_bytes": true,
-		"node_cpu_seconds_total":      true,
-		"process_open_fds":            true,
+		"node_filesystem_avail_bytes":    true,
+		"node_cpu_seconds_total":         true,
+		"node_cpu_utilization_ratio":     true,
+		"process_open_fds":               true,
+		"process_max_fds":                true,
+		"postfix.process.open_fds":       true,
+		"postfix.process.max_fds":        true,
+		"postfix.process.uptime_seconds": true,
 	}
 	checked := 0
 	for _, m := range rec.metrics {

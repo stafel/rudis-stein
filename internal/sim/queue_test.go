@@ -178,14 +178,15 @@ func TestCountersKeepReportingAfterTheirLastEvent(t *testing.T) {
 	}
 }
 
-// A measurement is not a function. The direction of the descriptor count is
-// pinned elsewhere; this pins the part that made it read as scripted: a straight
+// A measurement is not a function. It is Postfix's queue manager that runs out
+// of descriptors, not the exporter, so this series carries the process label.
+// The direction of the descriptor count is pinned elsewhere; this pins the part that made it read as scripted: a straight
 // ramp taken from the queue depth produced 17 distinct values over 180 scrapes.
 // The count has to move around its trend, because a real qmgr opens and closes
 // descriptors all the time, and it must never exceed the hard limit.
 func TestOpenFDsLookMeasured(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
-	series := findSeries(rec, "process_open_fds", nil)
+	series := findSeries(rec, "postfix.process.open_fds", map[string]string{"postfix.process": "qmgr"})
 	if len(series) < 60 {
 		t.Fatalf("only %d samples, the test proves nothing", len(series))
 	}
@@ -193,7 +194,7 @@ func TestOpenFDsLookMeasured(t *testing.T) {
 	var prev, jittered float64
 	for i, m := range series {
 		distinct[m.Value] = true
-		if limit, ok := lastValueAt(rec, "process_max_fds", m.Time); ok && m.Value > limit {
+		if limit, ok := lastValueAt(rec, "postfix.process.max_fds", m.Time); ok && m.Value > limit {
 			t.Fatalf("open fds %.0f exceed the hard limit %.0f", m.Value, limit)
 		}
 		if i > 0 && m.Value != prev {
@@ -209,6 +210,69 @@ func TestOpenFDsLookMeasured(t *testing.T) {
 	// moves once per story minute would still look quantised at this step.
 	if jittered < float64(len(series))*0.9 {
 		t.Fatalf("only %.0f of %d samples differ from their predecessor", jittered, len(series))
+	}
+}
+
+// TestRestartIsObservableWithoutLogs closes the gap the eval named: the only
+// trace of the maintenance restart used to be one "restart requested" line, so a
+// student who did not grep the MTA log could not see that the service had been
+// restarted at all. A process age that falls to zero is the standard signal, and
+// it must not reset anywhere else, or "the process restarted" becomes unreadable.
+func TestRestartIsObservableWithoutLogs(t *testing.T) {
+	for _, variant := range []string{"leak-to-field", "clean-run"} {
+		rec, _ := runScenario(t, runConfig{variant: variant})
+		series := findSeries(rec, "postfix.process.uptime_seconds",
+			map[string]string{"postfix.process": "master"})
+		if len(series) < 20 {
+			t.Fatalf("%s: only %d uptime samples", variant, len(series))
+		}
+		resets := 0
+		for i := 1; i < len(series); i++ {
+			if series[i].Value < series[i-1].Value {
+				resets++
+				if series[i].Value > 3600 {
+					t.Fatalf("%s: uptime fell to %.0fs, which is not a fresh process",
+						variant, series[i].Value)
+				}
+				if i < 3 || i > len(series)-3 {
+					t.Fatalf("%s: the restart lands at the edge of the capture, at sample %d of %d",
+						variant, i, len(series))
+				}
+			}
+		}
+		if resets != 1 {
+			t.Fatalf("%s: %d uptime resets, want exactly one (the maintenance restart)", variant, resets)
+		}
+		// And it climbs again afterwards: a gauge that resets and stays put is a
+		// series that stopped being scraped.
+		if last := series[len(series)-1].Value; last <= series[len(series)-2].Value {
+			t.Fatalf("%s: uptime does not climb after the restart", variant)
+		}
+	}
+}
+
+// TestExporterDescriptorsAreItsOwn keeps the two descriptor families apart. The
+// process collector reports the exporter's own table (a handful out of a modern
+// limit); Postfix's table belongs to the postfix exporter and carries the
+// per-daemon pressure. Emitting Postfix's numbers under node_exporter's name was
+// the defect: no exporter can read another process's descriptors.
+func TestExporterDescriptorsAreItsOwn(t *testing.T) {
+	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
+
+	open := findSeries(rec, "process_open_fds", nil)
+	limit := findSeries(rec, "process_max_fds", nil)
+	if len(open) == 0 || len(limit) == 0 {
+		t.Fatal("the exporter's own process collector series are missing")
+	}
+	if got := maxValue(open); got > 64 {
+		t.Fatalf("the exporter reports %.0f descriptors, which is a busy daemon, not a scraper", got)
+	}
+	if got := maxValue(limit); got < 65536 {
+		t.Fatalf("the exporter's limit is %.0f: no modern host starts a process that low", got)
+	}
+	qmgr := findSeries(rec, "postfix.process.open_fds", map[string]string{"postfix.process": "qmgr"})
+	if maxValue(qmgr) <= maxValue(open) {
+		t.Fatal("Postfix's queue manager never exceeds the exporter's own descriptor count")
 	}
 }
 
