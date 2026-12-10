@@ -1908,7 +1908,7 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 			out = append(out, emit.Metric{
 				Service: model.ServiceMail01, Name: "node_cpu_seconds_total", Unit: "s",
 				Instrument: model.Counter, Time: ts, Start: e.runStart,
-				Value: cur.CPUSecondsByMode[mode] / numCPUs,
+				Value: cur.CPUSecondsByCore[cpu][mode],
 				Attrs: map[string]string{
 					"cpu":       strconv.Itoa(cpu),
 					"mode":      CPUModes[mode],
@@ -1916,6 +1916,20 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 				},
 			})
 		}
+	}
+	// The counter's slope depends on how much story time a scrape covers, so in a
+	// compressed replay rate() over it implies dozens of cores. The ratio does
+	// not: it is the share of all cores spent in a mode over this step, it sums
+	// to 1, and it reads the same at 1x and at 22x.
+	for mode := 0; mode < numCPUModes; mode++ {
+		out = append(out, emit.Metric{
+			Service: model.ServiceMail01, Name: "node_cpu_utilization_ratio", Unit: "1",
+			Instrument: model.Gauge, Time: ts, Value: cur.CPUUtil[mode],
+			Attrs: map[string]string{
+				"mode":      CPUModes[mode],
+				"host.name": e.sc.Cast.MailHost,
+			},
+		})
 	}
 	for _, fs := range e.filesystems(cur) {
 		out = append(out, emit.Metric{

@@ -642,6 +642,14 @@ short phases (`mta-restart` is ~1 m 22 s at 45 m) become readable. Students who
 notice "my p95 looks blocky" are learning why scrape interval and event rate
 have to match.
 
+**E. Rates of story-time counters.** `node_cpu_seconds_total` accumulates
+*story* seconds, so in a compressed replay `rate()` over it is multiplied by the
+compression factor (~22x at `--window 45m`): about 80 cores on a four-core host.
+That is the replay, not the host. Use `node_cpu_utilization_ratio{mode}`, which
+is the share of all cores spent in a mode and sums to 1, for anything
+ratio-shaped — and say why, because "my CPU rate is impossible" is exactly the
+kind of finding a naive analysis files against a real exporter.
+
 ---
 
 ## Facilitator notes

@@ -391,6 +391,15 @@ func Families() []Family {
 			Doc: "CPU saturation while the spool is rewritten",
 		},
 		{
+			// The counter's slope is measured in story seconds, so a compressed
+			// replay inflates it by the compression factor. This gauge is the
+			// scale-invariant reading of the same seconds: share of all cores per
+			// mode, summing to 1.
+			Name: "node_cpu_utilization_ratio", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "1", Cardinality: 4,
+			Doc: "CPU by mode as a share of all cores, so a rate means the same at any compression",
+		},
+		{
 			// Descriptor pressure rises with the queue: the usual "too many open
 			// files" signature is that it does, and a series that falls while the
 			// queue grows teaches the opposite reflex.

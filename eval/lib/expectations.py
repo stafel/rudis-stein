@@ -67,6 +67,7 @@ DOCUMENTED_METRICS = {
     "postfix.local.status_total": "DESIGN §7 (the headline symptom, and the delivery SLI)",
     "node_filesystem_avail_bytes": "DESIGN §7",
     "node_cpu_seconds_total": "DESIGN §7",
+    "node_cpu_utilization_ratio": "DESIGN §7 (the compression-independent reading of the same seconds)",
     "process_open_fds": "DESIGN §7",
     "process_max_fds": "DESIGN §7 (node_exporter's process collector shape)",
 }

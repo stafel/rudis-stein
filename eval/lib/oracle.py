@@ -91,6 +91,7 @@ DEFECTS = {
     "trace_roots": "Traces do not have exactly one root span",
     "log_trace_references": "Log lines reference traces that do not exist",
     "fd_pressure_direction": "Descriptor pressure falls while the queue grows",
+    "cpu_slope": "The CPU counter advances faster than the hardware can",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
     "relay_retry_attempt": "The relay promises a retry it never attempts",
@@ -1070,6 +1071,93 @@ class Oracle:
             problems.append(f"only {distinct} distinct values in {len(points)} samples: "
                             "the series reads as a formula, not as a measurement")
         c.status = "fail" if last < first else ("warn" if problems else "pass")
+        c.detail = "; ".join(problems)
+
+    def check_cpu_slope(self, c: Check) -> None:
+        """The CPU counter advances no faster than the cores that produce it"""
+        c.category, c.severity = "wrong_data", "high"
+        series = self._series_any("node_cpu_seconds_total")
+        if not series:
+            c.status = "skip"
+            c.detail = "no CPU series in the capture"
+            return
+        cpus = {s.labels.get("cpu", "") for s in series}
+        n = max(1, len(cpus))
+        c.expected = (f"at most {n} CPU-seconds per elapsed second across {n} cores, and cores that "
+                      "do measurably different amounts of work")
+        c.evidence = [{"query": "node_cpu_seconds_total"},
+                      {"query": "node_cpu_utilization_ratio"}]
+        problems: list[str] = []
+
+        # The counter accumulates *story* seconds, so it is measured against the
+        # story clock: a 45-minute replay of four days covers twenty-something
+        # story seconds per wall second, and dividing by wall time is what made an
+        # honest counter look like it was running on three thousand cores.
+        first_t = min(p[0] for s in series for p in s.points)
+        last_t = max(p[0] for s in series for p in s.points)
+        story_total = (self.story.story_ns(last_t) - self.story.story_ns(first_t)) / 1e9
+        grown = 0.0
+        for s in series:
+            if len(s.points) >= 2:
+                grown += s.points[-1][1] - s.points[0][1]
+        # One world step of slack: the integrator moves in whole story minutes, so
+        # a counter can be up to a minute ahead of the instant a sample names.
+        bound = n * (story_total + 60)
+        if story_total > 0 and grown > bound * 1.02:
+            problems.append(f"{grown / max(story_total, 1):.1f} cores' worth of CPU accumulated "
+                            f"over {story_total / 3600:.1f} story hours: {n} cores cannot report "
+                            "that many seconds")
+
+        # A local slope over a run of samples, so one tick's granularity cannot
+        # trip the check, and a genuine factor-of-twenty error still does.
+        lag = 8
+        worst = (0.0, "")
+        for s in series:
+            for i in range(len(s.points) - lag):
+                t1, v1 = s.points[i]
+                t2, v2 = s.points[i + lag]
+                story_dt = (self.story.story_ns(t2) - self.story.story_ns(t1)) / 1e9
+                if story_dt < 300:      # inside a collapsed phase, or a partial step
+                    continue
+                cores = (v2 - v1) / (story_dt + 60)
+                if cores > worst[0]:
+                    worst = (cores, s.labels.get("mode", ""))
+        if worst[0] > 1.05:
+            problems.append(f"a single core reports {worst[0]:.2f} CPU-seconds per second in "
+                            f"mode={worst[1] or 'n/a'}")
+
+        # Lockstep cores are the other half of the tell: one aggregate value
+        # divided by the CPU count produces four identical curves.
+        by_mode: dict[str, dict[str, list[float]]] = {}
+        for s in series:
+            by_mode.setdefault(s.labels.get("mode", ""), {})[s.labels.get("cpu", "")] = \
+                [v for _, v in s.points]
+        identical = [mode for mode, per_cpu in by_mode.items()
+                     if len(per_cpu) > 1 and len({tuple(v) for v in per_cpu.values()}) == 1]
+        if identical:
+            problems.append("every core reports the same value in mode "
+                            + ", ".join(sorted(identical)) + ", which no host does")
+
+        # The scale-invariant reading has to exist and agree with the counter,
+        # because in a compressed replay it is the only one a rate can be read off.
+        ratio = self._series_any("node_cpu_utilization_ratio")
+        if ratio:
+            per_time: dict[int, float] = {}
+            for s in ratio:
+                for t, v in s.points:
+                    per_time[t] = per_time.get(t, 0.0) + v
+            worst_sum = max(per_time.values()) if per_time else 0.0
+            if abs(worst_sum - 1.0) > 0.05:
+                problems.append(f"node_cpu_utilization_ratio sums to {worst_sum:.2f} instead of 1")
+        else:
+            problems.append("no node_cpu_utilization_ratio: in a compressed replay nothing states "
+                            "CPU usage in a scale-independent way")
+
+        c.actual = (f"{len(series)} series over {n} cores; "
+                    f"{grown / max(story_total, 1):.2f} core-seconds per story second overall, "
+                    f"worst local slope {worst[0]:.2f} in mode={worst[1] or 'n/a'}"
+                    + (f"; lockstep modes: {', '.join(sorted(identical))}" if identical else ""))
+        c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
 
     def check_duration_scale(self, c: Check) -> None:

@@ -202,9 +202,15 @@ type Snapshot struct {
 	FDMax      int
 	CPULoad    float64 // cores busy at this instant
 	CPUSeconds float64 // cumulative CPU seconds, integrated over story time
-	// CPUSecondsByMode is the same total broken down the way node_exporter
-	// reports it: one series per cpu and mode.
-	CPUSecondsByMode [numCPUModes]float64
+	// CPUSecondsByCore is the same total broken down the way node_exporter
+	// reports it: one cumulative series per cpu and mode, with the cores doing
+	// measurably different amounts of work. Sharing one aggregate value across
+	// every `cpu` label made four cores move in lockstep, which no host does.
+	CPUSecondsByCore [numCPUs][numCPUModes]float64
+	// CPUUtil is the instantaneous share of all cores spent in each mode, so it
+	// sums to 1. A counter's slope depends on how compressed the replay is; this
+	// does not, which is why it exists.
+	CPUUtil [numCPUModes]float64
 
 	// Database. Both are cumulative, so a rate over them is an error ratio and a
 	// single statement's row count stays visible next to the background.
@@ -381,7 +387,7 @@ func (w *World) integrate() {
 
 		// cumulative counters
 		cpuSeconds float64
-		cpuByMode  [numCPUModes]float64
+		cpuByCore  [numCPUs][numCPUModes]float64
 		sends      float64
 		inbound    float64
 		delivered  float64
@@ -715,29 +721,76 @@ func (w *World) integrate() {
 		if s.OpenFDs < 64 {
 			s.OpenFDs = 64
 		}
-		s.CPULoad = 0.2 + 3.1*fullness
-		if localBlocked {
-			s.CPULoad += 0.8
+		// CPU load follows the work, and the work follows the phase: a collapsed
+		// weekend with a full spool is a *stuck* MTA, not a busy one. Keeping the
+		// incident load through 43 hours of collapsed idle time made one scrape
+		// carry days of CPU seconds, which is why the counter's slope was
+		// physically impossible in a compressed run.
+		if phase.Kind == scenario.KindActive {
+			s.CPULoad = 0.2 + 3.1*fullness
+			if localBlocked {
+				s.CPULoad += 0.8
+			}
+		} else {
+			s.CPULoad = 0.15 + 0.55*fullness
+		}
+		relief := graceRestart(story, w.restartAt, w.res.Axes.Recovery)
+		if relief {
+			// Rewriting thousands of queue files is the one moment the host is
+			// genuinely saturated.
+			s.CPULoad = float64(numCPUs) - 0.1
+		}
+		if s.CPULoad > numCPUs {
+			s.CPULoad = numCPUs
 		}
 		// CPU seconds are a cumulative counter, so they are integrated here, per
 		// story step, exactly like every other counter. Publishing load x elapsed
 		// time instead made the counter fall when the load fell after the restart.
 		cpuSeconds += s.CPULoad * dt
 		s.CPUSeconds = cpuSeconds
-		// The same seconds, split over the modes a node reports. Busy time is
-		// mostly user time with a little system and iowait on a spool that is
-		// being rewritten; everything else is idle.
-		busy := s.CPULoad
-		if busy > numCPUs {
-			busy = numCPUs
+		// The same seconds, split over the cores and the modes a node reports.
+		// Per-core load is the mean with a deterministic per-core bias and a
+		// per-scrape wobble, so the series differ from each other and from scrape
+		// to scrape the way a measurement does - but no core can ever report more
+		// than one second of CPU per second, which is the invariant that keeps
+		// rate() sane.
+		mean := s.CPULoad / numCPUs
+		busyTotal := 0.0
+		for c := 0; c < numCPUs; c++ {
+			load := mean * coreBias[c] * (1 + cpuJitter(int64(story/worldStep), c))
+			if load > 1 {
+				load = 1
+			}
+			if load < 0 {
+				load = 0
+			}
+			busyTotal += load
+			// Busy time is mostly I/O wait while the spool is rewritten: the MTA
+			// is not computing, it is waiting for the disk. That ordering is what
+			// tells a student the host is I/O bound rather than CPU bound.
+			for m := 0; m < numCPUModes; m++ {
+				if m == cpuIdle {
+					cpuByCore[c][m] += (1 - load) * dt
+					continue
+				}
+				cpuByCore[c][m] += load * dt * cpuShares[m]
+			}
 		}
-		cpuByMode[cpuUser] += busy * 0.75 * dt
-		cpuByMode[cpuSystem] += busy * 0.15 * dt
-		cpuByMode[cpuIOWait] += busy * 0.10 * dt
-		cpuByMode[cpuIdle] += (numCPUs - busy) * dt
-		for m := range cpuByMode {
-			s.CPUSecondsByMode[m] = cpuByMode[m]
+		s.CPUSecondsByCore = cpuByCore
+		// The scale-invariant view: the share of all four cores spent in each
+		// mode over this step. It sums to 1, so it reads the same in a live run
+		// and in a 45-minute replay of four days.
+		util := [numCPUModes]float64{}
+		busyBusy := 0.0
+		for m := 0; m < numCPUModes; m++ {
+			if m == cpuIdle {
+				continue
+			}
+			util[m] = busyTotal * cpuShares[m] / numCPUs
+			busyBusy += util[m]
 		}
+		util[cpuIdle] = 1 - busyBusy
+		s.CPUUtil = util
 
 		// ---- snapshot ---------------------------------------------------------------------
 		inFlight := 0
@@ -935,6 +988,46 @@ func (w *World) ticketRate(story time.Duration) float64 {
 	default:
 		return 0
 	}
+}
+
+// cpuShares splits one core's busy time over the modes a node reports, in the
+// order of the mode constants. It sums to 1, because a core spends every second
+// of its life in exactly one mode - a split that does not add up silently
+// destroys CPU time, and the per-core totals then disagree about how long the
+// host has been up.
+//
+// iowait takes the largest share on purpose: the incident is a queue being
+// rewritten on disk, so the host waits on the device far more than it computes.
+// A spool-full MTA whose user time dominates would point a reader at the wrong
+// resource.
+var cpuShares = func() [numCPUModes]float64 {
+	var shares [numCPUModes]float64
+	shares[cpuUser] = 0.34
+	shares[cpuSystem] = 0.20
+	shares[cpuIOWait] = 0.46
+	shares[cpuIdle] = 0
+	var sum float64
+	for m := 0; m < numCPUModes; m++ {
+		sum += shares[m]
+	}
+	for m := range shares {
+		shares[m] /= sum
+	}
+	return shares
+}()
+
+// coreBias keeps the cores from moving in lockstep. A queue manager and the
+// network path land on the first core far more often than on the last, so the
+// series differ by a stable factor on top of the per-scrape noise. The values
+// average to 1, which is what keeps the utilisation ratio honest.
+var coreBias = [numCPUs]float64{1.22, 1.05, 0.92, 0.81}
+
+// cpuJitter is the deterministic per-scrape wobble of one core's load, in
+// [-0.12, +0.12]. Without it every core's share is a fixed ratio of the total
+// and the four series are the same curve scaled, which is a formula, not a
+// measurement.
+func cpuJitter(step int64, core int) float64 {
+	return (fdNoise(step*int64(numCPUs+1)+int64(core+1)) - 0.5) * 0.24
 }
 
 // DomainName maps a domain index to a hostname.
