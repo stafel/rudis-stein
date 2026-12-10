@@ -159,7 +159,11 @@ const (
 	numDBErrors
 )
 
-// DBErrorTypes are the label values for db.client.query.errors_total.
+// DBErrorTypes are the label values for db.client.query.errors_total. All three
+// are reported from the first scrape, because this is a fixed enumeration and a
+// class that only appears once it has fired arrives holding a total nobody
+// measured. `syntax` reading 0 for the whole story is the answer to "is this a
+// bad query", and it is only an answer because the series is there.
 var DBErrorTypes = [numDBErrors]string{"timeout", "connection_reset", "syntax"}
 
 // Recipient outcome indexes. These are terminal fates plus the work that is
@@ -732,9 +736,14 @@ func (w *World) integrate() {
 			dbRows[dbOpSelect] += perStep * 8
 			dbErrors[dbErrTimeout] += perStep * 0.002
 		} else {
-			// Every query fails: the pool answers, the schema does not.
+			// Every query fails, and the way it fails is a connection problem: the
+			// pool has nothing left to hand out and the statements that did get a
+			// backend are cancelled. `syntax` stays at zero on purpose - a SQL
+			// syntax error is a deterministic bug that does not scale with load, so
+			// an error-class mix where it is the second-largest class sends an
+			// on-call to look for a bad migration during a disk-full incident.
 			dbErrors[dbErrConnection] += 20 * dt
-			dbErrors[dbErrSyntax] += 6 * dt
+			dbErrors[dbErrTimeout] += 9 * dt
 		}
 		if w.dbCommandAt >= 0 && story == w.dbCommandAt &&
 			w.res.Axes.OperatorAction == scenario.OperatorDBDelete {

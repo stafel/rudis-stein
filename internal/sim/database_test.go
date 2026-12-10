@@ -79,7 +79,9 @@ func TestDestructiveStatementIsVisibleInMetrics(t *testing.T) {
 
 // TestQueryErrorsSeparateHealthyFromBroken keeps the error counter honest: a
 // healthy database times out occasionally, and only a broken one resets
-// connections or fails to parse SQL.
+// connections. `syntax` is the control that must *not* move - a SQL syntax error
+// is a deterministic bug, so a class that scales with an outage sends an on-call
+// hunting for a bad migration during a disk-full incident.
 func TestQueryErrorsSeparateHealthyFromBroken(t *testing.T) {
 	rec, _ := runScenario(t, runConfig{variant: "leak-to-field"})
 
@@ -93,9 +95,22 @@ func TestQueryErrorsSeparateHealthyFromBroken(t *testing.T) {
 	if timeouts == 0 {
 		t.Fatal("no background timeout at all: the healthy baseline cannot be compared against")
 	}
-	if conn <= timeouts*10 || syntax <= timeouts*10 {
-		t.Fatalf("outage errors (%.0f connection, %.0f syntax) do not stand out against the "+
-			"%.0f background timeouts", conn, syntax, timeouts)
+	if conn <= timeouts*2 {
+		t.Fatalf("%.0f connection resets do not stand out against %.0f background timeouts",
+			conn, timeouts)
+	}
+	if syntax != 0 {
+		t.Fatalf("%.0f syntax errors: the failure is a connection storm, not broken SQL", syntax)
+	}
+	// And the class is present, at zero, from the first scrape - so "no syntax
+	// errors" is a statement the data supports instead of an absent series.
+	series := findSeries(rec, "db.client.query.errors_total",
+		map[string]string{"error.type": "syntax"})
+	if len(series) < 100 {
+		t.Fatalf("the syntax class has %d samples, so it only appears once it fires", len(series))
+	}
+	if series[0].Value != 0 {
+		t.Fatalf("the syntax class starts at %.0f", series[0].Value)
 	}
 	// The healthiest control: a shop that never breaks has no failure classes.
 	clean, _ := runScenario(t, runConfig{variant: "clean-run"})

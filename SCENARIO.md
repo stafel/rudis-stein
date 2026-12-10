@@ -162,7 +162,9 @@ timestamps, trace IDs and queries is `docs/answers.md`.
 5. **What caused the shop outage, and how long was it undetected?** (Destructive
    `DELETE`; ~60 min with zero tickets.)
 6. **Can you correlate a shop error to the failing database statement?** (Trace
-   `pq: syntax error` → but no link to the audit log: correlation gap.)
+   `pq: terminating connection due to administrator command` → but no link to the
+   audit log: correlation gap. `db_client_query_errors_total{error_type="syntax"}`
+   stays at 0, which is how a wrong "bad migration" theory is ruled out.)
 7. **What data was lost and how do you prove it from telemetry?**
    (Counter reset + orders gap Fri 19:40 → Wed 12:17.)
 8. **Was customer data exposed, when, and how do you know?** (Only in

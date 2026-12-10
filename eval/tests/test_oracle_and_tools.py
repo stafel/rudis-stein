@@ -320,3 +320,44 @@ def test_enumerated_counter_must_be_present_from_the_first_scrape(tmp_path):
         assert "syntax" in check.actual
     finally:
         wh.close()
+
+
+def test_frozen_filesystem_is_not_a_measurement(tmp_path):
+    """A gauge pinned to one value for the whole capture is a formula.
+
+    The incident capture's defect (KI-41): `/var/log` sat at exactly 4 GiB across
+    180 samples while mail01 wrote 45 000 log lines, so nothing about that disk
+    could be reasoned about - the same tell the descriptor count had in KI-26.
+    """
+    import sys
+    from pathlib import Path as P
+
+    from conftest import metric, write_capture
+
+    sys.path.insert(0, str(P(__file__).resolve().parent.parent))
+    from lib import oracle
+    from lib.capture import build
+    from lib.warehouse import WarehouseView
+
+    metrics = []
+    for name, unit in (("node_filesystem_avail_bytes", "By"),
+                       ("node_filesystem_size_bytes", "By"),
+                       ("node_filesystem_free_bytes", "By"),
+                       ("node_filesystem_files", "{inode}"),
+                       ("node_filesystem_files_free", "{inode}")):
+        metrics += metric(name, "mail01", mtype="gauge", unit=unit,
+                          labels={"mountpoint": "/var/log", "device": "/dev/vdc1",
+                                  "fstype": "ext4"},
+                          points=[(s, 4294967296) for s in range(0, 300, 15)])
+    metrics += metric("node_cpu_seconds_total", "mail01", unit="s",
+                      labels={"cpu": "0", "mode": "user"},
+                      points=[(0, 0), (15, 10), (30, 20)])
+    cap = write_capture(tmp_path / "capture", metrics, [], [])
+    wh = build(cap, tmp_path / "warehouse.db")
+    try:
+        checks = {c.id: c for c in oracle.run(WarehouseView(wh))}
+        check = checks["O-node-exporter-shape"]
+        assert check.status in ("warn", "fail"), (check.status, check.actual)
+        assert "never change" in check.actual
+    finally:
+        wh.close()

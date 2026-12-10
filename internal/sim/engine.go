@@ -2190,13 +2190,36 @@ func (e *engine) filesystems(cur Snapshot) []mountFS {
 	// files. A campaign of 12 400 messages is half a percent of the inodes.
 	files := int64(1310720)
 	queueFiles := int64(cur.QueueTotal) + 1024
+
+	// The other two filesystems are *not* frozen. A host that wrote 45 000 log
+	// lines during an incident has a /var/log that moves, and a value pinned to an
+	// exact power of two across every scrape is the same "this is a formula" tell
+	// the descriptor count had. The drift is the real direction - logs grow, the
+	// root volume churns - plus a per-scrape wobble, all of it a hash of the story
+	// step so a seed still reproduces byte for byte.
+	step := int64(cur.Story / worldStep)
+	wobble := func(salt int64, span int64) int64 {
+		return int64(float64(span)*(fdNoise(step*17+salt)-0.5)) * 2
+	}
+	// 6 GiB volume, log rotation keeps roughly 2 GiB in use: avail sits near 4 GiB
+	// and falls while a burst is being written.
+	logUsed := int64(1900*gib/1000) + int64(float64(cur.Story.Hours())*float64(gib)/140.0)
+	if cur.LocalBlocked {
+		logUsed += int64(40 * gib / 1000) // the ENOSPC and deferral storm
+	}
+	logAvail := 6*gib - logUsed + wobble(3, 96*gib/1000)
+
+	rootAvail := 17*gib - int64(float64(cur.Story.Hours())*float64(gib)/900.0) + wobble(11, 220*gib/1000)
+	if rootAvail < gib {
+		rootAvail = gib
+	}
 	return []mountFS{
 		{spoolPath, "/dev/vdb1", "ext4", size, cur.FilesystemAvail,
 			files, files - queueFiles},
-		{"/", "/dev/vda1", "ext4", 20 * gib, 17 * gib,
-			1310720, 1310720 - 58000},
-		{"/var/log", "/dev/vdc1", "ext4", 6 * gib, 4 * gib,
-			393216, 393216 - 12000},
+		{"/", "/dev/vda1", "ext4", 20 * gib, rootAvail,
+			1310720, 1310720 - 58000 - step*3},
+		{"/var/log", "/dev/vdc1", "ext4", 6 * gib, logAvail,
+			393216, 393216 - 12000 - step*4},
 	}
 }
 
@@ -2466,11 +2489,15 @@ func userAgent(r *rng.Source, sec int64, idx string) string {
 	return agents[r.Intn(len(agents), "ua", strconv.FormatInt(sec, 10), idx)]
 }
 
+// panicText is what a panicking shop-api logs. Every line has to be consistent
+// with the error-class counter, which reports connection failures and nothing
+// else: a `pq: syntax error` here would put a bad-SQL story in the logs that the
+// metric contradicts, and reconciling the two is the exercise.
 func panicText(r *rng.Source, at time.Duration) string {
 	lines := []string{
 		`panic: runtime error: invalid memory address or nil pointer dereference`,
-		`pq: syntax error at or near "WHERE"`,
 		`pq: terminating connection due to administrator command`,
+		`pq: canceling statement due to statement timeout`,
 		`FATAL: password authentication failed for user "shop"`,
 		`http: superfluous response.WriteHeader call`,
 	}

@@ -1690,6 +1690,18 @@ class Oracle:
                 if not self._series_any(family):
                     issues.append(f"no {family}: a mountpoint with only avail_bytes cannot be "
                                   "turned into a fullness ratio")
+            # Every mountpoint is used by something: a host that wrote 45 000 log
+            # lines has a /var/log that moves. A value pinned to an exact power of
+            # two across every scrape is the same "this is a formula" tell the
+            # descriptor count had, and it makes capacity reasoning on that disk
+            # impossible.
+            frozen = []
+            for s_ in self._series_any("node_filesystem_avail_bytes"):
+                vals = [v for _, v in s_.points]
+                if len(vals) >= 12 and len(set(vals)) == 1:
+                    frozen.append(f'{s_.labels.get("mountpoint", "?")}={vals[0]:.0f}')
+            if frozen:
+                issues.append("filesystems that never change at all: " + ", ".join(sorted(frozen)))
         fd_labels = {row["label"] for row in self.view.metrics.labels("process_open_fds")}
         if "process" in fd_labels:
             issues.append("process_open_fds is labelled by process name; node_exporter cannot do that")

@@ -257,8 +257,13 @@ attached to the 5xx rate.
 **Expectation.** Partially, and the gap is the lesson.
 
 Works: `shop-web` server span → `shop-api` child → `postgres` child. The failing
-trace carries `pq: syntax error at or near "WHERE"` as a log line with a
-`trace_id`, so Tempo → Loki works for the panic.
+trace carries the panic as a log line with a `trace_id` (`pq: terminating
+connection due to administrator command`, or a nil-pointer from the empty result),
+so Tempo → Loki works for the panic. Note that the panic text varies and that the
+*error class* is unambiguous: `db_client_query_errors_total{error_type}` reports
+connection failures and timeouts only, and `syntax` stays at zero — a SQL syntax
+error is a deterministic bug that would not scale with an outage, so its absence
+is one of the readings that rules "a bad migration" out.
 
 Does not work: the *audit* line (the actual executed statement) is on
 `postgres` with no trace id, and the whole mail failure is invisible in trace

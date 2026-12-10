@@ -145,7 +145,7 @@ func TestRestartReliefOutlastsAScrape(t *testing.T) {
 var crashSignatures = []string{
 	"panic:",
 	"pq: terminating connection due to administrator command",
-	"pq: syntax error",
+	"pq: canceling statement due to statement timeout",
 	"FATAL: password authentication failed",
 }
 
