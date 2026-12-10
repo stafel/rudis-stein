@@ -99,6 +99,9 @@ DEFECTS = {
     "slo_budget_matches_burn": "The error budget and the burn rate contradict each other",
     "queue_drains_when_healthy": "A healthy week never shows a backlog, so 'stuck' is unmeasurable",
     "cluster_identity": "The cluster the deploy log describes emits no pod or node identity",
+    "golden_signals_per_tier": "A service in the request path has no server-side golden signals",
+    "failure_has_a_denominator": "A failure counter has nothing to be a rate of",
+    "login_failures_track_the_mail_outage": "The customer-side face of the incident is invisible",
     "node_exporter_shape": "Host metrics are not node_exporter-shaped",
     "login_failures_semantics": "Login failures have no attempt denominator",
     "relay_retry_attempt": "The relay promises a retry it never attempts",
@@ -1673,6 +1676,105 @@ class Oracle:
                                 "apart, so they describe different restarts")
         c.status = "fail" if problems else "pass"
         c.detail = "; ".join(problems)
+
+    def check_golden_signals_per_tier(self, c: Check) -> None:
+        """Every HTTP tier exports latency, errors, traffic and saturation"""
+        c.category, c.severity = "missing_data", "high"
+        tiers = sorted({r["service"] for r in self.view.metrics.metrics()
+                        if r["name"] == "http.server.request.duration"})
+        c.expected = ("the semconv pair plus active_requests on every service that answers a "
+                      "request, so the four golden signals can be read for it and not inferred "
+                      "from a neighbour")
+        c.evidence = [{"query": "http.server.request.duration"},
+                      {"query": "http.server.request.count"},
+                      {"query": "http.server.active_requests"}]
+        # `shop-web` is the front door and `delivery` is CI; everything in the
+        # request path between them answers HTTP and has to be measurable.
+        expected = {"shop-web", "shop-api", "catalog", "cart", "checkout", "customer-account"}
+        missing = sorted(expected - set(tiers))
+        problems = []
+        if missing:
+            problems.append("tiers with no server-side golden signals: " + ", ".join(missing))
+        # Errors: the status code has to be a dimension, not a separate family
+        # nobody joins.
+        dur_labels = {r["label"] for r in self.view.metrics.labels("http.server.request.duration")}
+        if "http.response.status_code" not in dur_labels:
+            problems.append("the latency histogram carries no status code, so a slow failure and "
+                            "a slow success are the same series")
+        c.actual = f"{len(tiers)} tiers export the pair: {', '.join(tiers) or 'none'}"
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_failure_has_a_denominator(self, c: Check) -> None:
+        """Every failure counter has an attempt counter to be a rate of"""
+        c.category, c.severity = "missing_data", "medium"
+        pairs = [
+            ("dovecot.imap.login.failures", "dovecot.imap.login.attempts"),
+            ("customer.account.login.failures", "customer.account.login.attempts"),
+        ]
+        c.expected = ("each failure counter is accompanied by the attempts it is a share of, so "
+                      "the failure *rate* can rise while the volume falls")
+        c.evidence = [{"query": "customer.account.login.attempts"},
+                      {"query": "customer.account.login.failures"}]
+        rows = []
+        problems = []
+        for failure, attempts in pairs:
+            f = self._series_end(failure)
+            a = self._series_end(attempts)
+            if f is None:
+                continue  # absence is the other check's business
+            rows.append(f"{failure.split('.')[0]}: {f:.0f}/{a or 0}")
+            if not a:
+                problems.append(f"{failure} has no attempt denominator")
+            elif f > a:
+                problems.append(f"{failure} ({f:.0f}) exceeds its attempts ({a:.0f})")
+        if not rows:
+            c.status = "skip"
+            c.detail = "no login-failure counter in the capture"
+            return
+        c.actual = "; ".join(rows)
+        c.status = "fail" if problems else "pass"
+        c.detail = "; ".join(problems)
+
+    def check_login_failures_track_the_mail_outage(self, c: Check) -> None:
+        """Sign-in failures climb while reset mail cannot be delivered"""
+        c.category, c.severity = "misleading", "medium"
+        failures = self._series_any("customer.account.login.failures")
+        resets = self._series_any("customer.account.password_reset.requested")
+        c.expected = ("the account area is the customer-side face of the mail outage: while reset "
+                      "mail cannot be delivered, the sign-in failure rate rises and reset requests "
+                      "rise with it")
+        c.evidence = [{"query": "customer.account.login.failures"},
+                      {"query": "customer.account.password_reset.requested"},
+                      {"query": "messaging.client.messages.sent"}]
+        if not failures or not resets:
+            c.status = "skip"
+            c.detail = "the account-area counters are missing"
+            return
+        fp = [v for _, v in failures[0].points]
+        rp = [v for _, v in resets[0].points]
+        if len(fp) < 20:
+            c.status = "skip"
+            c.detail = "not enough samples to form a rate"
+            return
+        # First and last thirds, so a single tick cannot decide it.
+        n = len(fp) // 3
+        early = (fp[n] - fp[0]) / max(n, 1)
+        late = (fp[-1] - fp[-n]) / max(n, 1)
+        c.actual = (f"sign-in failures per sample {early:.3f} -> {late:.3f}; "
+                    f"reset requests total {rp[-1]:.0f}")
+        # The escalated rate is a design choice for the degraded phase; a capture
+        # that never degrades (the control week) is not a defect.
+        relay = self._series_any("messaging.client.messages.sent")
+        if not relay or (self._series_end("messaging.client.messages.sent",
+                                          {"smtp.outcome": "rejected"}) or 0) <= 0:
+            c.status = "skip"
+            c.detail = "the relay never rejects, so nothing degrades the account experience"
+            return
+        c.status = "pass" if late > early * 1.5 else "warn"
+        c.detail = "" if c.status == "pass" else (
+            "the sign-in failure rate does not move while reset mail is undeliverable, so the "
+            "customer-side face of the incident is invisible")
 
     def check_cluster_identity(self, c: Check) -> None:
         """The shop runs in a cluster, and the data says which pod and node"""

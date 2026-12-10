@@ -142,19 +142,21 @@ func Families() []Family {
 	return []Family{
 		{
 			Name: "http.server.request.duration", Service: ServiceShopWeb, Instrument: Histogram,
-			Unit: "s", Buckets: httpBuckets(), Cardinality: 128,
-			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
-			Doc:  "OTel semconv; the 5xx cliff lives here",
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 94,
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart, ServiceCheckout,
+				ServiceCustomerAccount},
+			Doc: "OTel semconv; the 5xx cliff lives here",
 		},
 		{
 			Name: "http.server.request.count", Service: ServiceShopWeb, Instrument: Counter,
-			Unit: "{request}", Cardinality: 128,
-			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
-			Doc:  "request counter, status label makes the outage obvious",
+			Unit: "{request}", Cardinality: 94,
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart, ServiceCheckout,
+				ServiceCustomerAccount},
+			Doc: "request counter, status label makes the outage obvious",
 		},
 		{
 			Name: "http.client.request.duration", Service: ServiceShopAPI, Instrument: Histogram,
-			Unit: "s", Buckets: httpBuckets(), Cardinality: 12,
+			Unit: "s", Buckets: httpBuckets(), Cardinality: 20,
 			Doc: "shop-api to catalog/cart/postgres, by upstream and response status",
 		},
 		{
@@ -175,9 +177,10 @@ func Families() []Family {
 			// indistinguishable from a slow dependency: latency says something is
 			// wrong, concurrency says whether the tier is queueing or waiting.
 			Name: "http.server.active_requests", Service: ServiceShopWeb, Instrument: Gauge,
-			Unit: "{request}", Cardinality: 4,
-			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart},
-			Doc:  "requests in flight (Little's law: arrival rate x latency)",
+			Unit: "{request}", Cardinality: 6,
+			Also: []string{ServiceShopAPI, ServiceCatalog, ServiceCart, ServiceCheckout,
+				ServiceCustomerAccount},
+			Doc: "requests in flight (Little's law: arrival rate x latency)",
 		},
 		{
 			// The burn rate the story says fires an alert. Derivable from the
@@ -451,6 +454,25 @@ func Families() []Family {
 			Name: "process_max_fds", Service: ServiceMail01, Instrument: Gauge,
 			Unit: "{file_descriptor}", Cardinality: 1,
 			Doc: "the exporter's own hard limit (1 MiB descriptors), not Postfix's",
+		},
+		{
+			// The account area's sign-in. The endpoints are the shop's, but the
+			// journey is not the shop front: a shopper who cannot sign in and cannot
+			// reset a password is the customer-side face of a mail outage, and it is
+			// the only shop-owned signal where that is visible.
+			Name: "customer.account.login.attempts", Service: ServiceCustomerAccount,
+			Instrument: Counter, Unit: "{attempt}", Cardinality: 1,
+			Doc: "web sign-in attempts; failures/attempts is the rate",
+		},
+		{
+			Name: "customer.account.login.failures", Service: ServiceCustomerAccount,
+			Instrument: Counter, Unit: "{failure}", Cardinality: 1,
+			Doc: "rejected sign-ins; climbs while reset mail cannot be delivered",
+		},
+		{
+			Name: "customer.account.password_reset.requested", Service: ServiceCustomerAccount,
+			Instrument: Counter, Unit: "{request}", Cardinality: 1,
+			Doc: "reset requests, each of which is a message for mail-relay to deliver",
 		},
 		{
 			// Descriptor pressure rises with the queue: the usual "too many open

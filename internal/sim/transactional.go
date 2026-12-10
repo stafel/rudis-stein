@@ -82,40 +82,115 @@ func (e *engine) transactionalMail(at time.Duration, ts time.Time, cur, prev Sna
 	// and they are the mail that never stops, whatever the campaign does.
 	n := poisson(0.3*e.logScale(), e.rng, "tx", stamp, "pw")
 	for i := 0; i < n && i < 2; i++ {
-		e.customerLogs(at, ts, ev, "password reset requested", i)
+		e.accountRequest(at, ts, ev, accountAction{route: "/account/password-reset",
+			status: "200", action: "password reset requested", idx: i})
 		e.sendTransactional(at, ts, cur, ev, model.MailPasswordReset)
 	}
 
-	// Logins and registrations: the customer service's own traffic. It is a real
-	// service with its own endpoints, and without a line of its own the only
-	// evidence it exists is that spans have a parent.
+	// Sign-in attempts. The account area is a real service with its own
+	// endpoints, and it exports the same golden signals as the rest of the shop,
+	// so "did sign-in get slower or did it start failing?" is a question the data
+	// answers. Failures are a share of attempts, not a separate story: a counter
+	// of failures with no denominator cannot be turned into a rate.
 	logins := poisson(2.4*e.logScale(), e.rng, "tx", stamp, "login")
 	for i := 0; i < logins && i < 4; i++ {
-		e.customerLogs(at, ts, ev, "login succeeded", i)
+		e.loginAttempt(at, ts, ev, cur, i)
 	}
 }
 
-// customerLogs writes the customer service's own lines: terse, one per request,
-// and never explaining anything about the incident. A service that emits traces
-// and nothing else looks like a phantom in a service list, which is a different
-// lesson than the one the incident is about.
-func (e *engine) customerLogs(at time.Duration, ts time.Time, ev *tickEvents, what string, idx int) {
+// accountAction is one request to the account area, as the emitter sees it.
+type accountAction struct {
+	route  string
+	status string
+	action string
+	// reason is set on a rejected sign-in, so the failure is not just a 401 but a
+	// 401 nobody can act on.
+	reason string
+	idx    int
+}
+
+// loginAttempt records one sign-in: the HTTP golden signals, the attempt, and -
+// when it fails - why. The failure is a *rate* only because the attempts are
+// exported too, which is the difference between "sign-in broke" and "sign-in is
+// down".
+//
+// A wrong password is background noise: shoppers mistype. What is not noise is
+// the escalation while mail is broken - someone cannot reset a forgotten password
+// because the reset mail never arrives, so they retry the old one - which shows
+// up as `reason="reset_pending"` alongside a rising reset-request counter. That
+// is the one shop-owned signal where the mail outage is visible from the
+// customer side.
+func (e *engine) loginAttempt(at time.Duration, ts time.Time, ev *tickEvents, cur Snapshot, idx int) {
 	stamp := strconv.FormatInt(int64(at/time.Minute), 10)
 	key := func(parts ...string) []string {
 		return append([]string{"cust", stamp, strconv.Itoa(idx)}, parts...)
 	}
-	user := fmt.Sprintf("kunde.%05d", e.rng.Intn(12000, key("user")...))
+	// MailNoticed is the Monday phase, when the mailboxes visibly degraded and the
+	// helpdesk started hearing about it. Before that nobody blames the shop for a
+	// password they cannot reset.
+	failChance := 0.06
+	if cur.MailNoticed {
+		failChance = 0.19
+	}
+	e.acctLoginAttempts++
+	if e.rng.Chance(failChance, key("fail")...) {
+		reason := "bad_credentials"
+		if e.rng.Chance(0.35, key("reason")...) {
+			reason = "reset_pending"
+		}
+		e.acctLoginFailures++
+		e.observeAccount(at, ts, ev, accountAction{route: "/account", status: "401",
+			action: "login failed", reason: reason, idx: idx}, key)
+		return
+	}
+	e.observeAccount(at, ts, ev, accountAction{route: "/account", status: "200",
+		action: "login succeeded", idx: idx}, key)
+}
+
+// observeAccount records one account-area request: the semconv server pair and
+// exactly one log line. One request, one line - duplicating the failure as both
+// INFO and WARN made the log count double the counter, and reconciling a log with
+// a metric is one of the exercises.
+func (e *engine) observeAccount(at time.Duration, ts time.Time, ev *tickEvents,
+	a accountAction, key func(...string) []string) {
+	start := e.eventTime(at, worldStep, e.rng, "custstart", int64(at/time.Minute), strconv.Itoa(a.idx))
 	ms := 3 + e.rng.Intn(60, key("ms")...)
+	severity := "INFO"
+	if a.status == "401" {
+		// A password hash compare, then a rejection: slower than a hit, and the
+		// kind of thing an attacker's credential stuffing looks like in latency.
+		ms = 90 + e.rng.Intn(120, key("ms401")...)
+		severity = "WARN"
+	}
+	end := e.atMost(start, time.Duration(ms)*time.Millisecond)
+	e.observeServer(model.ServiceCustomerAccount, a.route, a.status, start, end, ev)
+
+	user := fmt.Sprintf("kunde.%05d", e.rng.Intn(12000, key("user")...))
+	body := fmt.Sprintf("customer-account: %s user=%s duration=%dms ip=10.%d.%d.%d",
+		a.action, user, ms, e.rng.Intn(60, key("a")...), e.rng.Intn(250, key("b")...),
+		e.rng.Intn(250, key("c")...))
+	if a.reason != "" {
+		body += " reason=" + a.reason
+	}
 	ev.logs = append(ev.logs, emit.Log{
 		Service:  model.ServiceCustomerAccount,
-		Time:     e.eventTime(at, worldStep, e.rng, "custlog", int64(at/time.Minute), strconv.Itoa(idx)),
-		Severity: "INFO",
-		Body: fmt.Sprintf("customer: %s user=%s duration=%dms ip=10.%d.%d.%d",
-			what, user, ms, e.rng.Intn(60, key("a")...), e.rng.Intn(250, key("b")...),
-			e.rng.Intn(250, key("c")...)),
-		Attrs: emit.Attrs("customer.action", strings.ReplaceAll(what, " ", "_"),
-			"duration_ms", ms, "host.name", e.sc.Cast.ShopFQDN),
+		Time:     start,
+		Severity: severity,
+		Body:     body,
+		Attrs: emit.Attrs("customer.action", strings.ReplaceAll(a.action, " ", "_"),
+			"reason", a.reason, "duration_ms", ms, "http.route", a.route,
+			"http.response.status_code", a.status, "host.name", e.sc.Cast.ShopFQDN),
 	})
+}
+
+// accountRequest is the simple case: a request whose outcome is fixed.
+func (e *engine) accountRequest(at time.Duration, ts time.Time, ev *tickEvents, a accountAction) {
+	stamp := strconv.FormatInt(int64(at/time.Minute), 10)
+	key := func(parts ...string) []string {
+		return append([]string{"cust", stamp, strconv.Itoa(a.idx)}, parts...)
+	}
+	e.observeAccount(at, ts, ev, a, key)
+	e.acctPasswordResets++
 }
 
 // sendTransactional hands one message to the relay: an MTA-side log line, the

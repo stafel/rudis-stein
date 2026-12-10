@@ -118,8 +118,14 @@ type engine struct {
 	// are what leaves the shop, and relay traffic is cumulative per label set.
 	pendingConfirmations float64
 	pendingNotifications float64
-	txSent               int
-	cumRelay             map[string]float64
+	// The account area's own denominators, distinct from the mailbox sessions
+	// above: this is the *web* sign-in, a different system from IMAP. Failures are
+	// a share of attempts, so both are counted.
+	acctLoginAttempts  float64
+	acctLoginFailures  float64
+	acctPasswordResets float64
+	txSent             int
+	cumRelay           map[string]float64
 	// retries is the relay's own queue: messages the MTA refused with a 4xx and
 	// that are waiting for their next attempt. Without it "will retry" is a
 	// promise the data never keeps.
@@ -485,7 +491,11 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 				Start: dbStart, End: dbEnd, Status: root.Status,
 				Attrs: emit.Attrs("db.system", "postgresql", "db.operation.name", "SELECT"),
 			})
-			upstream := []string{"catalog", "cart", "postgres"}[e.rng.Intn(3, append(key(idx), "up")...)]
+			// The upstream is the service that owns the route, not a coin flip
+			// across the whole namespace: a `/checkout` that lands on `catalog` is
+			// a call graph no deployment produces, and it also hid the two tiers
+			// whose golden signals were missing (checkout, customer-account).
+			upstream := e.routeUpstream(route, idx)
 			// The HTTP callee reports the same transaction from its own side: that
 			// is what a real deployment looks like, and it is what makes "catalog
 			// has no telemetry at all" impossible to say about this capture.
@@ -493,6 +503,16 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 			// histogram, which the DB block already emits.
 			if upstream != model.ServicePostgres {
 				e.observeServer(upstream, route, status, dbStart, dbEnd, ev)
+				// `checkout` owns the checkout flow and calls the cart to read the
+				// basket, so the chain is shop-api -> checkout -> cart. Two hops is
+				// what the incident needs: the business KPI (orders, revenue) lives
+				// on checkout, and without its own server signals that KPI can only
+				// be explained by a neighbour.
+				if upstream == model.ServiceCheckout {
+					sub := e.atMost(dbStart, time.Duration(latency*25*float64(time.Millisecond)))
+					e.observeServer(model.ServiceCart, route, status, sub,
+						sub.Add(time.Duration(latency*90*float64(time.Millisecond))), ev)
+				}
 			}
 			// The grouping key is upstream * status code, and the emitted label set
 			// has to be exactly as fine as the key. A coarse class here would be a
@@ -513,6 +533,31 @@ func (e *engine) requestEvents(at time.Duration, ev *tickEvents) {
 			}
 			h.Observe(dbEnd.Sub(dbStart).Seconds())
 		}
+	}
+}
+
+// routeUpstream is the service a route belongs to. A shop of this shape has one
+// owning service per flow: browsing reads catalog, the cart and the checkout talk
+// to their own tiers, account pages go to the account area, and everything else
+// is the order API over SQL. The map is deliberately total - a route with no
+// owner would be a call that lands nowhere - and the fallback carries the
+// `postgres` sentinel, which the caller treats as "no HTTP callee".
+func (e *engine) routeUpstream(route string, idx string) string {
+	switch route {
+	case "/products", "/products/{id}", "/search":
+		return model.ServiceCatalog
+	case "/cart":
+		return model.ServiceCart
+	case "/checkout":
+		// The checkout flow owns the order: it is the tier the business KPIs belong
+		// to, so it has to be the one that answers, not a pass-through to the cart.
+		return model.ServiceCheckout
+	case "/account":
+		return model.ServiceCustomerAccount
+	case "/api/v1/support":
+		return model.ServiceShopAPI
+	default:
+		return model.ServicePostgres
 	}
 }
 
@@ -2007,6 +2052,27 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceMail01, Name: "process_max_fds", Unit: "{file_descriptor}",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.ExporterFDMax),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost}},
+	)
+
+	// --- account area ---------------------------------------------------------
+	// Sign-in is the one place a shopper interacts with the shop by name, and it is
+	// the shop-side surface of the mail outage: while reset mail cannot be
+	// delivered, people retry the password they remember and the failure rate
+	// climbs. Attempts are exported alongside failures so the two form a rate.
+	out = append(out,
+		emit.Metric{Service: model.ServiceCustomerAccount, Name: "customer.account.login.attempts",
+			Unit: "{attempt}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: e.acctLoginAttempts,
+			Attrs: map[string]string{"host.name": e.sc.Cast.ShopFQDN}},
+		emit.Metric{Service: model.ServiceCustomerAccount, Name: "customer.account.login.failures",
+			Unit: "{failure}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: e.acctLoginFailures,
+			Attrs: map[string]string{"host.name": e.sc.Cast.ShopFQDN}},
+		emit.Metric{Service: model.ServiceCustomerAccount,
+			Name: "customer.account.password_reset.requested",
+			Unit: "{request}", Instrument: model.Counter, Time: ts, Start: e.runStart,
+			Value: e.acctPasswordResets,
+			Attrs: map[string]string{"host.name": e.sc.Cast.ShopFQDN}},
 	)
 
 	// --- cluster --------------------------------------------------------------
