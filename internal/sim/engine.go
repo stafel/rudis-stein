@@ -2007,6 +2007,11 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.spool_used_bytes", Unit: "By",
 			Instrument: model.Gauge, Time: ts, Value: float64(cur.SpoolUsed),
 			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost, "spool": "/var/spool/postfix"}},
+		// The limit itself, so fullness is a division of two series rather than
+		// a constant copied out of the scenario.
+		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.spool_max_bytes", Unit: "By",
+			Instrument: model.Gauge, Time: ts, Value: float64(e.spoolMaxBytes()),
+			Attrs: map[string]string{"host.name": e.sc.Cast.MailHost, "spool": "/var/spool/postfix"}},
 		emit.Metric{Service: model.ServiceMail01, Name: "postfix.qmgr.queue_age_seconds", Unit: "s",
 			Instrument: model.Gauge, Time: ts, Value: cur.QueueAge,
 			Attrs: map[string]string{"queue": "deferred", "host.name": e.sc.Cast.MailHost}},

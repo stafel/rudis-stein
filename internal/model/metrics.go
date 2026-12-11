@@ -337,6 +337,14 @@ func Families() []Family {
 			Doc: "spool usage against spool_max_bytes",
 		},
 		{
+			// The denominator. Without it a student divides the spool by a
+			// number copied out of the scenario file, which silently rots the
+			// moment the cast changes - and the answer key did exactly that.
+			Name: "postfix.qmgr.spool_max_bytes", Service: ServiceMail01, Instrument: Gauge,
+			Unit: "By", Cardinality: 1,
+			Doc: "the spool's size; spool_used_bytes divided by this is the fullness",
+		},
+		{
 			// The age of the oldest deferred message. A count cannot tell "1 000
 			// messages for a second" from "1 000 messages for two days", and the
 			// second one is the incident: this is the series an alert on queue age

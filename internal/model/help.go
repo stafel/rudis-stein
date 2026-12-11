@@ -88,6 +88,7 @@ var metricHelp = map[string]string{
 	"postfix.qmgr.queue_bytes":              "Bytes held in the mail queue.",
 	"postfix.qmgr.queue_age_seconds":        "Age of the oldest message in the queue, in seconds.",
 	"postfix.qmgr.spool_used_bytes":         "Bytes used in the mail spool.",
+	"postfix.qmgr.spool_max_bytes":          "Total size of the mail spool, in bytes.",
 	"postfix.smtpd.messages_received_total": "Messages accepted by the SMTP listener, by origin.",
 	"postfix.local.status_total":            "Local mailbox deliveries, by final status.",
 	"postfix.process.open_fds":              "File descriptors open per Postfix daemon, by process name.",

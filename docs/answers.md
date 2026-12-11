@@ -80,9 +80,9 @@ inbound or local — can be written. Local delivery is refused with
 `ENOSPC`, which is why the shared mailboxes are empty from Saturday on.
 
 ```promql
-postfix_qmgr_spool_used_bytes / 21474836480          # 1.0 = full
+postfix_qmgr_spool_used_bytes / postfix_qmgr_spool_max_bytes    # 1.0 = full
 node_filesystem_avail_bytes{instance="mail01.rudisautotei.li", mountpoint="/var/spool/postfix"} # approaches 0
-postfix_qmgr_messages{queue="deferred"}{queue="deferred"}
+postfix_qmgr_messages{queue="deferred"}
 ```
 
 ```logql
@@ -384,7 +384,7 @@ Good answers cluster around:
    `postfix_qmgr_messages{queue="deferred"} > 1000` if you want the size too.
 3. **Spool fullness** — predicts the local-mail outage before it happens.
    ```promql
-   postfix_qmgr_spool_used_bytes / 21474836480 > 0.9   # 20 GiB spool, see cast
+   postfix_qmgr_spool_used_bytes / postfix_qmgr_spool_max_bytes > 0.9
    node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"} < 1e9
    node_filesystem_free_bytes{mountpoint="/var/spool/postfix"}
      - node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"}   # the root reserve

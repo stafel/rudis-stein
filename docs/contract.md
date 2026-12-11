@@ -139,6 +139,34 @@ Prometheus datasource can draw the exemplar dots that jump to Tempo. The
 datasource is provisioned with `exemplarTraceIdDestinations: trace_id`, so the
 exemplar label must be called `trace_id`.
 
+### The mail queue, and what it can answer
+
+The queue is the subject of the incident, so its metric set is spelled out. All
+of it is `mail01`, all of it is a gauge except the delivery counters.
+
+| Question | Series | Notes |
+|---|---|---|
+| How many messages, per queue? | `postfix_qmgr_messages{queue="active\|deferred\|incoming"}` | the split is exclusive; `sum()` is the total |
+| How old is the oldest deferred message? | `postfix_qmgr_queue_age_seconds{queue="deferred"}` | the alerting series: a count cannot tell "1000 for a second" from "1000 for two days" |
+| How much is queued? | `postfix_qmgr_queue_bytes` | total only, not split by queue |
+| How full is the spool? | `postfix_qmgr_spool_used_bytes` / `postfix_qmgr_spool_max_bytes` | both byte gauges; the ratio is the fullness |
+| Is the disk itself out of space? | `node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"}` | what an unprivileged process can still write |
+| Is it out of *inodes* instead? | `node_filesystem_files_free` | barely moves while the spool fills on bytes: rules an inode exhaustion out |
+| Is qmgr running out of descriptors? | `postfix_process_open_fds{postfix_process="qmgr"}` against `postfix_process_max_fds` | per daemon |
+
+Two deliberate gaps, both of which are the exercise rather than an oversight:
+
+- **`queue_bytes` is not split by queue.** The incident is 3.1 MB messages
+  accumulating in `deferred`; a per-queue byte count would be a shortcut to
+  "which queue is holding the disk". The message counts plus the message size in
+  the scenario are enough to reason it out, which is the intended work.
+- **There is no per-recipient-domain depth.** "6700 messages to gmx.ch" has to be
+  recovered from the `550` log lines, not from a label.
+
+The spool limit is a **series**, not a constant. It used to be a number in the
+answer key, which silently rots if the scenario's `spool_max_bytes` changes;
+`postfix_qmgr_spool_max_bytes` makes fullness a division of two series.
+
 ## 4. Logs
 
 Send OTLP log records with `severityText` and `severityNumber` set, and with the
