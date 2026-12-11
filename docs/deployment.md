@@ -275,6 +275,101 @@ report as `Synced / Healthy` while the pipeline is dead:
 `ImagePullBackOff`. The lab's own image is reported as `skip` before its first
 release and verified by `make public-check` afterwards.
 
+## Supported platforms
+
+The chart is architecture-neutral and pulls a published manifest list, so nothing
+is built or imported on the node:
+
+```
+ghcr.io/stafel/rudis-stein     linux/amd64 + linux/arm64
+```
+
+| Host | Node arch | Pulls |
+|---|---|---|
+| Debian / x86 SBC | `linux/amd64` | the `amd64` image |
+| Raspberry Pi 4/5, 64-bit OS | `linux/arm64` | the `arm64` image |
+| Apple Silicon Mac (k3s in a Linux VM, or `k3d`) | `linux/arm64` | the `arm64` image |
+| Intel Mac (k3s in a Linux VM, or `k3d`) | `linux/amd64` | the `amd64` image |
+
+k3s is Linux-only: on macOS it runs inside a Linux VM (Lima, Multipass, UTM) or
+as `k3d` (k3s in Docker). Nothing else changes.
+
+The GHCR package is public, so no pull secret is needed. Verify that with
+`make public-check TAG=<version>` — it asks the registry anonymously, exactly as
+a student's kubelet would.
+
+Notes:
+
+- Use a 64-bit OS on the Pi: Tempo has no `arm/v7` image, so 32-bit Raspberry Pi
+  OS cannot run the full stack. `linux/amd64` on a Pi is not a thing; an x86 SBC
+  is.
+- The chart requests roughly 1 GiB and is capped near 3.5 GiB. Give the k3s VM at
+  least 4 GiB (8 GiB comfortable) and a Pi at least 4 GiB; below that, set
+  `shop-sim.serve.profile: small` in `values.yaml`.
+
+### Deploying a local build
+
+Offline, or while changing the emitter, build under the same tag the chart
+expects so it resolves without a registry:
+
+```bash
+make image        # tags ghcr.io/stafel/rudis-stein:<version> locally
+k3s ctr images import <(podman save ghcr.io/stafel/rudis-stein:<version>)
+# k3d:  k3d image import ghcr.io/stafel/rudis-stein:<version> -c <cluster>
+```
+
+## Laptop without Kubernetes
+
+A separate compose stack, for a machine with a container runtime and no cluster.
+It shares nothing with the chart, so a change to one does not silently change the
+other.
+
+```bash
+make up      # podman compose: collector, Prometheus, Loki, Tempo, Grafana
+make load    # load the default incident into it
+make down
+```
+
+`make load` runs the locally built binary. Without a Go toolchain, load through
+the published image instead:
+
+```bash
+make up && (cd deploy/compose && podman compose run --rm shop-sim)
+```
+
+`make down` keeps the `grafana-data` volume: dashboards and alert rules are the
+deliverable of the exercise and survive a restart. The Prometheus, Loki and Tempo
+data is disposable.
+
+## Cutting a release
+
+Tag when the **Go code** changes; a chart-only change needs no new image, because
+Argo CD tracks `main` and the chart ships separately from the binary. A tag that
+only bumps the chart produces a functionally identical image under a new version
+string.
+
+A tag push runs `.github/workflows/release.yml`, which tests first and then
+publishes both artefacts. Their addresses are the repository's own, so there is
+nothing to register anywhere:
+
+| Artefact | Address |
+|---|---|
+| container image (amd64 + arm64) | `ghcr.io/stafel/rudis-stein:<version>` |
+| binaries (linux/darwin × amd64/arm64) | `github.com/stafel/rudis-stein/releases/download/v<version>/` |
+| checksums | `SHA256SUMS` in the same release |
+
+```bash
+make tag VERSION=0.2.0     # git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release produces the image tags `0.2.0`, `0.2`, `sha-<short>` and `latest`,
+plus the four binaries. Bumping the lab is then one edit to `shop-sim.image.tag`
+in `charts/otel-lab/values.yaml`.
+
+`.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
+`go vet`, `go test`, the workflow linter, the chart render and the deterministic
+oracle. It builds no images — that cost belongs to a release.
+
 ## Version bumping
 
 ```bash
