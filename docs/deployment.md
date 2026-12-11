@@ -150,6 +150,17 @@ curl -s -u admin:admin http://<host>/api/frontend/settings | jq -r .appUrl
 To remove the ingress entirely, set `grafana.ingress.enabled: false`; then
 `make ui` is the only way in.
 
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Grafana rejects `admin`/`admin` | the admin password is written **only when Grafana initialises its database**; a pod that came up before the secret had its final value keeps the old one | `kubectl -n otel-lab rollout restart deploy/grafana` - persistence is off, so the new pod re-initialises from the secret. `make login` prints what the secret really holds |
+| `too many consecutive incorrect login attempts` | Grafana's brute-force protection, after a handful of failed logins | wait ~5 minutes, or restart the pod as above; then log in once with the correct credentials |
+| `http://<host>/` returns `404 page not found` from Traefik | the ingress is disabled, or the host in the request does not match the ingress rule | `kubectl -n otel-lab get ingress grafana`; check `global.ingress.host` matches the URL you typed |
+| share/snapshot/embed links point at `:3000` | `root_url` is not set, so Grafana falls back to `http://<domain>:3000/` | set `global.ingress.host`; it derives `root_url`. `make verify` fails on the mismatch |
+| a dashboard panel is empty | the query or the time range, not necessarily the stack | `make smoke` proves delivery; if it passes, the data arrived and the query is wrong (`docs/contract.md`) |
+| `ImagePullBackOff` on a Pi or Apple Silicon host | the image has no `arm64` build | `make arch` names it |
+
 ## Verified without a cluster
 
 `make verify` renders the chart and asserts the things Argo CD would happily
