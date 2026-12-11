@@ -780,10 +780,26 @@ shop-sim:
     pullPolicy: IfNotPresent
   # The collector in this same namespace. Port 4317 is OTLP/gRPC.
   otlpEndpoint: otel-collector:4317
-  # One-shot: backdate the whole incident into the last 45 minutes, so a fresh
-  # install has data in every backend the moment Argo reports Healthy.
+  # One-shot backfill of the whole incident into the last 45 minutes.
+  #
+  # OFF by default, and that is a teaching decision, not laziness. The load
+  # compresses all 16h27m of story - including the outage, the destructive
+  # DELETE and the restore - into the 45 minutes *before* the live run starts.
+  # A student who opens Grafana on "last 1 hour" therefore sees the ending
+  # before the replay has reached it. For a course that watches the incident
+  # unfold, that is a spoiler.
+  #
+  # Turn it on for the opposite briefing - "here is a finished incident,
+  # investigate it" - where having the whole story already present is the point:
+  #
+  #     shop-sim:
+  #       load:
+  #         enabled: true
+  #
+  # The live run needs no backfill to be useful: it emits the healthy baseline
+  # from the first tick, so dashboards have data within a minute of install.
   load:
-    enabled: true
+    enabled: false
     window: 45m
     variant: leak-to-field
     profile: vm

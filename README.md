@@ -138,8 +138,10 @@ kubectl -n otel-lab get application otel-lab -o yaml   # if installed via Argo
 | `alert-sink` | where alerts are delivered; no mail account needed |
 | `shop-sim` | the incident: a load Job that runs once, plus a live `serve` Deployment |
 
-The load Job is a post-install/PostSync hook, so **a fresh install already has 45
-minutes of the incident in every backend** by the time Argo reports `Healthy`.
+The live run starts with the healthy baseline and replays the whole story over
+~98 minutes at 10x. A PostSync load Job is available for the "investigate a
+finished incident" briefing, but is **off by default**: it backdates the entire
+story, including the ending, into the past window.
 
 ```bash
 make verify   # render the chart, validate endpoints, dashboards, RBAC (no cluster)

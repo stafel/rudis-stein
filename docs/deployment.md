@@ -195,9 +195,13 @@ make ui               # investigate
 
 Things worth knowing about the run:
 
-- **The first minutes already have data.** The `PostSync` load Job backdates the
-  whole incident into the last 45 minutes, so a dashboard is populated the moment
-  Argo reports `Healthy` - before the live pass has covered the first phase.
+- **The run is not spoiled by a backfill.** `shop-sim.load.enabled` is `false` by
+  default. The load Job compresses all 16h27m - outage, destructive DELETE and
+  restore included - into the 45 minutes *before* the live run starts, so a
+  student on "last 1 hour" would see the ending before the replay reaches it. The
+  live run emits the healthy baseline from its first tick, so dashboards fill
+  within a minute without it. Set `shop-sim.load.enabled: true` for the other
+  briefing: a finished incident to investigate, with the whole story present.
 - **A pass that ends restarts.** `serve` exits when the story completes and
   Kubernetes starts it again, so an overrun gets a fresh pass instead of a dead
   simulator. Prometheus keeps 7 days, so narrow Grafana to the last hour to see
