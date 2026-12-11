@@ -100,7 +100,16 @@ install: ## apply the app-of-apps into an existing Argo CD
 
 uninstall: ## remove the Application and the namespace it created
 	kubectl delete -f deploy/argocd/app-of-apps.yaml --ignore-not-found
-	kubectl delete namespace --ignore-not-found $(NAMESPACE)
+	# The load Job is an Argo hook, so Argo put its hook-finalizer on it. With the
+	# Application gone, nothing is left to remove that finalizer and the namespace
+	# would hang in Terminating forever - after which the next `make bootstrap`
+	# silently creates nothing. Clearing it only for jobs we own.
+	@for j in $$(kubectl -n $(NAMESPACE) get jobs -o name 2>/dev/null | grep shop-sim); do \
+		echo "clearing hook finalizer on $$j"; \
+		kubectl -n $(NAMESPACE) patch "$$j" --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true; \
+	done
+	kubectl delete namespace --ignore-not-found --timeout=180s $(NAMESPACE) || \
+		echo "namespace still terminating; re-run 'make uninstall' in a minute"
 
 verify: ## render every app and lint the manifests and dashboards (no cluster)
 	./scripts/verify.sh

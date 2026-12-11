@@ -223,6 +223,33 @@ Things worth knowing about the run:
 | share/snapshot/embed links point at `:3000` | `root_url` is not set, so Grafana falls back to `http://<domain>:3000/` | set `global.ingress.host`; it derives `root_url`. `make verify` fails on the mismatch |
 | a dashboard panel is empty | the query or the time range, not necessarily the stack | `make smoke` proves delivery; if it passes, the data arrived and the query is wrong (`docs/contract.md`) |
 | `ImagePullBackOff` on a Pi or Apple Silicon host | the image has no `arm64` build | `make arch` names it |
+| a fresh install creates nothing and the Application says `Missing` | the previous `otel-lab` namespace is stuck `Terminating`, so nothing can be created in it | see below |
+| `kubectl delete namespace otel-lab` never finishes | an Argo hook finalizer outlived the Application | see below |
+
+### A namespace that will not terminate
+
+The load Job is an Argo CD hook, and Argo marks hook objects with the finalizer
+`argocd.argoproj.io/hook-finalizer`. If the Application is deleted while that Job
+still exists - typically after a failed load - nothing is left to remove the
+finalizer, so the namespace hangs in `Terminating` and every later install
+silently creates nothing. It looks like `kubectl apply` did nothing, because it
+did.
+
+```bash
+kubectl get ns otel-lab                       # Terminating, and stays that way
+```
+
+Clear it:
+
+```bash
+kubectl -n otel-lab patch job shop-sim-load \
+  --type merge -p '{"metadata":{"finalizers":null}}'
+kubectl get ns otel-lab -w                    # gone within seconds
+```
+
+`make uninstall` now does this for you before deleting the namespace, and the
+chart deletes a *successful* load Job immediately (`HookSucceeded`), so only the
+failed case needs the manual step.
 
 ## Verified without a cluster
 

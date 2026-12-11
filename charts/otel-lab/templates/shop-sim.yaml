@@ -84,7 +84,15 @@ metadata:
     # ordinary resource: created once, it runs once, which is the same effect
     # that is wanted there.
     argocd.argoproj.io/hook: PostSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # BeforeHookCreation replaces a previous run instead of colliding with it.
+    # HookSucceeded deletes a successful run immediately: Argo marks hook objects
+    # with `argocd.argoproj.io/hook-finalizer`, and a Job left lying around keeps
+    # that finalizer. Deleting the Application while such a Job still exists
+    # leaves the finalizer orphaned - nothing is left to remove it - so the
+    # namespace hangs in Terminating and the next install silently creates
+    # nothing. Deleting the success case shrinks that window to the failed case,
+    # which docs/deployment.md shows how to clear.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: 0
   template:
