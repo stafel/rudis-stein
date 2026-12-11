@@ -96,6 +96,14 @@ prometheus:
       static_configs:
         - targets:
             - otel-collector:8889
+    # The collector's own telemetry. Separate job so otelcol_* series stay
+    # distinguishable from the simulated dataset.
+    - job_name: otel-collector-internal
+      honor_labels: true
+      scrape_interval: 30s
+      static_configs:
+        - targets:
+            - otel-collector:8888
 
   # Nothing scrapes the cluster itself: every series arrives from the collector.
   rbac:
@@ -599,6 +607,15 @@ opentelemetry-collector:
       containerPort: 8889
       servicePort: 8889
       protocol: TCP
+    # The collector's own telemetry (otelcol_receiver_accepted_spans_total,
+    # otelcol_exporter_sent_*). The Stack health dashboard reads it, and an
+    # unreachable port there is why that dashboard can look empty while the
+    # pipeline is fine.
+    instrumentation:
+      enabled: true
+      containerPort: 8888
+      servicePort: 8888
+      protocol: TCP
 
   config:
     exporters:
@@ -728,13 +745,12 @@ opentelemetry-collector:
           # dashboard empty. Cheap at course volumes, and it is what makes "is
           # my data actually flowing" answerable.
           level: detailed
-          readers:
-            - periodic:
-                interval: 60000
-                exporter:
-                  otlp:
-                    protocol: http/protobuf
-                    endpoint: http://prometheus-server:80/api/v1/otlp/v1/metrics
+          # No OTLP reader: Prometheus scrapes :8888 instead. Pushing to
+          # /api/v1/otlp/v1/metrics required --web.enable-otlp-receiver, which
+          # was removed when the dataset moved to the scrape path - leaving it
+          # logged a 404 every minute and left the Stack health dashboard empty.
+          # The default reader serves these metrics on :8888 in Prometheus
+          # format, which needs no receiver at all.
 
       pipelines:
         logs:
