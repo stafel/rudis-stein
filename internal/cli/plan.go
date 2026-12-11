@@ -194,7 +194,7 @@ func PrintVersion(out io.Writer) {
 
 // Usage writes the command overview.
 func Usage(out io.Writer) {
-	fmt.Fprint(out, `shop-sim — synthetic OpenTelemetry for the rudisauto.ch newsletter incident
+	fmt.Fprint(out, `shop-sim — synthetic OpenTelemetry for the rudisautoteile.ch newsletter incident
 
 usage:
   shop-sim plan     [flags]   print the timeline, the resolved variant and the volume; sends nothing

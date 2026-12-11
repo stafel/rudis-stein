@@ -267,7 +267,7 @@ func TestInstanceIDsAreStableAndPerService(t *testing.T) {
 	if len(ids) != len(model.Services()) {
 		t.Fatalf("%d resources, want %d", len(ids), len(model.Services()))
 	}
-	if got := ids[model.ServiceMail01]; got != "mail01.rudisauto.ch" {
+	if got := ids[model.ServiceMail01]; got != "mail01.rudisautoteile.ch" {
 		t.Fatalf("mail01 instance = %q, want the mail host", got)
 	}
 

@@ -1171,7 +1171,7 @@ func (e *engine) serverAddress(service string) string {
 func mailPeer(r *rng.Source, parts []string) (string, string) {
 	hosts := []string{
 		"relay.mailchannels.net", "mx1.hispeed.ch", "smtp.gmail.com",
-		"mail.rudisauto.ch", "outbound.sunrise.ch", "mx02.bluewin.ch",
+		"mail.rudisautoteile.ch", "outbound.sunrise.ch", "mx02.bluewin.ch",
 	}
 	host := hosts[r.Intn(len(hosts), parts...)]
 	ip := fmt.Sprintf("14.%d.%d.%d",
@@ -1338,7 +1338,7 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 				fmt.Sprintf("[job:build] pipeline #1184 started for shop/newsletter-worker (ref: main, sha: 9f1c2ab, trigger: push)"),
 				emit.Attrs("delivery.pipeline", 1184, "delivery.stage", "build", "delivery.commit", "9f1c2ab"))
 			add(model.ServiceDelivery, "INFO",
-				fmt.Sprintf("[job:build] $ docker build -t registry.rudisauto.ch/shop/newsletter-worker:%s .", e.sc.Cast.DeployVersion),
+				fmt.Sprintf("[job:build] $ docker build -t registry.rudisautoteile.ch/shop/newsletter-worker:%s .", e.sc.Cast.DeployVersion),
 				emit.Attrs("delivery.stage", "build", "delivery.version", e.sc.Cast.DeployVersion))
 			add(model.ServiceDelivery, "INFO",
 				"job:build succeeded in 74s (layers cached: 8/11, image 84.2 MB)",
@@ -1347,7 +1347,7 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 				"job:push pushed manifest sha256:6f2a91c4d0e18a37 (9 layers, compressed 84.2 MB)",
 				emit.Attrs("delivery.stage", "push", "delivery.version", e.sc.Cast.DeployVersion))
 			add(model.ServiceDelivery, "INFO",
-				fmt.Sprintf("[job:deploy] $ kubectl -n shop set image deploy/newsletter-worker worker=registry.rudisauto.ch/shop/newsletter-worker:%s", e.sc.Cast.DeployVersion),
+				fmt.Sprintf("[job:deploy] $ kubectl -n shop set image deploy/newsletter-worker worker=registry.rudisautoteile.ch/shop/newsletter-worker:%s", e.sc.Cast.DeployVersion),
 				emit.Attrs("delivery.stage", "deploy", "deployment.environment", "production",
 					"deployment.version", e.sc.Cast.DeployVersion))
 			add(model.ServiceDelivery, "INFO",
@@ -1391,8 +1391,8 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 		if at == e.world.phaseStart("cab-detection") &&
 			e.res.Axes.RecipientDisclosure != scenario.DisclosureBCC {
 			add(model.ServiceMail01, "INFO",
-				"Mail von externer Adresse an <security@rudisauto.ch>: Newsletter-Verteiler offengelegt (gesendet Montagabend)",
-				emit.Attrs("mailbox", "security@rudisauto.ch", "mail.direction", "inbound"))
+				"Mail von externer Adresse an <security@rudisautoteile.ch>: Newsletter-Verteiler offengelegt (gesendet Montagabend)",
+				emit.Attrs("mailbox", "security@rudisautoteile.ch", "mail.direction", "inbound"))
 			add(model.ServiceTicketing, "WARN",
 				"CAB: Datenschutzvorfall bestätigt, Änderung rückgängig machen, Entwickler aufgeschaltet",
 				emit.Attrs("ticket.channel", "cab", "ticket.priority", "critical"))
@@ -1476,7 +1476,7 @@ func (e *engine) lifecycleLogs(at time.Duration, ts time.Time, cur Snapshot, ev 
 	case "artifact-rescue":
 		if at == e.world.phaseStart("artifact-rescue") && e.world.restoreNeeded() {
 			add(model.ServiceDelivery, "INFO",
-				fmt.Sprintf("[job:rollback] $ crane manifest registry.rudisauto.ch/shop/newsletter-worker:%s", e.sc.Cast.PreviousVersion),
+				fmt.Sprintf("[job:rollback] $ crane manifest registry.rudisautoteile.ch/shop/newsletter-worker:%s", e.sc.Cast.PreviousVersion),
 				emit.Attrs("delivery.stage", "deploy", "delivery.version", e.sc.Cast.PreviousVersion))
 			add(model.ServiceDelivery, "ERROR",
 				"job:rollback MANIFEST_UNKNOWN: manifest unknown (tag not found, last gc: 2024-11-08)",

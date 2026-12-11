@@ -1,6 +1,6 @@
-# Incident brief — Rüdis Auto AG (control week)
+# Incident brief — Rudis Autoteile (control week)
 
-You are the on-call Site Reliability Engineer for Rüdis Auto AG. This is a
+You are the on-call Site Reliability Engineer for Rudis Autoteile. This is a
 **normal week**: no page, no report, nothing anybody has complained about. The
 week includes the regular Friday-evening newsletter deploy with a developer's
 test send, a scheduled Saturday campaign, an MTA restart during a maintenance

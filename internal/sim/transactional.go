@@ -232,7 +232,7 @@ func (e *engine) sendTransactional(at time.Duration, ts time.Time, cur Snapshot,
 	if rejected {
 		ev.logs = append(ev.logs, emit.Log{
 			Service: model.ServiceMail01, Time: when, Severity: "WARN",
-			Body: fmt.Sprintf("postfix/smtpd[2%03d]: NOQUEUE: reject: RCPT from mail-relay.rudisauto.ch[10.71.4.9]: %s; from=<shop@%s> to=<%s> proto=ESMTP helo=<mail-relay.rudisauto.ch>",
+			Body: fmt.Sprintf("postfix/smtpd[2%03d]: NOQUEUE: reject: RCPT from mail-relay.rudisautoteile.ch[10.71.4.9]: %s; from=<shop@%s> to=<%s> proto=ESMTP helo=<mail-relay.rudisautoteile.ch>",
 				e.rng.Intn(900, key("pid")...), insufficientStorage, e.sc.Cast.ShopFQDN, recipient),
 			Attrs: emit.Attrs("host.name", e.sc.Cast.MailHost, "queue", "rejected",
 				"mail.recipient.address", recipient, "smtp.status_code", "452",

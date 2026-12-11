@@ -1,6 +1,6 @@
-# Incident brief — Rüdis Auto AG
+# Incident brief — Rudis Autoteile
 
-You are the on-call Site Reliability Engineer for Rüdis Auto AG. It is Wednesday
+You are the on-call Site Reliability Engineer for Rudis Autoteile. It is Wednesday
 morning and the following has been reported to you. This is everything you know
 before you look at any telemetry.
 

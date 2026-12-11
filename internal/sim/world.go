@@ -34,7 +34,7 @@ func NewFacts(sc *scenario.Scenario) Facts {
 		MessageBytes:   sc.Cast.MessageBytes,
 		LocalMailBytes: 18 * 1024,
 		SpoolMax:       sc.Cast.SpoolMaxBytes,
-		OwnDomain:      "rudisauto.ch",
+		OwnDomain:      "rudisautoteile.ch",
 		Domains:        append([]string{}, sc.Cast.ExternalDomains...),
 	}
 }

@@ -405,10 +405,10 @@ func instanceIDFor(service, version string) string {
 	switch service {
 	case model.ServiceMail01:
 		// A host, not a pod: its instance is the hostname node_exporter runs on.
-		return "mail01.rudisauto.ch"
+		return "mail01.rudisautoteile.ch"
 	case model.ServiceTicketing:
 		// A bought SaaS: the tenant, not a workload of the shop's.
-		return "zammad.rudisauto.ch"
+		return "zammad.rudisautoteile.ch"
 	}
 	// A pod's instance is its pod name, which is what an operator greps for and
 	// what the k8s.pod.name attribute says. A version change produces a new pod,

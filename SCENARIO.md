@@ -1,4 +1,4 @@
-# SCENARIO — "the newsletter Friday" (rudisauto.ch)
+# SCENARIO — "the newsletter Friday" (rudisautoteile.ch)
 
 The single incident every preset of this simulator tells, and what the data must
 show. Source of truth: `postmortem.md`. Everything below is the *story*; the
@@ -15,8 +15,8 @@ security report — are German. Students must handle both.
 
 | Element | Value |
 |---|---|
-| Company / shop | Rüdis Auto AG, `www.rudisauto.ch` (shop), `shop-api` behind it |
-| Mail infra | `mail01.rudisauto.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced**: no spans, only metrics and log lines without `trace_id` |
+| Company / shop | Rudis Autoteile, `www.rudisautoteile.ch` (shop), `shop-api` behind it |
+| Mail infra | `mail01.rudisautoteile.ch` — Postfix-style MTA (`mail01`) + Dovecot-style IMAP, **untraced**: no spans, only metrics and log lines without `trace_id` |
 | Shop SMTP path | `mail-relay` (the app's instrumented SMTP client wrapper) → `mail01`; the submissions are traced, the deliveries are not |
 | Ordinary mail | `mail-relay` sends order confirmations (`checkout`, one per order), ticket acknowledgements (`shop-api`) and password resets (`customer-account`): ~1.3 messages per active story minute, all week |
 | Shop services | `shop-web` (the storefront), `shop-api` (the order API behind it), `cart`, `checkout`, `catalog` (product data), `customer-account` (account area: web login and password reset). Each is a single-replica deployment in namespace `shop`, and each exports the HTTP golden signals — except `customer-account`, whose sign-in page is the one place a *shopper* interacts with the shop by name |

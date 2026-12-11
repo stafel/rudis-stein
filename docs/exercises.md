@@ -1,6 +1,6 @@
 # Exercises — the newsletter incident
 
-You are the on-call engineer for Rüdis Auto AG. The shop is `shop-web` /
+You are the on-call engineer for Rudis Autoteile. The shop is `shop-web` /
 `shop-api`, the mail server is `mail01`, and the only thing you have is
 telemetry. Nobody will give you a timeline: build it from the data.
 

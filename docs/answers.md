@@ -49,12 +49,12 @@ count by (__name__) ({job="mail01"})
 ```
 
 `job` comes from `service.name` and `instance` from `service.instance.id`, so the
-mail server is `{job="mail01", instance="mail01.rudisauto.ch"}`. That matters for
+mail server is `{job="mail01", instance="mail01.rudisautoteile.ch"}`. That matters for
 the node-level families, which share their names with the lab cluster's real
 node_exporter:
 
 ```promql
-node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool/postfix"}
+node_filesystem_avail_bytes{instance="mail01.rudisautoteile.ch", mountpoint="/var/spool/postfix"}
 ```
 
 ```logql
@@ -81,13 +81,13 @@ inbound or local — can be written. Local delivery is refused with
 
 ```promql
 postfix_qmgr_spool_used_bytes / 21474836480          # 1.0 = full
-node_filesystem_avail_bytes{instance="mail01.rudisauto.ch", mountpoint="/var/spool/postfix"} # approaches 0
+node_filesystem_avail_bytes{instance="mail01.rudisautoteile.ch", mountpoint="/var/spool/postfix"} # approaches 0
 postfix_qmgr_messages{queue="deferred"}{queue="deferred"}
 ```
 
 ```logql
 {service_name="mail01"} |= "No space left on device"
-{service_name="mail01"} |= "jobs@rudisauto.ch" |= "deferred"
+{service_name="mail01"} |= "jobs@rudisautoteile.ch" |= "deferred"
 ```
 
 **Expected numbers.** Spool reaches 20 GiB during `spam-loop` and never
@@ -345,7 +345,7 @@ honest query is `resets()` plus a look at the raw counter.
 {service_name="newsletter-worker"} |= "To: header"
 # building To: header with 12400 addresses (421600 bytes)
 {service_name="newsletter-worker"} |= "Campaign NL-2024-11 started"
-{service_name="mail01"} |= "security@rudisauto.ch"     # the disclosure report
+{service_name="mail01"} |= "security@rudisautoteile.ch"     # the disclosure report
 {service_name="mail01"} |= "to=<kunde.00042@gmx.ch>"   # individual recipients
 ```
 

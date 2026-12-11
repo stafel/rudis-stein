@@ -1,6 +1,6 @@
 # shop-sim
 
-Synthetic OpenTelemetry for one very bad week at Rüdis Auto AG.
+Synthetic OpenTelemetry for one very bad week at Rudis Autoteile.
 
 `shop-sim` fabricates the metrics, traces and logs that a small self-built online
 shop and its mail server would have emitted during the newsletter incident
