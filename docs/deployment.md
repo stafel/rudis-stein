@@ -89,42 +89,66 @@ handled differently and deliberately:
 That is the correct Kubernetes answer (controllers converge) rather than a
 scheduling order that only holds on a cold install.
 
-## Exposing Grafana through an ingress
+## Grafana's URL
 
-The chart defaults to `ingress.enabled: false`, because a student's cluster has
-no ingress controller and an Ingress that never routes is worse than none. With a
-controller present, one block in `values.yaml` is enough:
+k3s installs **Traefik as its default ingress controller**, so every student
+cluster already has something to route through. The ingress is therefore on by
+default, and the only thing to choose is the hostname - one value at the top of
+`charts/otel-lab/values.yaml`:
 
 ```yaml
-grafana:
+global:
   ingress:
-    enabled: true
-    ingressClassName: traefik
-    hosts:
-      - otel-lab.example.org
-  grafana.ini:
-    server:
-      root_url: http://otel-lab.example.org/
+    host: ""            # catch-all: http://<node-ip>/, no DNS needed
+    # host: lab.local   # a name, which must resolve to a node IP
 ```
 
-Two things trip people up, and both are silent:
+| `global.ingress.host` | Grafana is at | Needs |
+|---|---|---|
+| `""` (default) | `http://<node-ip>/` | nothing |
+| `lab.local` | `http://lab.local/` | the name resolves (DNS or `/etc/hosts`) |
 
-- **`grafana.ini` is a literal key containing a dot**, not `grafana: {ini: ...}`.
-  It is the grafana chart's own naming. A nested block is ignored without a word.
-- **`root_url` is mandatory.** The chart derives `server.domain` from the ingress
-  host but leaves `root_url` unset, so Grafana falls back to
-  `http://<domain>:3000/` - a port no ingress serves. Login still works because
-  the login POST is relative, so the breakage only shows up afterwards: every
-  share link, snapshot, embed and public dashboard points at the dead port.
+k3s publishes Traefik as a `LoadBalancer` on the node addresses, so with the
+default empty host any request arriving at a node reaches Grafana with no DNS
+configuration at all. `make ui` (port-forward to `localhost:3000`) always works
+too, and is the fallback if the ingress is disabled.
 
-`make verify` now fails on exactly that pair: an enabled Ingress with no
-`root_url`, a `root_url` host that is not an ingress host, or a `root_url` port
-other than 80/443. Confirm it took with:
+That single value drives **both** the Ingress rule and Grafana's
+`server.root_url`:
+
+```yaml
+  ingress:
+    hosts:
+      - '{{ .Values.global.ingress.host }}'
+  grafana.ini:
+    server:
+      root_url: '{{ with .Values.global.ingress.host }}http://{{ . }}/{{ end }}'
+```
+
+Two details make that work, and both are easy to lose:
+
+- `grafana.ini` is a **literal key containing a dot**, the grafana chart's own
+  naming - not a nested `grafana: {ini: ...}`, which is silently ignored.
+- `root_url` must be set *somehow*. The chart derives `server.domain` from the
+  ingress host but leaves `root_url` unset, so Grafana falls back to
+  `http://<domain>:3000/`, a port no ingress serves. Login still works because
+  the login POST is relative, so the damage shows up later, in share links,
+  snapshots, embeds and public dashboards.
+
+The value is `tpl`'d by the chart, so `root_url` follows the host automatically
+instead of being a second thing to keep in sync. `make verify` renders the chart
+**twice** - once hostless, once with a hostname - and fails if `root_url` names a
+host the ingress does not route, or a port other than 80/443.
+
+Confirm it took:
 
 ```bash
 curl -s -u admin:admin http://<host>/api/frontend/settings | jq -r .appUrl
 # http://<host>/      <- not http://<host>:3000/
 ```
+
+To remove the ingress entirely, set `grafana.ingress.enabled: false`; then
+`make ui` is the only way in.
 
 ## Verified without a cluster
 

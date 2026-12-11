@@ -24,6 +24,28 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
+# Grafana's public URL - the one thing to change for your environment.
+#
+# k3s installs Traefik as its default ingress controller, so there is always
+# something to route through; the only real question is what hostname to use.
+#
+#   host: ""                    catch-all rule, no DNS needed. Reach Grafana at
+#                               http://<node-ip>/ (k3s publishes Traefik as a
+#                               LoadBalancer on the node addresses), or use
+#                               `make ui` for localhost:3000.
+#
+#   host: lab.example.org       Grafana at http://lab.example.org/. The name has
+#                               to resolve: add it to /etc/hosts, or to your DNS,
+#                               pointing at a node IP.
+#
+# This value drives both the Ingress rule and Grafana's server.root_url, so the
+# two cannot drift apart. Setting `grafana.ingress.enabled: false` removes the
+# Ingress and leaves port-forward as the only way in.
+global:
+  ingress:
+    host: ""
+
+# -----------------------------------------------------------------------------
 # Prometheus - metrics. Receives everything through remote write from the
 # collector, so it has no scrape jobs of its own and needs no cluster RBAC.
 # -----------------------------------------------------------------------------
@@ -258,34 +280,31 @@ grafana:
   testFramework:
     enabled: false
 
-  # Off by default: no ingress controller is guaranteed on a student's cluster,
-  # and an Ingress that never routes is worse than no Ingress.
+  # Grafana's URL is configured by `global.ingress.host` at the top of this
+  # file - one knob, not three. The host below and root_url are both derived
+  # from it (the grafana chart runs these strings through Helm's tpl, and
+  # `.Values.global` is visible from a subchart), so the two can never disagree:
   #
-  # If your cluster HAS an ingress controller, this is the whole recipe - and
-  # note the two keys, because both are easy to get wrong:
+  #   global.ingress.host: ""                  -> catch-all rule. Reachable at
+  #                                               http://<node-ip>/ with no DNS
+  #                                               configuration at all, and via
+  #                                               `make ui` on localhost:3000.
+  #   global.ingress.host: lab.example.org     -> http://lab.example.org/
   #
-  #   grafana:
-  #     ingress:
-  #       enabled: true
-  #       ingressClassName: traefik
-  #       hosts:
-  #         - otel-lab.example.org
-  #     grafana.ini:                    # <- a literal key containing a dot, NOT
-  #       server:                       #    a nested grafana: ini: block. It is
-  #         root_url: http://otel-lab.example.org/   # the grafana chart's own
-  #                                     #    naming, and a nested block is
-  #                                     #    silently ignored.
-  #
-  # root_url is not optional. The chart derives server.domain from the ingress
-  # host but leaves root_url unset, so Grafana falls back to
-  # http://<domain>:3000/ - a port no ingress serves. Login still works, because
-  # the login POST is relative, so the breakage only shows up afterwards in
-  # share/snapshot/embed links and public dashboards. `make verify` fails if an
-  # ingress is enabled without a matching root_url.
-  #
-  # Without an ingress controller, reach Grafana with `make ui` (port-forward).
+  # root_url is derived rather than left unset on purpose. The grafana chart
+  # writes server.domain from the ingress host but never sets root_url, so
+  # Grafana falls back to http://<domain>:3000/ - a port no ingress serves.
+  # Login still works, because the login POST is relative, so the breakage only
+  # appears afterwards in share/snapshot/embed links and public dashboards.
+  # `make verify` fails if root_url and the ingress host ever disagree.
   ingress:
-    enabled: false
+    enabled: true
+    ingressClassName: traefik
+    hosts:
+      - '{{ .Values.global.ingress.host }}'
+  grafana.ini:
+    server:
+      root_url: '{{ with .Values.global.ingress.host }}http://{{ . }}/{{ end }}'
 
   # Each datasource is wired to the other two, so a student can start at a
   # metric, jump to the trace that produced it and from there to the logs of

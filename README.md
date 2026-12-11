@@ -197,11 +197,12 @@ Notes:
 - The chart requests roughly 1 GiB and is capped near 3.5 GiB. Give the k3s VM
   at least 4 GiB (8 GiB comfortable) and a Pi at least 4 GiB; below that, set
   `shop-sim.load.profile: small` in `values.yaml`.
-- Grafana is a `ClusterIP` and the ingress is off by default. Reach it with
-  `make ui` (<http://localhost:3000>). To expose it on a real hostname, enable
-  `grafana.ingress` **and** set `grafana."grafana.ini".server.root_url` to the
-  same URL - `make verify` fails if you set one without the other. The recipe is
-  in `docs/deployment.md`.
+- **Grafana's URL is `global.ingress.host`** in `charts/otel-lab/values.yaml`.
+  k3s ships Traefik, so the ingress is on by default with an empty host: reach it
+  at `http://<node-ip>/` with no DNS configuration. Set `global.ingress.host:
+  lab.local` (and point that name at a node) for a real hostname. The same value
+  also sets Grafana's `root_url`, so links never break. `make ui` always works as
+  a port-forward fallback.
 
 ### Laptop without Kubernetes
 

@@ -71,6 +71,19 @@ if ! helm template "${APP_NAME}" "${REPO_ROOT}/${CHART_REL}" \
 fi
 echo "OK   ${APP_NAME} renders"
 
+# The same chart with a hostname set. global.ingress.host drives both the Ingress
+# rule and server.root_url, and the default is the hostless catch-all - so a bug
+# in that derivation would only ever surface in a real deployment. The endpoint,
+# root_url and RBAC checks below run against both variants.
+RENDERED_HOST="${OUT_DIR}/otel-lab.host.rendered.yaml"
+if ! helm template "${APP_NAME}" "${REPO_ROOT}/${CHART_REL}" \
+      --namespace otel-lab --set global.ingress.host=otel-lab.example.org \
+      > "${RENDERED_HOST}" 2>> "${OUT_DIR}/render.err"; then
+  echo "FAIL ${APP_NAME}: helm template with a hostname set failed" >&2
+  exit 1
+fi
+echo "OK   ${APP_NAME} renders with global.ingress.host set"
+
 # --- 2. deterministic renders ----------------------------------------------
 # randAlphaNum (or a lookup Argo cannot resolve offline) makes a new value on
 # every sync. That is how the grafana admin password became a moving target:
@@ -89,6 +102,7 @@ if grep -q 'storageClassName: ""' "${RENDERED}"; then
 fi
 
 # --- 4. every endpoint names a rendered Service and an exposed port ---------
+for RENDERED in "${RENDERED}" "${RENDERED_HOST}"; do
 python3 - "${RENDERED}" <<'PY' || rc=1
 import re, sys, yaml
 from urllib.parse import urlsplit
@@ -154,8 +168,10 @@ for d in docs:
 
 sys.exit(1 if failed else 0)
 PY
+done
 
 # --- 4b. an enabled ingress must be routed by root_url ---------------------
+for RENDERED in "${RENDERED}" "${RENDERED_HOST}"; do
 # The grafana chart writes server.domain from the ingress host but never sets
 # root_url, so grafana falls back to http://<domain>:3000/ - a port no ingress
 # exposes. Login survives because the login POST is relative, so the breakage
@@ -215,6 +231,7 @@ if hosts:
 
 sys.exit(1 if failed else 0)
 PYEOF
+done
 
 # --- 5. dashboards: valid json, only provisioned datasources ---------------
 # Checked against the render, not the template source: the sidecar only sees
@@ -270,6 +287,7 @@ print(f"OK   {seen} dashboard(s) validated")
 PYEOF
 
 # --- 6. no cluster-scoped RBAC ---------------------------------------------
+for RENDERED in "${RENDERED}" "${RENDERED_HOST}"; do
 python3 - "${RENDERED}" <<'PY' || rc=1
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
@@ -281,6 +299,7 @@ if bad:
     sys.exit(1)
 print("OK   no cluster-scoped RBAC")
 PY
+done
 
 # --- 7. optional strict schema validation ----------------------------------
 if command -v kubeconform >/dev/null; then
