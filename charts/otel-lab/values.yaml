@@ -776,7 +776,7 @@ shop-sim:
   enabled: true
   image:
     repository: ghcr.io/stafel/rudis-stein
-    tag: "0.1.3"
+    tag: "0.1.4"
     pullPolicy: IfNotPresent
   # The collector in this same namespace. Port 4317 is OTLP/gRPC.
   otlpEndpoint: otel-collector:4317
