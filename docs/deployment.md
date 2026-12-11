@@ -17,7 +17,7 @@ and every endpoint is a short service name (`prometheus-server:80`,
 | Component | Image | Why it is there |
 |---|---|---|
 | `otel-collector` | opentelemetry-collector-contrib | the only OTLP ingress; fans out to the three backends |
-| `prometheus` | prom/prometheus | metrics, via the collector's remote write |
+| `prometheus` | prom/prometheus | metrics: scrapes the collector's `:8889` exposition (keeps HELP/TYPE) |
 | `loki` | grafana/loki | logs, via OTLP/HTTP to `/otlp` |
 | `tempo` | grafana/tempo | traces, via OTLP/HTTP |
 | `grafana` | grafana/grafana | dashboards, datasources wired to all three, alert rules |

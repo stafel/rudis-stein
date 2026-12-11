@@ -524,7 +524,12 @@ func batchInstant(n int, at func(int) time.Time) time.Time {
 }
 
 func newProtoMetric(m emit.Metric) *metricspb.Metric {
-	out := &metricspb.Metric{Name: m.Name, Unit: m.Unit}
+	// The description travels with the metric: the collector forwards it as
+	// Prometheus HELP metadata, which is what Grafana shows in the metric
+	// browser and on a panel's query editor. Without it every series appears
+	// type-less and undocumented, which reads as "generated data" more loudly
+	// than any missing label.
+	out := &metricspb.Metric{Name: m.Name, Unit: m.Unit, Description: model.Help(m.Name)}
 	switch m.Instrument {
 	case model.Counter:
 		out.Data = &metricspb.Metric_Sum{Sum: &metricspb.Sum{

@@ -73,6 +73,33 @@ series per restart and make `sum by (service_name)` results jumpy.
 
 ## 3. Metrics
 
+### How they arrive, and why it matters for what Grafana shows
+
+The collector converts the OTLP metrics and exposes them on `:8889` in the
+Prometheus exposition format; Prometheus **scrapes** that endpoint
+(`prometheus.extraScrapeConfigs` in `charts/otel-lab/values.yaml`).
+
+This is not cosmetic. Grafana reads a series' **type** and **description** from
+Prometheus metadata, i.e. the `# HELP` and `# TYPE` lines. Prometheus **discards
+metadata on both push paths** - neither `prometheus_remote_write` nor its own
+OTLP receiver stores them - so a remote-write pipeline yields a perfect dataset
+where every series is type-less and undocumented in the UI. A scrape carries the
+exposition-format header, which is the only path that keeps them.
+
+The description comes from `metricHelp` in `internal/model/help.go`, one entry
+per metric, exported as the OTLP `Description` field. `go test ./internal/model`
+fails if a metric family is added without one.
+
+The type follows the OTLP instrument: monotonic `Sum` -> `counter`, `Gauge` ->
+`gauge`, `Histogram` -> `histogram`. Nothing is a Prometheus `summary`: a summary
+is a client-side construct with no OTLP equivalent, and quantiles computed in the
+client cannot be re-aggregated across pods.
+
+`ticketing.tickets.created_total` is the one series with **no** description. It
+comes from a bought-in helpdesk system whose vendor ships no metadata; that
+asymmetry is deliberate and matches what a real estate looks like.
+
+
 Naming is mangled on the way in: dots become underscores, the unit is appended,
 and monotonic sums get a `_total` suffix. This is Prometheus/OTLP convention, it
 is not configurable here.

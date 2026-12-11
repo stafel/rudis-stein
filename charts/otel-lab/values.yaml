@@ -59,8 +59,6 @@ prometheus:
     # the API directly; remote write is what the collector uses.
     extraFlags:
       - web.enable-lifecycle
-      - web.enable-remote-write-receiver
-      - web.enable-otlp-receiver
     # Keep in step with loki (168h) and tempo (168h): a student who comes back
     # the next day must still see yesterday's incident.
     retention: 7d
@@ -74,8 +72,32 @@ prometheus:
         # The sum of every limit in this file has to fit a 4 GB Raspberry Pi.
         memory: 512Mi
 
-  # Nothing scrapes the cluster: every series arrives from the collector.
-  # Leaving these on would only burn CPU on a laptop.
+  # One scrape job: the collector's Prometheus exporter. Everything else in the
+  # cluster stays unscraped - the collector is the only source of series, and
+  # turning on the stock jobs would only burn CPU on a laptop.
+  #
+  # Why scrape at all, when the collector can remote-write? Because Prometheus
+  # DISCARDS metadata on both push paths: neither the remote-write receiver nor
+  # its OTLP receiver stores the HELP and TYPE that arrive with the samples, so
+  # every series shows up in Grafana with no type and no description. A scrape
+  # carries `# HELP` and `# TYPE` in the exposition format, which is the only
+  # path that keeps them. THE FEATURE UNDER TEST: `make smoke` and
+  # docs/contract.md §3 assert that our metrics have a type and a description.
+  #
+  # honor_labels keeps the collector's own `job` and `instance` labels (the
+  # service name and the simulated instance id) instead of Prometheus renaming
+  # them to exported_job/exported_instance, which is what keeps the label set
+  # identical to what the remote-write path produced.
+  extraScrapeConfigs: |
+    - job_name: otel-collector
+      honor_labels: true
+      scrape_interval: 15s
+      scrape_timeout: 10s
+      static_configs:
+        - targets:
+            - otel-collector:8889
+
+  # Nothing scrapes the cluster itself: every series arrives from the collector.
   rbac:
     create: false
   scrapeConfigs:
@@ -613,19 +635,25 @@ opentelemetry-collector:
       #
       # (resource_to_telemetry_conversion is the deprecated equivalent: it
       # promotes every attribute, including service.instance.id.)
-      prometheus_remote_write:
-        endpoint: "http://prometheus-server:80/api/v1/write"
-        resource_constant_labels:
-          included:
-            - service.name
-            - k8s.namespace.name
-            - k8s.pod.name
-            - deployment.environment.name
-        sending_queue:
+      # Prometheus scrapes this exporter (see prometheus.extraScrapeConfigs), so
+      # the metrics carry # HELP and # TYPE into the backend. The alternative,
+      # prometheus_remote_write below, is deliberately not used: it delivers
+      # samples but Prometheus drops the accompanying metadata, leaving every
+      # series type-less and undocumented in Grafana.
+      #
+      # `resource_to_telemetry_conversion` is what turns OTel resource attributes
+      # into Prometheus labels (service_name, k8s_pod_name, ...). The transform
+      # processor in front of this exporter deletes the attributes that would
+      # otherwise become extra labels, so the label set matches docs/contract.md
+      # exactly. The metric kind follows the OTLP instrument: monotonic Sum ->
+      # counter, Gauge -> gauge, Histogram -> histogram.
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        resource_to_telemetry_conversion:
           enabled: true
-          queue_size: 1000
-        retry_on_failure:
-          enabled: true
+        # The collector's own metrics (:8888) are separate and off by default;
+        # everything here is the simulated dataset.
+        enable_open_metrics: false
 
     extensions:
       # Mandatory for this chart: without health_check the readiness and
@@ -639,6 +667,31 @@ opentelemetry-collector:
         check_interval: 5s
         limit_percentage: 80
         spike_limit_percentage: 25
+
+      # Drop the resource attributes that would become labels but that the
+      # telemetry contract does not define. resource_to_telemetry_conversion
+      # promotes every attribute, so without this the series gain k8s_cluster_name,
+      # k8s_container_name, k8s_deployment_name, k8s_node_name, service_version
+      # and the telemetry.sdk.* block - all of which either duplicate an existing
+      # label or, in service_version's case, create a new series on every deploy
+      # (docs/contract.md §2 explains why that is unwanted).
+      #
+      # service.instance.id is deliberately kept: the exporter turns it into
+      # `instance`, which is the label the contract says exists but must not be
+      # grouped by.
+      trim:
+        error_mode: ignore
+        metric_statements:
+          - context: resource
+            statements:
+              - delete_key(attributes, "k8s.cluster.name")
+              - delete_key(attributes, "k8s.container.name")
+              - delete_key(attributes, "k8s.deployment.name")
+              - delete_key(attributes, "k8s.node.name")
+              - delete_key(attributes, "service.version")
+              - delete_key(attributes, "telemetry.sdk.name")
+              - delete_key(attributes, "telemetry.sdk.language")
+              - delete_key(attributes, "telemetry.sdk.version")
 
     receivers:
       # Only OTLP. The chart's defaults also define jaeger, zipkin and a
@@ -679,8 +732,8 @@ opentelemetry-collector:
           exporters: [otlp_http/loki]
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
-          exporters: [prometheus_remote_write]
+          processors: [memory_limiter, trim, batch]
+          exporters: [prometheus]
         traces:
           receivers: [otlp]
           processors: [memory_limiter, batch]

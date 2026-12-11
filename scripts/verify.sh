@@ -148,8 +148,15 @@ for d in docs:
                 endpoints = [exp.get("endpoint")] + [
                     v.get("endpoint") for v in exp.values()
                     if isinstance(v, dict) and "endpoint" in v]
+                # The `prometheus` exporter names a LISTEN address (what
+                # Prometheus will scrape), not a destination. So does anything
+                # bound to 0.0.0.0/::/localhost. A destination without a scheme
+                # is still a bug - that is the "unsupported protocol scheme" case.
+                bind_prefixes = ("0.0.0.0:", ":::", "[::]:", "127.0.0.1:", "localhost:")
                 for endpoint in endpoints:
                     if not isinstance(endpoint, str):
+                        continue
+                    if exp_name.startswith("prometheus") or endpoint.startswith(bind_prefixes):
                         continue
                     if not endpoint.startswith(("http://", "https://")):
                         print(f"FAIL {ident}: exporter {exp_name} endpoint "

@@ -131,7 +131,7 @@ kubectl -n otel-lab get application otel-lab -o yaml   # if installed via Argo
 | Component | What it is |
 |---|---|
 | `otel-collector` | the only OTLP ingress (`:4317` gRPC, `:4318` HTTP) |
-| `prometheus` | metrics (remote write from the collector) |
+| `prometheus` | metrics (scrapes the collector's exposition, so types and descriptions survive) |
 | `loki` | logs (OTLP/HTTP to `/otlp`) |
 | `tempo` | traces (OTLP/HTTP) |
 | `grafana` | datasources wired to all three, four dashboards, alert rules |
