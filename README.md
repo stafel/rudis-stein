@@ -152,6 +152,11 @@ make login    # the grafana admin credentials the cluster actually uses
 Grafana is `admin` / `admin` on <http://localhost:3000>. Alert deliveries are
 visible with `kubectl -n otel-lab logs -f deploy/alert-sink`.
 
+**Timing.** The live simulation replays 16h27m of story in about **98 minutes**
+(`shop-sim.serve.speed: 10`), which is one full pass in a 100-minute slot after a
+2-3 minute install. `docs/deployment.md` has the phase-by-phase table and how to
+pause on a phase or pick a different speed.
+
 The configuration is `charts/otel-lab/values.yaml` — one commented file that
 covers every component. Dashboards are plain JSON in
 `charts/otel-lab/dashboards/`. **`docs/deployment.md` explains the structure and

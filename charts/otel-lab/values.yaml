@@ -794,9 +794,26 @@ shop-sim:
       limits:
         memory: 512Mi
   # Live demo with the control API on :8081, for pausing the incident in class.
+  #
+  # speed sets the lecture pacing. The active story is 16h27m, so the wall time of
+  # one full pass is 987m / speed:
+  #
+  #     speed 10  ->  98m45s   one pass fits a 100-minute slot (the default)
+  #     speed 50  ->  19m45s   a quick demo, far too fast to investigate in
+  #     speed 1   ->  16h27m   real time, for a take-home exercise
+  #
+  # At 10x the phases land at a pace a class can follow: 9m of healthy baseline,
+  # 6m campaign, 18m of retries filling the spool, 15m of IMAP degradation, then
+  # the outage phases in 6-12m slices. `shop-sim plan --speed 10` prints the whole
+  # timeline with those wall durations.
+  #
+  # When a pass ends the process exits and Kubernetes restarts it, so a class that
+  # overruns gets a fresh pass from the beginning rather than a dead simulator.
+  # Prometheus keeps 7 days, so the earlier pass stays queryable - narrow Grafana
+  # to the last hour to look at only the current run.
   serve:
     enabled: true
-    speed: 50
+    speed: 10
     variant: leak-to-field
     profile: vm
     resources:

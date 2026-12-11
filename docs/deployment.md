@@ -150,6 +150,69 @@ curl -s -u admin:admin http://<host>/api/frontend/settings | jq -r .appUrl
 To remove the ingress entirely, set `grafana.ingress.enabled: false`; then
 `make ui` is the only way in.
 
+## Course timing
+
+The simulated story is **16h27m of active time** (idle nights and weekends are
+collapsed). A pass therefore takes `987 minutes / speed` of wall time, and the
+chart ships `shop-sim.serve.speed: 10`:
+
+| Speed | One full pass | Use |
+|---|---|---|
+| `10` (default) | **98m45s** | fits a 100-minute teaching slot |
+| `20` | 49m | a half-day workshop |
+| `50` | 19m45s | a quick demo, too fast to investigate in |
+| `1` | 16h27m | real time, take-home |
+
+At 10x the phases land where a class can work with them:
+
+| Story time | Phase | Wall time at 10x |
+|---|---|---|
+| Fri 18:00 | healthy baseline before the deploy | 9m |
+| Fri 19:30 | newsletter deploy | 1m |
+| Sat 09:00 | campaign to 12400 recipients | 6m |
+| Sat 10:00 | 550s retried, spool fills | 18m |
+| Mon 08:00 | IMAP slow, helpdesk tickets ramp | 15m |
+| Wed 07:00 | disclosure report, CAB declares an incident | 4m30s |
+| Wed 07:45 | MTA restart hides the queue for four minutes | 3m |
+| Wed 08:15 | the DELETE that takes the shop down | 12s |
+| Wed 08:17 | 100% 5xx, nobody has noticed | 6m |
+| Wed 09:17 | helpdesk flood, failed rebuild | 12m |
+| Wed 11:17 | no artifact history, restore the backup | 6m |
+| Wed 12:17 | shop returns, three and a half days of orders lost | 12m |
+| Wed 14:17 | burn-rate review, data-loss investigation | 6m |
+
+`./bin/shop-sim plan --speed 10` prints that table with the live numbers.
+
+For a **260-minute course** (100 minutes of simulation, the rest for setup,
+discussion and closing), the default needs no change:
+
+```bash
+make bootstrap        # ~2-3 min: Argo CD + the whole lab
+make smoke            # ~1 min: prove telemetry flows
+# 100 minutes of incident
+make ui               # investigate
+```
+
+Things worth knowing about the run:
+
+- **The first minutes already have data.** The `PostSync` load Job backdates the
+  whole incident into the last 45 minutes, so a dashboard is populated the moment
+  Argo reports `Healthy` - before the live pass has covered the first phase.
+- **A pass that ends restarts.** `serve` exits when the story completes and
+  Kubernetes starts it again, so an overrun gets a fresh pass instead of a dead
+  simulator. Prometheus keeps 7 days, so narrow Grafana to the last hour to see
+  only the current run.
+- **Pause and resume** through the control API, e.g. to stop on the `db-command`
+  phase and ask what just happened:
+  ```bash
+  kubectl -n otel-lab port-forward svc/shop-sim 8081:8081
+  curl localhost:8081/status
+  curl -X POST localhost:8081/control/pause
+  curl -X POST localhost:8081/control/resume
+  ```
+- **A shorter slot**: set `shop-sim.serve.speed` (20 for 49m, 50 for 19m45s), or
+  start mid-story with `--phase` - see `shop-sim help`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
