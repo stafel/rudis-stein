@@ -679,7 +679,7 @@ opentelemetry-collector:
       # service.instance.id is deliberately kept: the exporter turns it into
       # `instance`, which is the label the contract says exists but must not be
       # grouped by.
-      trim:
+      transform/trim:
         error_mode: ignore
         metric_statements:
           - context: resource
@@ -732,7 +732,7 @@ opentelemetry-collector:
           exporters: [otlp_http/loki]
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, trim, batch]
+          processors: [memory_limiter, transform/trim, batch]
           exporters: [prometheus]
         traces:
           receivers: [otlp]
