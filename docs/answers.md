@@ -515,12 +515,12 @@ container_cpu_usage{k8s_container_name="shop-api"}            # falls to ~0.02 d
 container_cpu_usage{k8s_container_name="postgres"}            # ~0.95 while 96 clients wait
 kube_pod_container_status_restarts_total                      # 0 everywhere
 kube_deployment_status_replicas_ready                         # 1 per deployment
-kube_pod_start_time{k8s_container_name="newsletter-worker"}   # a new pod at the deploy
+kube_pod_start_time_seconds{k8s_container_name="newsletter-worker"}   # a new pod at the deploy
 ```
 
 `container_cpu_usage` is the one to reach for when someone says "the worker is
 overloaded": at 0.03 cores it is *waiting on the MTA*, not computing, and the fix
-is on the mail host. `kube_pod_start_time` is how a release shows up as a new pod
+is on the mail host. `kube_pod_start_time_seconds` is how a release shows up as a new pod
 rather than a renamed one. And a restart count of zero is a finding: it rules out
 the crash loop that the 5xx flood looks like from the outside.
 
@@ -627,7 +627,7 @@ The healthy 5xx rate is deliberately an order of magnitude *inside* the 99.9 %
 budget — if you pick 99.99 % the budget is empty before the incident, which is
 exactly what an early version of this dataset did and why it could never fire.
 
-**C. The burn rate.** `slo_burn_rate` is the 5xx share divided by the budget
+**C. The burn rate.** `slo_burn_rate_ratio` is the 5xx share divided by the budget
 (0.001). It sits at ~0 while healthy and runs into the hundreds during the
 outage. A conventional multi-window rule (1 h *and* 5 m windows both above 14.4)
 pages quickly without flapping. Doing the same by hand for SMTP: the healthy ratio
@@ -648,10 +648,10 @@ availability one, which is the ordering the exercise is about.)
    ```
 3. **Budget burn** rather than an instant rate, so a slow burn still pages:
    ```promql
-   slo_burn_rate > 14.4
+   slo_burn_rate_ratio > 14.4
    ```
-   `slo_burn_rate` is the instantaneous rate (1 = on plan for the 30-day target);
-   `slo_error_budget_remaining` is the integral of it over the window the capture
+   `slo_burn_rate_ratio` is the instantaneous rate (1 = on plan for the 30-day target);
+   `slo_error_budget_remaining_ratio` is the integral of it over the window the capture
    covers. The two must agree: a healthy week burns at ~0.2 and loses ~3 % of the
    budget, not a quarter of it. If a group reports that the budget "fell 24 % in an
    evening while burn rate said 0.2", they have caught a real modelling error —
