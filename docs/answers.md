@@ -771,7 +771,8 @@ kind of finding a naive analysis files against a real exporter.
 - Reset before each class:
   ```bash
   kubectl -n otel-lab delete job shop-sim-load --ignore-not-found
-  kubectl apply -f deploy/k3s/60-shop-sim-load-job.yaml
+  kubectl -n otel-lab delete job shop-sim-load --ignore-not-found
+  kubectl apply -f deploy/argocd/app-of-apps.yaml   # the load Job is a PostSync hook
   ```
 - Two students with the same variant and seed must see identical trace ids.
   If they do not, the collector is rewriting them (check for a `batch` processor

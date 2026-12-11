@@ -108,62 +108,142 @@ meant for a lab only.
 
 ## Lab stack
 
+The primary deployment is a single Argo CD Application tracking one Helm chart.
+One command:
+
+```bash
+make bootstrap        # installs Argo CD if missing, then applies the Application
+```
+
+Or without Argo CD at all — the same chart, installed directly:
+
+```bash
+make helm-install
+```
+
+Everything lands in **one namespace, `otel-lab`**:
+
+```bash
+kubectl -n otel-lab get pods
+kubectl -n otel-lab get application otel-lab -o yaml   # if installed via Argo
+```
+
+| Component | What it is |
+|---|---|
+| `otel-collector` | the only OTLP ingress (`:4317` gRPC, `:4318` HTTP) |
+| `prometheus` | metrics (remote write from the collector) |
+| `loki` | logs (OTLP/HTTP to `/otlp`) |
+| `tempo` | traces (OTLP/HTTP) |
+| `grafana` | datasources wired to all three, four dashboards, alert rules |
+| `alert-sink` | where alerts are delivered; no mail account needed |
+| `shop-sim` | the incident: a load Job that runs once, plus a live `serve` Deployment |
+
+The load Job is a post-install/PostSync hook, so **a fresh install already has 45
+minutes of the incident in every backend** by the time Argo reports `Healthy`.
+
+```bash
+make verify   # render the chart, validate endpoints, dashboards, RBAC (no cluster)
+make arch     # every image must exist for linux/amd64 and linux/arm64
+make smoke    # send telemetry through and query all three backends back
+make ui       # port-forward grafana, prometheus, tempo, loki, the control API
+make login    # the grafana admin credentials the cluster actually uses
+```
+
+Grafana is `admin` / `admin` on <http://localhost:3000>. Alert deliveries are
+visible with `kubectl -n otel-lab logs -f deploy/alert-sink`.
+
+The configuration is `charts/otel-lab/values.yaml` — one commented file that
+covers every component. Dashboards are plain JSON in
+`charts/otel-lab/dashboards/`. **`docs/deployment.md` explains the structure and
+what was considered instead.**
+
+### k3s on Debian, Raspberry Pi and macOS
+
+The chart is architecture-neutral and pulls a published manifest list, so
+nothing is built or imported on the node:
+
+```
+ghcr.io/stafel/rudis-stein:0.1.0     linux/amd64 + linux/arm64
+```
+
+| Host | Node arch | Pulls |
+|---|---|---|
+| Debian / x86 SBC | `linux/amd64` | the `amd64` image |
+| Raspberry Pi 4/5, 64-bit OS | `linux/arm64` | the `arm64` image |
+| Apple Silicon Mac (k3s in a Linux VM, or `k3d`) | `linux/arm64` | the `arm64` image |
+| Intel Mac (k3s in a Linux VM, or `k3d`) | `linux/amd64` | the `amd64` image |
+
+k3s is Linux-only: on macOS it runs inside a Linux VM (Lima, Multipass, UTM) or
+as `k3d` (k3s in Docker). Nothing else changes.
+
+The GHCR package is public, so no pull secret is needed. Verify that with
+`make public-check TAG=0.1.0` — it asks the registry anonymously, exactly as a
+student's kubelet would.
+
+To deploy a local build instead (offline, or while changing the emitter), build
+under the same tag so the chart resolves it without a registry:
+
+```bash
+make image        # tags ghcr.io/stafel/rudis-stein:0.1.0 locally
+k3s ctr images import <(podman save ghcr.io/stafel/rudis-stein:0.1.0)
+# k3d:  k3d image import ghcr.io/stafel/rudis-stein:0.1.0 -c <cluster>
+```
+
+Notes:
+
+- Use a 64-bit OS on the Pi: Tempo has no `arm/v7` image, so 32-bit Raspberry Pi
+  OS cannot run the full stack. `linux/amd64` on a Pi is not a thing; an x86 SBC
+  is.
+- The chart requests roughly 1 GiB and is capped near 3.5 GiB. Give the k3s VM
+  at least 4 GiB (8 GiB comfortable) and a Pi at least 4 GiB; below that, set
+  `shop-sim.load.profile: small` in `values.yaml`.
+- Grafana is a `ClusterIP` and the ingress is off by default. Reach it with
+  `make ui`. Turn the ingress on in `values.yaml` once you know the class has an
+  ingress controller, and pin `root_url` with it (see `docs/contract.md`).
+
+### Laptop without Kubernetes
+
 ```bash
 make up      # podman compose: collector, Prometheus, Loki, Tempo, Grafana
 make load    # load the default incident into it
 make down
 ```
 
-`make down` stops the stack and keeps the `grafana-data` volume: dashboards and
-alert rules are the deliverable of the exercise and survive a restart of the
-lab. `grafana-data` is a named volume for that reason; the Prometheus, Loki and
-Tempo data is disposable and is not kept.
+`make load` runs the locally built binary. Without a Go toolchain, load through
+the published image instead:
 
-### k3s on Debian, Raspberry Pi and macOS
+```bash
+make up && (cd deploy/compose && podman compose run --rm shop-sim)
+```
 
-The manifests are architecture-neutral; the only arch-specific artefact is the
-`shop-sim` image, which must match the node and be visible to that node's k3s
-containerd.
+`make down` keeps the `grafana-data` volume: dashboards and alert rules are the
+deliverable of the exercise and survive a restart. The Prometheus, Loki and
+Tempo data is disposable.
 
-| Host | Node arch | Build |
+## Releasing
+
+The artefact addresses are the repository's own, so there is nothing to register
+anywhere:
+
+| Artefact | Address | Built by |
 |---|---|---|
-| Debian / x86 SBC | `linux/amd64` | `make image` |
-| Raspberry Pi 4/5, 64-bit OS | `linux/arm64` | `podman build --platform linux/arm64 ...` |
-| Apple Silicon Mac (k3s in a Linux VM, or `k3d`) | `linux/arm64` | `podman build --platform linux/arm64 ...` |
-| Intel Mac (k3s in a Linux VM, or `k3d`) | `linux/amd64` | `make image` |
+| container image | `ghcr.io/stafel/rudis-stein:<version>` (amd64 + arm64) | `.github/workflows/release.yml` |
+| binaries | `github.com/stafel/rudis-stein/releases/download/v<version>/shop-sim_<version>_<os>_<arch>` | same workflow |
+| checksums | `.../SHA256SUMS` in the same release | same workflow |
 
-k3s is Linux-only: on macOS it runs inside a Linux VM (Lima, Multipass, UTM) or
-as `k3d` (k3s in Docker). The manifests are unchanged; only the import differs.
+Publishing is a tag push; CI tests first, then builds both artefacts:
 
 ```bash
-podman build -t localhost/shop-sim:0.1.0 .        # native arch
-k3s ctr images import <(podman save localhost/shop-sim:0.1.0)   # k3s node / VM
-# k3d:  k3d image import localhost/shop-sim:0.1.0 -c <cluster>
-
-kubectl apply -f deploy/k3s/
+make tag VERSION=0.1.0     # git tag v0.1.0 && git push origin v0.1.0
 ```
 
-For a mixed-architecture cluster, build and push one manifest list instead of
-importing into every node, then point the two shop-sim manifests at it:
+The release produces the image tags `0.1.0`, `0.1`, `sha-<short>` and `latest`,
+plus the four binaries (`linux`/`darwin` × `amd64`/`arm64`). Bumping the lab is
+then a tag and one edit to `shop-sim.image.tag` in `charts/otel-lab/values.yaml`.
 
-```bash
-make image-push IMAGE=registry.example.com/shop-sim:0.1.0
-# edit deploy/k3s/60-*.yaml and 61-*.yaml: image: registry.example.com/shop-sim:0.1.0
-```
-
-Notes:
-
-- Use a 64-bit OS on the Pi: Tempo 2.6.1 has no `arm/v7` image, so 32-bit
-  Raspberry Pi OS cannot run the full stack. `linux/amd64` on a Pi is not a
-  thing; an x86 SBC is.
-- The stack requests ~1.5 GiB and can reach ~5.5 GiB at its limits. Give the k3s
-  VM at least 4 GiB (8 GiB is comfortable) and a Pi at least 4 GiB; below that,
-  start the simulator with `--profile small`.
-- Grafana is a `ClusterIP`. Reach it with
-  `kubectl -n otel-lab port-forward svc/grafana 3000:3000`, or add an Ingress.
-
-`deploy/k3s/60-shop-sim-load-job.yaml` pre-loads the stack;
-`deploy/k3s/61-shop-sim-deployment.yaml` runs it live with the control API.
+`.github/workflows/ci.yml` runs on every push and pull request: `gofmt`, `go vet`,
+`go test`, the harness tests and the deterministic oracle. It builds no images —
+that cost belongs to a release.
 
 ## Evaluating the telemetry
 
@@ -201,6 +281,8 @@ output format.
 | `postmortem.md` | the source incident, as written in German |
 | `DESIGN.md` | architecture, time model, determinism, variants, failure modes |
 | `SCENARIO.md` | timeline, per-variant expected signals, traps, student checklist |
+| `docs/deployment.md` | how the lab is deployed, and the alternatives considered |
+| `docs/contract.md` | the telemetry contract: names, labels, ports, retention |
 | `docs/exercises.md` | the student handout |
 | `docs/answers.md` | facilitator answer key with queries |
 | `docs/telemetry-eval-findings.md` | known telemetry defects, ranked, for the next round |

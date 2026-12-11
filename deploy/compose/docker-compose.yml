@@ -1,4 +1,6 @@
-# Local smoke-test stack. Same components as deploy/k3s, no persistent volumes.
+# Local smoke-test stack, for a laptop with a container runtime and no cluster.
+# It is independent of charts/otel-lab: a change to one does not change the other.
+# No persistent volumes except grafana-data.
 #
 #   podman compose up -d          (or: docker compose up -d)
 #   go run ./cmd/shop-sim load --otlp localhost:4317
@@ -70,11 +72,12 @@ services:
     restart: unless-stopped
 
   # One-shot loader: `podman compose run --rm shop-sim`.
+  #
+  # Pulls the published multi-arch image, so a student needs no Go toolchain and
+  # no build step. For local development run `make image` first: it builds the
+  # same tag, and compose finds it locally instead of pulling.
   shop-sim:
-    image: localhost/shop-sim:0.1.0
-    build:
-      context: ../..
-      dockerfile: Containerfile
+    image: ghcr.io/stafel/rudis-stein:0.1.0
     profiles: ["load"]
     command: ["load", "--otlp=otel-collector:4317", "--window=45m", "--profile=vm"]
     depends_on: [otel-collector]

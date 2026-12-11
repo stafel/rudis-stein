@@ -1,0 +1,146 @@
+{{- /*
+Minimal webhook receiver for Grafana's alert notifications.
+
+A student cluster has no mail server and no chat workspace, so the provisioned
+contact point (values.yaml, grafana.alerting) posts here and the payload is
+printed to stdout. Watching an alert actually fire is then:
+
+  kubectl -n otel-lab logs deploy/alert-sink -f
+
+python:3.12-alpine rather than a purpose-built image: it is 20 lines of stdlib,
+and a student can read exactly what runs.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alert-sink
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+data:
+  sink.py: |
+    """Minimal webhook receiver: log the alert payload, answer 200."""
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def _ok(self, body=b'{"ok":true}'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._ok(b'ok')
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                print(f'ALERT unparsable payload={raw[:400]!r}', flush=True)
+                self._ok()
+                return
+            # grafana webhook payload: title/status/alerts[]
+            print('ALERT status={} title={!r} alerts={}'.format(
+                payload.get('status', '?'),
+                payload.get('title', ''),
+                len(payload.get('alerts') or []),
+            ), flush=True)
+            for alert in payload.get('alerts') or []:
+                labels = alert.get('labels') or {}
+                print('  name={} state={} severity={} summary={!r}'.format(
+                    labels.get('alertname', ''),
+                    alert.get('status', ''),
+                    labels.get('severity', ''),
+                    (alert.get('annotations') or {}).get('summary', ''),
+                ), flush=True)
+            self._ok()
+
+        def log_message(self, *args):
+            pass
+
+
+    if __name__ == '__main__':
+        print('alert-sink listening on :8080', flush=True)
+        HTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alert-sink
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: alert-sink
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: alert-sink
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: alert-sink
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sink
+          image: docker.io/library/python:3.12-alpine
+          command:
+            - python
+            - /app/sink.py
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: script
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: alert-sink
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-sink
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: alert-sink
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: alert-sink
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,9 +1,18 @@
+# podman's version of .dockerignore. Keep the two in sync: CI builds with
+# buildx (docker) and a local build uses podman.
 .git
+.github
 .gitignore
 .venv
+__pycache__
+.pytest_cache
+eval/reports
 docs
 *.md
 deploy
 Containerfile
 .containerignore
+.dockerignore
 Makefile
+charts
+scripts

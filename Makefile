@@ -1,5 +1,9 @@
 BINARY  := bin/shop-sim
-IMAGE   ?= localhost/shop-sim:0.1.0
+# The registry the release workflow publishes to. Building locally under the same
+# tag means `make image` then `make up` never reaches the network.
+REGISTRY ?= ghcr.io/stafel/rudis-stein
+IMAGE   ?= $(REGISTRY):0.1.0
+TAG     ?= 0.1.0
 VERSION ?= 0.1.0-dev
 # Architectures for `make image-multi`: Debian/x86 SBC (amd64) and Raspberry Pi
 # 4/5, Apple Silicon, arm64 servers (arm64).
@@ -7,13 +11,20 @@ PLATFORMS ?= linux/amd64,linux/arm64
 COMPOSE := $(shell command -v podman >/dev/null 2>&1 && echo "podman compose" || echo "docker compose")
 PYTHON  ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo python3)
 
+# The whole lab is one namespace (charts/otel-lab installs everything into it),
+# so `kubectl -n $(NAMESPACE) get pods` is the entire stack.
+NAMESPACE ?= otel-lab
+CHART     := charts/otel-lab
+
 # Evaluation harness knobs.
 EVAL_VARIANT ?= leak-to-field
 EVAL_WINDOW  ?= 45m
 EVAL_PROFILE ?= vm
 EVAL_ARGS    ?=
 
-.PHONY: build test vet fmt image image-multi image-push up down load plan run serve clean \
+.PHONY: build test vet fmt image image-multi image-push tag up down load plan run serve clean \
+        deps bootstrap install uninstall helm-install helm-uninstall \
+        verify arch smoke ui login public-check \
         eval-deps eval-capture eval-oracle eval eval-test eval-lint eval-rejudge
 
 build: ## build the binary
@@ -40,6 +51,11 @@ image-multi: ## build a multi-arch manifest list ($(PLATFORMS))
 image-push: image-multi ## push the multi-arch manifest to the registry in $(IMAGE)
 	podman manifest push --all $(IMAGE) docker://$(IMAGE)
 
+tag: ## tag and push a release; CI then builds the image and the binaries (V=X.Y.Z)
+	@test "$(origin VERSION)" = "command line" || { echo "usage: make tag VERSION=X.Y.Z" >&2; exit 2; }
+	git tag -a "v$(VERSION)" -m "v$(VERSION)"
+	git push origin "v$(VERSION)"
+
 up: ## start the local lab stack
 	cd deploy/compose && $(COMPOSE) up -d
 
@@ -57,6 +73,65 @@ serve: build ## live run with the control API
 
 clean:
 	rm -rf bin
+
+# ---------------------------------------------------------------------------
+# cluster lab: the primary deployment path (k3s + Argo CD, one apply)
+# ---------------------------------------------------------------------------
+
+deps: ## vendor the chart's subcharts (committed, so a sync never needs a repo)
+	helm dependency build $(CHART)
+
+bootstrap: ## install Argo CD if missing, then apply the one Application
+	./deploy/argocd/bootstrap.sh
+
+# The same chart without Argo CD at all. Useful for a first look before Argo is
+# installed, and it is what `make verify` renders.
+helm-install: deps ## install the lab with helm only (no Argo CD)
+	helm upgrade --install otel-lab $(CHART) \
+		--namespace $(NAMESPACE) --create-namespace --wait \
+		--timeout 10m
+
+helm-uninstall: ## remove a helm-installed lab
+	helm uninstall otel-lab --namespace $(NAMESPACE) --ignore-not-found
+	kubectl delete namespace --ignore-not-found $(NAMESPACE)
+
+install: ## apply the app-of-apps into an existing Argo CD
+	kubectl apply -f deploy/argocd/app-of-apps.yaml
+
+uninstall: ## remove the Application and the namespace it created
+	kubectl delete -f deploy/argocd/app-of-apps.yaml --ignore-not-found
+	kubectl delete namespace --ignore-not-found $(NAMESPACE)
+
+verify: ## render every app and lint the manifests and dashboards (no cluster)
+	./scripts/verify.sh
+
+arch: ## every image must exist for linux/amd64 and linux/arm64 (needs network)
+	./scripts/check-arch.py
+
+smoke: ## end to end: telemetry in, all three backends queried back out
+	./scripts/smoke-test.sh
+
+public-check: ## prove the published image pulls without credentials (TAG=0.1.0)
+	./scripts/check-public-image.py "$(REGISTRY):$(TAG)"
+
+login: ## print the grafana admin credentials the cluster actually uses
+	@printf 'user:     %s\n' "$$(kubectl -n $(NAMESPACE) get secret grafana -o jsonpath='{.data.admin-user}' 2>/dev/null | base64 -d)"
+	@printf 'password: %s\n' "$$(kubectl -n $(NAMESPACE) get secret grafana -o jsonpath='{.data.admin-password}' 2>/dev/null | base64 -d)"
+
+ui: ## port-forward grafana, prometheus, tempo and loki (ctrl-c stops all)
+	@echo "grafana    http://localhost:3000   (admin / admin)"
+	@echo "prometheus http://localhost:9090"
+	@echo "tempo      http://localhost:3200"
+	@echo "loki       http://localhost:3100"
+	@echo "shop-sim   http://localhost:8081/status  (control API)"
+	@echo "alert-sink log: kubectl -n $(NAMESPACE) logs -f deploy/alert-sink"
+	@trap 'kill 0' EXIT INT TERM; \
+	kubectl -n $(NAMESPACE) port-forward svc/grafana 3000:80 & \
+	kubectl -n $(NAMESPACE) port-forward svc/prometheus-server 9090:80 & \
+	kubectl -n $(NAMESPACE) port-forward svc/tempo 3200:3200 & \
+	kubectl -n $(NAMESPACE) port-forward svc/loki 3100:3100 & \
+	kubectl -n $(NAMESPACE) port-forward svc/shop-sim 8081:8081 & \
+	wait
 
 # ---------------------------------------------------------------------------
 # telemetry evaluation (no collector, no container runtime required)

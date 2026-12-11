@@ -1,0 +1,18 @@
+# BuildKit reads .dockerignore, podman reads .containerignore. GitHub Actions
+# builds with buildx (docker), so both must exist and stay in sync.
+.git
+.github
+.gitignore
+.venv
+__pycache__
+.pytest_cache
+eval/reports
+docs
+*.md
+deploy
+Containerfile
+.containerignore
+.dockerignore
+Makefile
+charts
+scripts

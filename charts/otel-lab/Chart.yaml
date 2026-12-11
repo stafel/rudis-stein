@@ -1,0 +1,39 @@
+# One chart, one release, one namespace: the whole course lab.
+#
+# This replaces a five-Application app-of-apps. The point is what a student has
+# to read: `values.yaml` in this directory configures every component, and
+# `helm install` is a working deployment without Argo CD.
+#
+# Subcharts are pinned exactly, because a chart default that moves is how a lab
+# breaks between two course days. Bump deliberately, then run `make verify` and
+# `make arch` in the repository root.
+apiVersion: v2
+name: otel-lab
+description: >-
+  Batteries-included OpenTelemetry lab: collector, Prometheus, Loki, Tempo,
+  Grafana, dashboards, alerts and the shop-sim incident source.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+
+dependencies:
+  - name: prometheus
+    version: 29.45.1
+    repository: https://prometheus-community.github.io/helm-charts
+    condition: prometheus.enabled
+  - name: loki
+    version: 22.0.0
+    repository: https://grafana-community.github.io/helm-charts
+    condition: loki.enabled
+  - name: tempo
+    version: 3.2.1
+    repository: https://grafana-community.github.io/helm-charts
+    condition: tempo.enabled
+  - name: grafana
+    version: 14.4.0
+    repository: https://grafana-community.github.io/helm-charts
+    condition: grafana.enabled
+  - name: opentelemetry-collector
+    version: 0.178.1
+    repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+    condition: opentelemetry-collector.enabled

@@ -1,0 +1,674 @@
+# =============================================================================
+# The whole course lab, in one file.
+#
+# This is the only configuration a student has to read to know what is running:
+# five components, all in one namespace, wired to each other.
+#
+#   collector  the single OTLP ingress; it is the only way telemetry gets in
+#   prometheus metrics        -> remote write receiver
+#   loki       logs           -> /otlp/v1/logs
+#   tempo      traces         -> otlp grpc
+#   grafana    dashboards + alerts, datasources already wired to the other three
+#   shop-sim   the incident source (a Job that loads once, a Deployment to demo)
+#
+# Service names are pinned with fullnameOverride so that every endpoint below is
+# a short, predictable name (`prometheus:9090`, not
+# `otel-lab-prometheus-server:80`). Nothing here needs a DNS suffix.
+#
+# Persistence is off on purpose: a fresh cluster has no default StorageClass, and
+# a Pending PVC keeps a pod from ever starting - the single most common reason a
+# student's first install shows nothing. shop-sim re-emits its data on demand,
+# and the dashboards live in this chart, so a restart loses nothing that matters.
+#
+# Change anything here, then:  make verify && make arch
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Prometheus - metrics. Receives everything through remote write from the
+# collector, so it has no scrape jobs of its own and needs no cluster RBAC.
+# -----------------------------------------------------------------------------
+prometheus:
+  enabled: true
+  fullnameOverride: prometheus
+
+  server:
+    fullnameOverride: prometheus-server
+    # The collector is the only writer. The OTLP receiver lets a student curl
+    # the API directly; remote write is what the collector uses.
+    extraFlags:
+      - web.enable-lifecycle
+      - web.enable-remote-write-receiver
+      - web.enable-otlp-receiver
+    # Keep in step with loki (168h) and tempo (168h): a student who comes back
+    # the next day must still see yesterday's incident.
+    retention: 7d
+    persistentVolume:
+      enabled: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        # The sum of every limit in this file has to fit a 4 GB Raspberry Pi.
+        memory: 512Mi
+
+  # Nothing scrapes the cluster: every series arrives from the collector.
+  # Leaving these on would only burn CPU on a laptop.
+  rbac:
+    create: false
+  scrapeConfigs:
+    prometheus:
+      enabled: true
+    kubernetes-api-servers:
+      enabled: false
+    kubernetes-nodes:
+      enabled: false
+    kubernetes-nodes-cadvisor:
+      enabled: false
+    kubernetes-service-endpoints:
+      enabled: false
+    kubernetes-service-endpoints-slow:
+      enabled: false
+    prometheus-pushgateway:
+      enabled: false
+    kubernetes-services:
+      enabled: false
+    kubernetes-pods:
+      enabled: false
+    kubernetes-pods-slow:
+      enabled: false
+
+  # The sidecar that reloads the configmap. The chart default
+  # (prometheus-config-reloader v0.95.1) is amd64-only, which put the Prometheus
+  # pod into ImagePullBackOff on every Pi and Apple Silicon machine. v0.95.2 is
+  # multi-arch. `make arch` fails the build if a chart default regresses.
+  configmapReload:
+    prometheus:
+      enabled: true
+      image:
+        repository: quay.io/prometheus-operator/prometheus-config-reloader
+        tag: v0.95.2
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+
+  prometheus-node-exporter:
+    enabled: false
+  alertmanager:
+    enabled: false
+  prometheus-pushgateway:
+    enabled: false
+  kube-state-metrics:
+    enabled: false
+  networkPolicy:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+# Loki - logs. Single binary on the filesystem; the chart's default expects an
+# object store and a distributed deployment, which is far too much for a laptop.
+# -----------------------------------------------------------------------------
+loki:
+  enabled: true
+  fullnameOverride: loki
+  # Single tenant: no X-Scope-OrgID header needed by the collector.
+  deploymentMode: Monolithic
+
+  loki:
+    auth_enabled: false
+    commonConfig:
+      replication_factor: 1
+    storage:
+      type: filesystem
+    # tsdb/v13 is required for OTLP ingestion: it is the first schema version
+    # that supports structured metadata, which is where Loki keeps the
+    # trace_id/span_id that arrive with every OTLP log record.
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+    useTestSchema: false
+    limits_config:
+      retention_period: 168h
+    compactor:
+      retention_enabled: true
+      # Loki refuses to start with retention on unless a delete store is set.
+      delete_request_store: filesystem
+
+  singleBinary:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 600Mi
+    persistence:
+      enabled: false
+
+  # The simple-scalable components must be zero or the chart refuses to render.
+  write:
+    replicas: 0
+  read:
+    replicas: 0
+  backend:
+    replicas: 0
+
+  # A cluster-wide Role is not needed: nothing watches other namespaces. This
+  # also keeps the chart installable by a student whose cluster gives them
+  # namespace-scoped rights only.
+  rbac:
+    namespaced: true
+
+  # Optional machinery that only costs memory on a laptop.
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
+  lokiCanary:
+    enabled: false
+  test:
+    enabled: false
+  gateway:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+# Tempo - traces. Local blocks, 7 day retention to match the other two.
+# -----------------------------------------------------------------------------
+tempo:
+  enabled: true
+  fullnameOverride: tempo
+
+  tempo:
+    # Grafana queries Tempo over HTTP; streaming avoids timeouts on large traces.
+    streamOverHttpEnabled: true
+    # No phone home from a classroom.
+    reportingEnabled: false
+    # The chart default is 24h, which would drop traces before the next course
+    # day. Keep in step with prometheus (7d) and loki (168h).
+    retention: 168h
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        memory: 512Mi
+
+  persistence:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+# Grafana - dashboards and alerts. Datasources, the four course dashboards and
+# the alert rules are all provisioned from this chart, so a fresh install has
+# working panels and fires on the incident without anyone clicking.
+# -----------------------------------------------------------------------------
+grafana:
+  enabled: true
+  fullnameOverride: grafana
+
+  # Throwaway course credentials, deliberately in git: every student runs their
+  # own stack behind a port-forward, so there is no shared secret to protect.
+  #
+  # These are the TOP LEVEL keys, not admin.user/admin.password - the nested
+  # form does not exist in this chart version and is silently ignored, after
+  # which the chart generates a random password on every sync. Setting them
+  # explicitly is also what keeps the render deterministic (make verify fails on
+  # a non-deterministic render).
+  adminUser: admin
+  adminPassword: admin
+
+  # The dashboard sidecar reads ConfigMaps from this namespace, so it needs a
+  # namespaced Role. Cluster-wide rights are still not needed.
+  rbac:
+    create: true
+    namespaced: true
+
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      folderAnnotation: grafana_folder
+      provider:
+        # Fallback folder for a dashboard without a grafana_folder annotation.
+        folder: Course
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 400Mi
+
+  persistence:
+    enabled: false
+
+  # No `helm test` pod: it is a one-off curl container that adds noise to
+  # `kubectl get pods` for a test nobody runs in class.
+  testFramework:
+    enabled: false
+
+  # Off by default: no ingress controller is guaranteed on a student's cluster,
+  # and an Ingress that never routes is worse than no Ingress. Turn it on (and
+  # pin root_url, see docs/contract.md) once you know the class has one.
+  ingress:
+    enabled: false
+
+  # Each datasource is wired to the other two, so a student can start at a
+  # metric, jump to the trace that produced it and from there to the logs of
+  # that span. This cross-signal wiring is the reason the lab ships preconfigured
+  # instead of as three empty datasources.
+  datasources:
+    datasources.yaml:
+      apiVersion: 1
+      datasources:
+        - name: prometheus
+          type: prometheus
+          uid: prometheus
+          access: proxy
+          url: http://prometheus-server:80
+          isDefault: true
+          editable: false
+          jsonData:
+            # POST keeps long queries out of the url length limit.
+            httpMethod: POST
+            # Matches the emission interval, so Grafana picks a sane min step.
+            timeInterval: 15s
+            # Exemplars carry the trace id of the request that produced the
+            # sample, so a spike in the graph links to its trace.
+            exemplarTraceIdDestinations:
+              - name: trace_id
+                datasourceUid: tempo
+
+        - name: loki
+          type: loki
+          uid: loki
+          access: proxy
+          url: http://loki:3100
+          editable: false
+          jsonData:
+            # The collector keeps trace_id/span_id as Loki structured metadata,
+            # so this is a label match rather than a regex over the log line.
+            derivedFields:
+              - name: trace_id
+                matcherType: label
+                matcherRegex: trace_id
+                datasourceUid: tempo
+                url: "$${__value.raw}"
+
+        - name: tempo
+          type: tempo
+          uid: tempo
+          access: proxy
+          url: http://tempo:3200
+          editable: false
+          jsonData:
+            # Span -> the logs of that span, filtered by trace id.
+            tracesToLogsV2:
+              datasourceUid: loki
+              spanStartTimeShift: -5m
+              spanEndTimeShift: 5m
+              filterByTraceID: true
+              filterBySpanID: false
+            # Span -> RED metrics of the same service.
+            tracesToMetrics:
+              datasourceUid: prometheus
+              spanStartTimeShift: -5m
+              spanEndTimeShift: 5m
+              tags:
+                - key: service.name
+                  value: service_name
+            nodeGraph:
+              enabled: true
+
+  # File provisioning for alerting: each key is mounted as a file into
+  # /etc/grafana/provisioning/alerting.
+  #
+  # The chart runs these values through Helm's tpl, so Grafana's own
+  # {{ $labels }} / {{ $values }} templating must stay out of this block.
+  alerting:
+    contactPoints.yaml:
+      apiVersion: 1
+      contactPoints:
+        - orgId: 1
+          name: course-webhook
+          receivers:
+            - uid: course-webhook
+              type: webhook
+              disableResolveMessage: false
+              settings:
+                # The in-cluster sink from templates/alert-sink.yaml, so alerts
+                # are observable without mail or a chat account:
+                #   kubectl -n otel-lab logs deploy/alert-sink -f
+                url: http://alert-sink:8080/
+                httpMethod: POST
+
+    policies.yaml:
+      apiVersion: 1
+      policies:
+        - orgId: 1
+          receiver: course-webhook
+          group_by:
+            - grafana_folder
+            - alertname
+          group_wait: 10s
+          group_interval: 1m
+          repeat_interval: 4h
+
+    rules.yaml:
+      apiVersion: 1
+      groups:
+        - orgId: 1
+          name: course
+          folder: Course
+          interval: 1m
+          rules:
+            # The two alerts that matter for the exercise: one that fires on the
+            # damage (5xx), one that fires on the action (a destructive fix).
+            - uid: course-error-ratio
+              title: High error ratio
+              condition: C
+              noDataState: NoData
+              execErrState: Error
+              for: 2m
+              labels:
+                severity: warning
+              annotations:
+                summary: More than 5% of the requests fail.
+                description: Sum of 5xx divided by all requests over the last 5 minutes.
+              data:
+                - refId: A
+                  datasourceUid: prometheus
+                  relativeTimeRange:
+                    from: 600
+                    to: 0
+                  model:
+                    editorMode: code
+                    instant: true
+                    range: false
+                    intervalMs: 1000
+                    maxDataPoints: 43200
+                    refId: A
+                    datasource:
+                      type: prometheus
+                      uid: prometheus
+                    expr: |
+                      sum(rate(http_server_request_count_total{http_response_status_code=~"5.."}[5m]))
+                      / clamp_min(sum(rate(http_server_request_count_total[5m])), 1e-9)
+                - refId: C
+                  datasourceUid: __expr__
+                  relativeTimeRange:
+                    from: 600
+                    to: 0
+                  model:
+                    refId: C
+                    type: threshold
+                    expression: A
+                    intervalMs: 1000
+                    maxDataPoints: 43200
+                    datasource:
+                      type: __expr__
+                      uid: __expr__
+                    conditions:
+                      - evaluator:
+                          params:
+                            - 0.05
+                          type: gt
+                        operator:
+                          type: and
+                        query:
+                          params:
+                            - C
+                        reducer:
+                          params: []
+                          type: last
+                        type: query
+
+            - uid: course-no-requests
+              title: No requests are arriving
+              condition: C
+              noDataState: Alerting
+              execErrState: Error
+              for: 5m
+              labels:
+                severity: critical
+              annotations:
+                summary: The otel collector stopped delivering request metrics.
+                description: Check the collector log first, then the simulated source.
+              data:
+                - refId: A
+                  datasourceUid: prometheus
+                  relativeTimeRange:
+                    from: 600
+                    to: 0
+                  model:
+                    editorMode: code
+                    instant: true
+                    range: false
+                    intervalMs: 1000
+                    maxDataPoints: 43200
+                    refId: A
+                    datasource:
+                      type: prometheus
+                      uid: prometheus
+                    expr: sum(http_server_request_count_total)
+                - refId: C
+                  datasourceUid: __expr__
+                  relativeTimeRange:
+                    from: 600
+                    to: 0
+                  model:
+                    refId: C
+                    type: threshold
+                    expression: A
+                    intervalMs: 1000
+                    maxDataPoints: 43200
+                    datasource:
+                      type: __expr__
+                      uid: __expr__
+                    conditions:
+                      - evaluator:
+                          params:
+                            - 1
+                          type: lt
+                        operator:
+                          type: and
+                        query:
+                          params:
+                            - C
+                        reducer:
+                          params: []
+                          type: last
+                        type: query
+
+# -----------------------------------------------------------------------------
+# OpenTelemetry collector - the single ingress for all three signals.
+# -----------------------------------------------------------------------------
+opentelemetry-collector:
+  enabled: true
+  # mode deployment, one replica: there is one node's worth of data, and a
+  # DaemonSet would put an idle copy on every node.
+  mode: deployment
+  replicaCount: 1
+  image:
+    repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+  fullnameOverride: otel-collector
+  # The chart default of 1s is too short on a cold cluster.
+  readinessProbe:
+    initialDelaySeconds: 3
+
+  # memory_limiter takes limit_percentage of the *container* limit. Without a
+  # limit it falls back to node memory and the collector OOMKills instead of
+  # protecting itself.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 400Mi
+
+  config:
+    exporters:
+      # The chart also injects a `debug` exporter. Nothing lists it in a
+      # pipeline below, and the collector never starts a component that no
+      # pipeline references, so it stays silent rather than logging every record
+      # at 'detailed' and burying real errors.
+      #
+      # (The per-component app-of-apps this chart replaces set `debug: null`
+      # here. That works when values go straight to the subchart, but inside an
+      # umbrella a null cannot overwrite a subchart map, so it only produced a
+      # coalesce warning. Leaving it out is equivalent and quieter.)
+
+      # Buffer and retry instead of dropping data when a backend restarts: the
+      # collector has already acknowledged the client by then.
+      otlp_http/tempo:
+        endpoint: "http://tempo:4318"
+        tls:
+          insecure: true
+        sending_queue:
+          enabled: true
+          queue_size: 1000
+        retry_on_failure:
+          enabled: true
+
+      # Loki's OTLP endpoint is /otlp on the http port; the exporter appends
+      # /v1/logs. Resource attributes become stream labels and trace_id/span_id
+      # are kept as structured metadata.
+      otlp_http/loki:
+        endpoint: "http://loki:3100/otlp"
+        tls:
+          insecure: true
+        sending_queue:
+          enabled: true
+          queue_size: 1000
+        retry_on_failure:
+          enabled: true
+
+      # Posts to Prometheus' remote write receiver. This allowlist is what turns
+      # OTel resource attributes into real Prometheus labels, so a query reads
+      #   sum by (service_name) (http_server_request_count_total)
+      # instead of needing a target_info join. An attribute that is missing here
+      # is not queryable as a label - extend this list and docs/contract.md
+      # together.
+      #
+      # (resource_to_telemetry_conversion is the deprecated equivalent: it
+      # promotes every attribute, including service.instance.id.)
+      prometheus_remote_write:
+        endpoint: "http://prometheus-server:80/api/v1/write"
+        resource_constant_labels:
+          included:
+            - service.name
+            - k8s.namespace.name
+            - k8s.pod.name
+            - deployment.environment.name
+        sending_queue:
+          enabled: true
+          queue_size: 1000
+        retry_on_failure:
+          enabled: true
+
+    extensions:
+      # Mandatory for this chart: without health_check the readiness and
+      # liveness probes fail and the pod never becomes ready.
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    processors:
+      batch: {}
+      memory_limiter:
+        check_interval: 5s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+
+    receivers:
+      # Only OTLP. The chart's defaults also define jaeger, zipkin and a
+      # self-scrape prometheus receiver; none of them appears in the pipelines
+      # below, so none is started and no client is told its data was accepted.
+      # `docs/contract.md` records that the chart still renders those service
+      # ports - nothing listens there.
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          # Not ${env:MY_POD_IP}, so a port-forward reaches it from a laptop.
+          http:
+            endpoint: 0.0.0.0:4318
+
+    service:
+      extensions:
+        - health_check
+      telemetry:
+        metrics:
+          # 'detailed', not 'normal': at 'normal' the per-signal exporter
+          # counters are not exported at all, which leaves the Stack health
+          # dashboard empty. Cheap at course volumes, and it is what makes "is
+          # my data actually flowing" answerable.
+          level: detailed
+          readers:
+            - periodic:
+                interval: 60000
+                exporter:
+                  otlp:
+                    protocol: http/protobuf
+                    endpoint: http://prometheus-server:80/api/v1/otlp/v1/metrics
+
+      pipelines:
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp_http/loki]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus_remote_write]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp_http/tempo]
+
+# -----------------------------------------------------------------------------
+# shop-sim - the incident source. Rendered by this chart (templates/shop-sim).
+#
+# version: must match a published image tag. `make tag VERSION=x.y.z` publishes
+# one; deploy/*.yaml in the repository root is kept in step with this default.
+# -----------------------------------------------------------------------------
+shop-sim:
+  enabled: true
+  image:
+    repository: ghcr.io/stafel/rudis-stein
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  # The collector in this same namespace. Port 4317 is OTLP/gRPC.
+  otlpEndpoint: otel-collector:4317
+  # One-shot: backdate the whole incident into the last 45 minutes, so a fresh
+  # install has data in every backend the moment Argo reports Healthy.
+  load:
+    enabled: true
+    window: 45m
+    variant: leak-to-field
+    profile: vm
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+  # Live demo with the control API on :8081, for pausing the incident in class.
+  serve:
+    enabled: true
+    speed: 50
+    variant: leak-to-field
+    profile: vm
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 512Mi

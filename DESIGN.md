@@ -542,28 +542,62 @@ Restart the run instead.
 
 ## 11. Deployment
 
-### Image
+### Image and release artefacts
 
-Static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:non-root`
+Static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:nonroot`
 (or `scratch` + CA bundle), `ENTRYPOINT ["/shop-sim"]`, `USER 65532`, ~15 MB
-target. Built with podman:
+target. The architecture is a build argument, not a second Dockerfile:
+`FROM --platform=$BUILDPLATFORM` keeps the compile native and `$TARGETARCH`
+selects the output, so a multi-platform build never runs `go test` under qemu.
+`RUN_TESTS=false` skips the in-build test run when CI already ran it.
+
+Artefacts are addressed by the repository they live in, so nothing has to be
+registered separately:
+
+| Artefact | Address |
+|---|---|
+| image (amd64 + arm64 manifest list) | `ghcr.io/stafel/rudis-stein:<version>` |
+| binaries (linux/darwin × amd64/arm64) | `github.com/stafel/rudis-stein/releases/download/v<version>/` |
+
+`release.yml` runs on a `v*` tag: the test gate first, then the image and the
+four binaries, then the GitHub release with `SHA256SUMS`. Building is never on
+the student's path — `deploy/` only pulls. A local build reuses the published
+tag (`make image`), so compose and k3s resolve the same reference offline.
+
+### Cluster deployment: one chart, one namespace, one apply
+
+The lab is `charts/otel-lab`, a Helm chart with five vendored subcharts
+(prometheus, loki, tempo, grafana, opentelemetry-collector) plus templates for
+the alert sink, the dashboards and shop-sim. It installs into the single
+namespace `otel-lab`, and `deploy/argocd/app-of-apps.yaml` is one Argo CD
+Application that points at it:
 
 ```bash
-podman build -t localhost/shop-sim:0.1 .
+kubectl apply -f deploy/argocd/app-of-apps.yaml      # the one command
+helm upgrade --install otel-lab charts/otel-lab -n otel-lab --create-namespace
 ```
 
-### k3s
+`docs/deployment.md` records why this replaced the previous five-Application
+app-of-apps, and why a plain-manifest + OpenTelemetry-Operator deployment (the
+`grafana_standalone` shape) was rejected: a ~20k-line CRD and cluster-scoped
+RBAC are more to explain than to gain, and the chart renders **zero**
+cluster-scoped objects.
 
-- `deploy/k3s/10-collector.yaml` … `50-grafana.yaml` — collector + Prometheus
-  + Loki + Tempo + Grafana, with a `local-path` PVC for the stateful three.
-- `deploy/k3s/60-shop-sim-load-job.yaml` — `Job`, `restartPolicy: Never`,
-  `--speed max --window 45m`, used to pre-load a stack; `backoffLimit: 0`
-  because a deterministic run either succeeds or tells you why it didn't.
-- `deploy/k3s/61-shop-sim-deployment.yaml` — `Deployment` with `serve`, exposed
-  via `Service` on the pod network only.
-- Both carry `app.kubernetes.io/part-of: otel-lab` and a
-  `shop-sim.dev/synthetic: "true"` annotation so nobody mistakes the data for
-  real traffic.
+Ordering is handled by convergence rather than by sync waves: every collector
+exporter has `sending_queue` + `retry_on_failure`, and the incident load is a
+post-install/PostSync hook, so "backends before collector before Grafana" is no
+longer something a controller has to enforce.
+
+`shop-sim` is two objects with different lifetimes:
+
+- `Job/shop-sim-load` — `restartPolicy: Never`, `--window 45m`, `backoffLimit: 0`
+  because a deterministic run either succeeds or tells you why it didn't. It is
+  a hook, so an automated sync re-creates it instead of colliding with it.
+- `Deployment/shop-sim` — `serve` at 50x with the control API on `:8081`.
+
+Both carry `app.kubernetes.io/part-of: otel-lab` and a
+`shop-sim.dev/synthetic: "true"` annotation so nobody mistakes the data for real
+traffic.
 
 ### Local smoke test
 
@@ -586,8 +620,19 @@ internal/emit/           metrics, traces, logs construction
 internal/otlp/           gRPC client, batching, flow control
 internal/model/          cast, service and metric name registries
 scenarios/               incident YAML (embedded)
-deploy/k3s, deploy/compose
-docs/                    exercises + answer key (facilitator copy)
+
+charts/otel-lab/         the whole lab as one chart
+  values.yaml            every component's configuration, commented
+  dashboards/*.json      the four course dashboards, as plain JSON
+  charts/*.tgz           vendored subcharts (hermetic install)
+  templates/             alert sink, dashboards, shop-sim, helpers
+deploy/argocd/           the one Application + the bootstrap script
+deploy/compose/          laptop stack, no Kubernetes
+
+scripts/                 verify.sh, check-arch.py, check-public-image.py,
+                         smoke-test.sh
+docs/                    contract, deployment, exercises + answer key
+.github/workflows/       ci.yml (gate) and release.yml (image + binaries)
 Containerfile
 ```
 

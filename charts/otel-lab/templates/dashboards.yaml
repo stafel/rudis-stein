@@ -1,0 +1,40 @@
+{{- /*
+The four course dashboards, provisioned into Grafana by the dashboard sidecar
+(grafana.sidecar.dashboards in values.yaml watches for the
+`grafana_dashboard: "1"` label).
+
+The JSON lives in dashboards/*.json rather than inline here, for two reasons:
+
+  * a student can edit real JSON instead of yaml-inside-yaml, and
+  * `.Files.Get` does not run Helm's tpl, so Grafana's own `$service` and
+    `$__rate_interval` variables need no `$$` escaping - which is the one thing
+    that silently breaks a dashboard after it is moved.
+
+Adding a dashboard: drop <name>.json in dashboards/ and add it to the list
+below. `make verify` checks that every referenced datasource uid is actually
+provisioned.
+*/ -}}
+{{- $dashboards := list "course-red.json" "course-logs.json" "course-traces.json" "course-stack.json" }}
+{{- range $name := $dashboards }}
+{{- $body := $.Files.Get (printf "dashboards/%s" $name) }}
+{{- if not $body }}
+{{- fail (printf "dashboards/%s is missing from the chart" $name) }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dashboard-{{ $name | trimSuffix ".json" }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    # What the sidecar watches for. The value is configurable in values.yaml
+    # (grafana.sidecar.dashboards.label/labelValue) and must stay in step.
+    grafana_dashboard: "1"
+    {{- include "otel-lab.commonLabels" $ | nindent 4 }}
+  annotations:
+    # Folder inside Grafana; the sidecar reads this annotation.
+    grafana_folder: "Course"
+data:
+  {{ $name }}: |-
+{{ $body | indent 4 }}
+{{- end }}

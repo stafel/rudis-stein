@@ -1,0 +1,161 @@
+{{- /*
+shop-sim, the simulated telemetry source.
+
+Two objects with deliberately different lifetimes:
+
+  Job/shop-sim-load   backdates the whole incident into the last 45 minutes, so
+                      a fresh install has data in every backend immediately.
+                      It is a Helm hook AND an Argo CD PostSync hook: either
+                      controller runs it after the rest is healthy, which is
+                      what makes the load land instead of being dropped.
+
+                      `before-hook-creation` means a re-sync replaces the
+                      previous run instead of colliding with it - the failure
+                      mode of a plain Job under an automated sync policy.
+
+  Deployment/shop-sim the live demo: `serve` at 50x with the control API on
+                      :8081, so a class can pause the incident mid-flight.
+
+Both carry shop-sim.dev/synthetic, and so does every record the simulator emits.
+*/ -}}
+{{- $sim := index .Values "shop-sim" }}
+{{- if $sim.enabled }}
+{{- $img := $sim.image }}
+{{- $ns := include "otel-lab.namespace" . }}
+{{- if $sim.load.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shop-sim-load
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: shop-sim
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+  annotations:
+    {{- include "otel-lab.syntheticAnnotations" . | nindent 4 }}
+    # Argo CD: after every other resource in the sync is healthy.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # Helm: same intent, for `helm install` without Argo.
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "10"
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shop-sim
+        {{- include "otel-lab.commonLabels" . | nindent 8 }}
+      annotations:
+        {{- include "otel-lab.syntheticAnnotations" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shop-sim
+          image: "{{ $img.repository }}:{{ $img.tag }}"
+          imagePullPolicy: {{ $img.pullPolicy }}
+          args:
+            - load
+            - --otlp={{ $sim.otlpEndpoint }}
+            - --window={{ $sim.load.window }}
+            - --variant={{ $sim.load.variant }}
+            - --profile={{ $sim.load.profile }}
+            - --anchor=now
+          resources:
+            {{- toYaml $sim.load.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            # The image is scratch + one static binary: it never writes anywhere.
+            readOnlyRootFilesystem: true
+{{- end }}
+{{- if $sim.serve.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-sim
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: shop-sim
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+  annotations:
+    {{- include "otel-lab.syntheticAnnotations" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: shop-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shop-sim
+        {{- include "otel-lab.commonLabels" . | nindent 8 }}
+      annotations:
+        {{- include "otel-lab.syntheticAnnotations" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shop-sim
+          image: "{{ $img.repository }}:{{ $img.tag }}"
+          imagePullPolicy: {{ $img.pullPolicy }}
+          args:
+            - serve
+            - --otlp={{ $sim.otlpEndpoint }}
+            - --speed={{ $sim.serve.speed }}
+            - --variant={{ $sim.serve.variant }}
+            - --profile={{ $sim.serve.profile }}
+            - --anchor=now
+            - --control=:8081
+          ports:
+            - name: control
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: control
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: control
+            initialDelaySeconds: 10
+          resources:
+            {{- toYaml $sim.serve.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+---
+# Port-forward the control API with `make ui`, then:
+#   curl localhost:8081/status
+#   curl -X POST localhost:8081/control/pause
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-sim
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: shop-sim
+    {{- include "otel-lab.commonLabels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: shop-sim
+  ports:
+    - name: control
+      port: 8081
+      targetPort: control
+{{- end }}
+{{- end }}

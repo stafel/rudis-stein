@@ -1,0 +1,121 @@
+# Cheap gate on every push and pull request: format, vet, test, the evaluation
+# oracle, and a render/validate pass over the Argo CD applications.
+#
+# No image is built here. A release build is expensive (multi-platform, QEMU)
+# and belongs to release.yml; what CI has to catch is the class of bug Argo CD
+# reports as "Synced / Healthy" while a component is dead.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags-ignore: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # gofmt is a hard gate: an unformatted file is a review comment nobody
+      # wants to leave, and `make fmt` is one command.
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l . | grep -v '^$' || true)"
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt'd:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test ./...
+
+  # The workflows are shell inside yaml: a typo there fails silently until a
+  # release. actionlint also knows the GitHub context, which no yaml linter does.
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo" --workdir /repo \
+            rhysd/actionlint:latest -color
+
+  # Renders the lab chart exactly as Argo would, validates the dashboards, the
+  # endpoints and the RBAC, and checks that every image exists for amd64 and
+  # arm64. This is the gate that catches "valid yaml, dead pipeline".
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      # verify.sh runs strict schema validation when kubeconform is present.
+      - name: kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin kubeconform
+
+      - name: verify (render, endpoints, dashboards, schemas)
+        run: ./scripts/verify.sh
+
+      # A chart default or a tag that lost its arm64 build puts the pod in
+      # ImagePullBackOff on every Pi and Apple Silicon machine. Nothing in a
+      # helm render shows it, so it is asked of the registries directly.
+      - name: arch (amd64 + arm64 for every image)
+        run: ./scripts/check-arch.py
+
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: harness dependencies
+        run: pip install -r eval/requirements.txt
+
+      # The oracle needs no model and no cost, so it runs on every push. The
+      # judge/investigator path needs an API key and stays local.
+      - name: harness tests
+        run: python -m pytest eval/tests -q
+
+      # eval/config.yaml is gitignored, so this runs on the built-in defaults:
+      # small profile, 45m window, leak-to-field. The harness builds
+      # bin/shop-sim itself.
+      - name: deterministic oracle
+        run: python eval/run.py --skip-agent --variant leak-to-field --window 45m --profile small

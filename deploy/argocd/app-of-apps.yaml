@@ -1,0 +1,70 @@
+---
+# ============================================================================
+# The only file you apply.
+#
+#   kubectl apply -f deploy/argocd/app-of-apps.yaml
+#
+# It is one Argo CD Application, tracking one Helm chart in this repository.
+# That chart (charts/otel-lab) installs the whole lab into the single namespace
+# `otel-lab`:
+#
+#   otel-collector   the only OTLP ingress (4317 gRPC / 4318 HTTP)
+#   prometheus       metrics, via the collector's remote write
+#   loki             logs,    via the collector's OTLP/HTTP exporter
+#   tempo            traces,  via the collector's OTLP/HTTP exporter
+#   grafana          datasources wired to all three, four course dashboards,
+#                    the alert rules and the alert contact point
+#   alert-sink       what grafana's alerts are delivered to (no mail needed)
+#   shop-sim         the incident: a PostSync Job that loads 45 minutes of
+#                    backdated data, plus a live `serve` Deployment
+#
+# End state: open Grafana and the incident is already in every backend.
+#
+# Why a chart instead of five Applications (the previous shape): a student had
+# to read five `values:` blocks embedded in yaml-inside-yaml to know what ran.
+# Now there is one values.yaml, one namespace, and `helm install` works without
+# Argo CD at all. See docs/deployment.md for the alternatives considered.
+#
+# Prerequisite: Argo CD itself. `make bootstrap` installs it, then applies this.
+# ============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: otel-lab
+  namespace: argocd
+spec:
+  project: default
+  source:
+    # Public repository: Argo CD needs no credentials and no repository secret,
+    # so `kubectl apply` is genuinely enough.
+    repoURL: https://github.com/stafel/rudis-stein
+    targetRevision: main
+    path: charts/otel-lab
+    helm:
+      # The subcharts are vendored in charts/otel-lab/charts/, so the sync never
+      # has to reach a chart repository. A class does not fail because
+      # grafana-community.github.io is slow.
+      releaseName: otel-lab
+      # No values overrides on purpose: charts/otel-lab/values.yaml is the
+      # configuration. Keeping it in git makes every change reviewable and
+      # visible, instead of buried in an Application object in the cluster.
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: otel-lab
+
+  syncPolicy:
+    automated:
+      enabled: true
+      prune: true
+      selfHeal: true
+    # A cold cluster takes a minute to pull five images. Without a retry policy
+    # the Application sits in a failed state until somebody clicks refresh.
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m
+    syncOptions:
+      - CreateNamespace=true

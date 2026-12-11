@@ -1,0 +1,127 @@
+# Deploying the lab
+
+One file, one namespace, one chart.
+
+```bash
+make bootstrap                 # Argo CD (if missing) + kubectl apply of the one Application
+# or, without Argo CD at all:
+make helm-install
+```
+
+Everything lands in `otel-lab`. `kubectl -n otel-lab get pods` is the whole lab,
+and every endpoint is a short service name (`prometheus-server:80`,
+`loki:3100`, `tempo:4318`, `otel-collector:4317`).
+
+## What is deployed
+
+| Component | Image | Why it is there |
+|---|---|---|
+| `otel-collector` | opentelemetry-collector-contrib | the only OTLP ingress; fans out to the three backends |
+| `prometheus` | prom/prometheus | metrics, via the collector's remote write |
+| `loki` | grafana/loki | logs, via OTLP/HTTP to `/otlp` |
+| `tempo` | grafana/tempo | traces, via OTLP/HTTP |
+| `grafana` | grafana/grafana | dashboards, datasources wired to all three, alert rules |
+| `alert-sink` | python:3.12-alpine | what alerts are delivered to; no mail account needed |
+| `shop-sim` | ghcr.io/stafel/rudis-stein | the incident: a PostSync load Job + a live `serve` Deployment |
+
+## The structure, and why it is a chart
+
+The first version of this lab was an **app-of-apps**: one Argo CD Application
+pointing at seven more, each with its Helm values embedded as a string inside
+the Application manifest. It worked, and it taught Argo CD, but for a student
+whose goal is *reading telemetry* it had a real cost: to answer "what is the
+collector actually configured to do?" you had to render yaml that was itself
+nested inside a yaml string, in a file whose purpose is scheduling.
+
+`charts/otel-lab` collapses that into one Helm chart:
+
+- **one `values.yaml`** — every component's configuration, commented, in one
+  file that reads top to bottom;
+- **one namespace** — no `otelo11y-<component>` prefix to memorise, no
+  `*.svc.cluster.local` in any endpoint;
+- **one Application** — the sync status that matters is one row;
+- **`helm install` works without Argo CD**, so the chart is also the emergency
+  and offline path;
+- **dashboards are plain JSON** in `charts/otel-lab/dashboards/`, not JSON
+  escaped inside a ConfigMap inside a template, so a student edits a dashboard
+  and re-syncs.
+
+The subcharts are **vendored** in `charts/otel-lab/charts/*.tgz` (464 KB) and
+`Chart.lock` is committed. A sync therefore never contacts a chart repository: a
+class does not fail because `grafana-community.github.io` is slow, and
+`helm template` in CI is hermetic. Refresh them with `make deps` when bumping a
+version on purpose.
+
+### What was considered and rejected
+
+**A plain-manifest deployment with the OpenTelemetry Operator**
+(the shape of `kubernetes/grafana_standalone`). This makes every object visible
+in the repository, which is genuinely good for reading, but it costs more than
+it buys here:
+
+- the operator is a ~20,000-line CRD plus a controller Deployment and its RBAC,
+  which is a second control loop to explain before the first dashboard;
+- Prometheus, Loki, Tempo and Grafana have to be hand-maintained as
+  Deployments, ConfigMaps and Services — that is the maintenance burden the
+  upstream charts exist to absorb, and it drifts from upstream defaults;
+- it needs cluster-scoped RBAC (a `ClusterRole` to read nodes/pods), so a
+  student with namespace-scoped rights cannot install it. The chart renders
+  **zero** cluster-scoped objects, and `make verify` fails if one reappears.
+
+The one thing worth keeping from that style is the operator's *readability*, and
+the chart recovers it where it matters: the collector config, the datasources,
+the alert rules and the dashboards are all plain, commented configuration.
+
+**Separate values files per component** (`valueFiles` via Argo CD multi-source).
+That is more moving parts than one file, and it makes "what is running" a
+question across five documents again.
+
+**Keeping per-component Argo Applications but with values in files.** This keeps
+sync-wave ordering, which is the one real thing the app-of-apps did better: it
+guaranteed backends before collector before Grafana. In the chart, ordering is
+handled differently and deliberately:
+
+- the collector's exporters have `sending_queue` and `retry_on_failure`, so an
+  exporter whose backend is not ready yet retries instead of dropping data;
+- the load Job is a `post-install`/`PostSync` hook, so it runs after the rest;
+- Grafana only needs its datasources when someone opens the UI.
+
+That is the correct Kubernetes answer (controllers converge) rather than a
+scheduling order that only holds on a cold install.
+
+## Verified without a cluster
+
+`make verify` renders the chart and asserts the things Argo CD would happily
+report as `Synced / Healthy` while the pipeline is dead:
+
+| Check | Failure it catches |
+|---|---|
+| chart exists, subcharts vendored | a sync that cannot fetch a chart repo |
+| render is deterministic | `randAlphaNum` / `lookup` generating a new Grafana password every sync |
+| no PVC without a storage class | a `Pending` PVC that blocks a pod forever on a fresh cluster |
+| **every collector exporter endpoint is a rendered Service and an exposed port** | `tempo:4318` after a rename, or an endpoint with no scheme |
+| **every Grafana datasource url is a rendered Service** | a datasource pointing at a service that no longer exists |
+| dashboards are valid JSON, panels present, datasources provisioned | an empty panel that looks like "nothing happened" |
+| no cluster-scoped RBAC | an install that needs rights a student may not have |
+
+`make arch` covers the other half: that every image exists for `linux/amd64`
+**and** `linux/arm64`, so a Pi or Apple Silicon node does not land in
+`ImagePullBackOff`. The lab's own image is reported as `skip` before its first
+release and verified by `make public-check` afterwards.
+
+## Version bumping
+
+```bash
+# the lab image
+make tag VERSION=0.2.0                 # CI publishes ghcr.io/stafel/rudis-stein:0.2.0 (public)
+# then bump charts/otel-lab/values.yaml: shop-sim.image.tag
+
+# a subchart
+$EDITOR charts/otel-lab/Chart.yaml     # change the version
+make deps                              # re-vendor
+make verify && make arch
+```
+
+`deploy/compose/` is a separate, Kubernetes-free stack for a laptop with a
+container runtime and no cluster. It shares nothing with the chart, so a change
+to one does not silently change the other.

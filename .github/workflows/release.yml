@@ -1,0 +1,234 @@
+# Release artefacts for shop-sim, all addressed by the repository they live in:
+#
+#   container  ghcr.io/stafel/rudis-stein:<version>   (linux/amd64, linux/arm64)
+#   binaries   github.com/stafel/rudis-stein/releases/download/v<version>/...
+#
+# A tag is the only thing that publishes. `v0.1.0` produces the image tag
+# `0.1.0` and the binaries `shop-sim_0.1.0_<os>_<arch>`, so a student never has
+# to build anything to run the lab.
+#
+# The deployment manifests in deploy/ pin exactly these names; bumping a version
+# is a tag push plus a manifest edit, nothing else.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "version to build, e.g. 0.1.0 (no v prefix)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Gate first: an artefact nobody can trust is worse than no artefact, because
+  # the manifests point at it by name.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
+      - run: go test ./...
+
+  binaries:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Debian / x86 SBC
+          - { goos: linux, goarch: amd64 }
+          # Raspberry Pi 4/5 (64-bit OS), Apple Silicon, arm64 servers
+          - { goos: linux, goarch: arm64 }
+          # k3s in a Linux VM on an Intel Mac
+          - { goos: darwin, goarch: amd64 }
+          # k3s in a Linux VM, or running the simulator directly, on Apple Silicon
+          - { goos: darwin, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "building shop-sim ${version} for ${{ matrix.goos }}/${{ matrix.goarch }}"
+
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          name="shop-sim_${{ steps.version.outputs.version }}_${GOOS}_${GOARCH}"
+          go build -trimpath \
+            -ldflags "-s -w -X github.com/rudisstein/shop-sim/internal/cli.Version=${{ steps.version.outputs.version }}" \
+            -o "dist/${name}" ./cmd/shop-sim
+          # Cross-compiled binaries cannot be executed here, so assert the format
+          # instead: a darwin/arm64 build must not silently be an ELF file.
+          file "dist/${name}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shop-sim-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: resolve image name and version
+        id: meta
+        run: |
+          # GHCR rejects uppercase in a repository path, so lowercase it rather
+          # than assuming the owner name.
+          image="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "publishing ${image}:${version}"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/metadata-action@v5
+        id: tags
+        with:
+          images: ${{ steps.meta.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short,prefix=sha-
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      # A manifest list, not two images: the k3s node pulls by name and resolves
+      # its own architecture. Built from Containerfile so a local `podman build`
+      # and the published artefact are the same recipe.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: ${{ steps.tags.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            RUN_TESTS=false
+          provenance: true
+          sbom: true
+
+  # The image must be pullable with no credentials. GHCR creates a package
+  # private on its first push, and a private package is invisible to a student's
+  # kubelet: the push succeeds, CI is green, and every node gets
+  # `ImagePullBackOff: unauthorized`. So visibility is set here and then *proved*
+  # by asking the registry the way an anonymous node would.
+  public:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: make the package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          pkg="$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')"
+          # The owner may be a user or an organisation; the endpoints differ.
+          if gh api --method PATCH "/orgs/${owner}/packages/container/${pkg}" \
+               -f visibility=public >/dev/null 2>&1; then
+            echo "package visibility set to public (org: ${owner})"
+          elif gh api --method PATCH "/user/packages/container/${pkg}" \
+                 -f visibility=public >/dev/null 2>&1; then
+            echo "package visibility set to public (user: ${owner})"
+          else
+            # Not fatal on its own: the check below decides. It is fatal if the
+            # package really is still private.
+            echo "::warning::could not set package visibility automatically; \
+          flip it once at https://github.com/users/${owner}/packages/container/${pkg}/settings"
+          fi
+
+      - name: verify anonymous pull
+        run: |
+          ./scripts/check-public-image.py \
+            "${{ needs.image.outputs.image }}:${{ needs.image.outputs.version }}"
+
+  release:
+    needs: [binaries, image, public]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum ./* > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/shop-sim_*
+            dist/SHA256SUMS
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            Container image (public, linux/amd64 + linux/arm64):
+
+                ghcr.io/stafel/rudis-stein:${{ needs.image.outputs.version }}
+
+            Deploy the lab with a single command:
+
+                kubectl apply -f deploy/argocd/app-of-apps.yaml
