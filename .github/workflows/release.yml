@@ -210,6 +210,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          # `pattern` is not optional. buildx writes its own
+          # `<owner>~<repo>~<id>.dockerbuild` artifact into the same run for the
+          # provenance attestations, and download-artifact fails the whole step
+          # trying to fetch it ("Artifact download failed after 5 retries").
+          # Verified on run 48810641989: the image and binaries published fine,
+          # only this job failed.
+          pattern: shop-sim-*
 
       - name: checksums
         run: |
