@@ -1844,9 +1844,14 @@ func (e *engine) metrics(story time.Duration, ev *tickEvents) []emit.Metric {
 		emit.Metric{Service: model.ServiceCheckout, Name: "shop.revenue.total", Unit: "",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.Revenue,
 			Attrs: map[string]string{"currency": "CHF"}},
+		// No `reason` label. The only value it ever carried was
+		// `reason="checkout_failed"`, which is never true: carts accrue only while
+		// the shop is up, and while the shop is up checkout succeeds. A label whose
+		// single value is a lie is worse than no label - a student filtering on it
+		// concludes checkouts are failing during a healthy baseline.
 		emit.Metric{Service: model.ServiceCart, Name: "shop.cart.abandoned", Unit: "{cart}",
 			Instrument: model.Counter, Time: ts, Start: e.runStart, Value: cur.CartsAbandoned,
-			Attrs: map[string]string{"reason": "checkout_failed"}},
+			Attrs: map[string]string{}},
 	)
 
 	// --- newsletter -----------------------------------------------------------

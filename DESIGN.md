@@ -400,6 +400,16 @@ timestamp as its start. Two consequences worth knowing:
   lands as `shop_revenue_total{currency="CHF"}` rather than
   `shop_revenue_CHF_total`.
 
+**A count is exported as a whole number, and anything derived from it has to
+agree.** `wholeCounts` floors every family whose unit is a bare `{count}` before
+export, because six and a half orders is not a thing; money is exempt and keeps
+its cents. That exemption is why `shop.revenue.total` and `shop.orders.completed`
+are not simply proportional: revenue accrues per *whole* order
+(`averageOrderValue` = 94.50 CHF), so the ratio of the two counters is the average
+order value at every tick. Accruing revenue from the unrounded order rate made
+that ratio drift from 103.95 to 94.62 as the counter grew, which silently
+answers "what does an order cost?" with whatever the denominator happens to be.
+
 ### 7.2 What a mail metric may and may not label
 
 The delivery counters are the part of the dataset that most easily turns into a

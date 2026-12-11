@@ -78,6 +78,12 @@ const greyShare = 0.012
 // next attempt: the classic five-minute window.
 const greyHoldSteps = 5
 
+// averageOrderValue is what the shop books per completed order, in CHF. It is
+// the whole relationship between shop.orders.completed and shop.revenue.total:
+// the two are exported as separate counters, and this is the only thing that
+// keeps their ratio meaningful.
+const averageOrderValue = 94.5
+
 // Postfix queue names, in `mailq` order. The split matters because they are not
 // interchangeable: an active queue is work in progress, a deferred queue is work
 // that has failed at least once, and incoming is mail that has not been routed.
@@ -873,8 +879,17 @@ func (w *World) integrate() {
 		s.ShopUp = w.shopUp(story)
 		if s.ShopUp {
 			orderRate := 1.1 / 60.0 // per second
+			// Revenue accrues per *whole* order, not per fractional one.
+			//
+			// `wholeCounts` floors every counter whose unit is a bare count before
+			// it is exported - six and a half orders is not a thing - but revenue
+			// is money and keeps its cents. Accruing revenue from the unrounded
+			// order rate made the two siblings disagree: revenue/order drifted from
+			// 103.95 down to 94.62 instead of holding the average order value, so a
+			// student dividing the two got a number that changed with the counter.
+			priorWhole := math.Floor(orders)
 			orders += orderRate * dt
-			revenue += orderRate * dt * 94.5
+			revenue += (math.Floor(orders) - priorWhole) * averageOrderValue
 			carts += 0.6 / 60.0 * dt
 		}
 		// ---- database ------------------------------------------------------------------
