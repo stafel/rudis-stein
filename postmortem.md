@@ -7,7 +7,7 @@ durch das Business an den Helpdesk gemeldet. Level 2 hat die meisten der Inciden
 tiertem Lösungsvorgehen abgearbeitet.
 Beim CAB-Meeting am Mittwochmorgen wird festgestellt, dass die Spezialthemen-Postfächer keine
 neuen E-Mails erhalten haben seit Samstag. Nach einem Neustart des E-Mail-Servers scheint das
-Problem für kurze Zeit behoben. Ein nun empfangenes E-Mail an security@rudisautoteile.ch meldet, dass
+Problem für kurze Zeit behoben. Ein nun empfangenes E-Mail an security@rudisautotei.li meldet, dass
 im Newsletter-Verteiler die E-Mail-Addressen aller Kunden einsehbar sind. Abgesendet wurde das
 E-Mail am Montagabend von einem Onlineshop-Kunden.
 Das CAB informiert notfallmässig einen Entwickler des Onlineshop-Teams um die Änderung rückgängig

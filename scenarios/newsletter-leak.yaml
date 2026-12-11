@@ -8,7 +8,7 @@ apiVersion: sim/v1
 metadata:
   name: newsletter-leak
   description: >-
-    Friday-evening newsletter deploy on rudisautoteile.ch. A 3.1 MB message to 12400
+    Friday-evening newsletter deploy on rudisautotei.li. A 3.1 MB message to 12400
     customers blocks the MTA on a permanent 550, fills the spool, starves local
     mailboxes, and is finally "fixed" with a destructive database command that
     takes the shop down for the rest of the day.
@@ -18,15 +18,15 @@ metadata:
 
 cast:
   company: Rudis Autoteile
-  shop_fqdn: www.rudisautoteile.ch
-  mail_host: mail01.rudisautoteile.ch
+  shop_fqdn: www.rudisautotei.li
+  mail_host: mail01.rudisautotei.li
   subscribers: 12400            # verified newsletter recipients
   message_bytes: 3250586        # 3.1 MiB, inline images
   blocked_recipients: 6700      # gmx.ch + bluewin.ch, 550 blocked source IP (54% of the base)
   blocked_domains: [gmx.ch, bluewin.ch]
   external_domains: [gmx.ch, bluewin.ch, hispeed.ch, sunrise.ch, outlook.com, gmail.com]
   spool_max_bytes: 21474836480  # 20 GiB; 6700 stuck 3.1 MiB messages are 21.8 GB
-  local_mailboxes: [security@rudisautoteile.ch, newsletter@rudisautoteile.ch, jobs@rudisautoteile.ch, hrdienst@rudisautoteile.ch]
+  local_mailboxes: [security@rudisautotei.li, newsletter@rudisautotei.li, jobs@rudisautotei.li, hrdienst@rudisautotei.li]
   newsletter_id: NL-2024-11
   deploy_version: v1.4.0
   previous_version: v1.3.9      # exists in git, artifact was never kept

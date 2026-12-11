@@ -628,7 +628,7 @@ issues:
       - "message[-_ ]?id.*(campaign|newsletter|NL-20)"
       - "(campaign|newsletter).*message[-_ ]?id"
     note: >
-      `messageID` formatted `NL-2024-11.<hex>@www.rudisautoteile.ch` for every mail the
+      `messageID` formatted `NL-2024-11.<hex>@www.rudisautotei.li` for every mail the
       relay sent, so `NL-2024-11` found every order confirmation and the campaign
       looked like it started four minutes before the send. A black-box run over
       the control week reported it, and it would have been worse in the incident

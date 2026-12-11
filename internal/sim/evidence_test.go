@@ -102,7 +102,7 @@ func TestPostgresLogsTheOutageAftermath(t *testing.T) {
 
 // A Message-ID names a message, not the campaign that happens to be running. The
 // relay's ids were built from the newsletter's campaign id, so every order
-// confirmation carried `NL-2024-11.*@www.rudisautoteile.ch`: grepping for the campaign
+// confirmation carried `NL-2024-11.*@www.rudisautotei.li`: grepping for the campaign
 // returned the whole relay log, and the campaign appeared to start four minutes
 // before it did. A black-box run over the control week found it.
 func TestRelayMessageIDsNameTheMessage(t *testing.T) {

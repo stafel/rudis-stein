@@ -153,7 +153,7 @@ def sample_capture(tmp_path: Path) -> Path:
         log(6, "ticketing", "New ticket #8123 created: Postfach empfängt seit Samstag keine neuen Mails"),
         log(7, "postgres", "AUDIT statement executed by developer@bastion: DELETE FROM newsletter_recipients"),
         log(9, "ticketing", "New ticket #8124 created: Onlineshop nicht erreichbar"),
-        log(10, "mail01", "local[3312]: fatal: mail01.rudisautoteile.ch: No space left on device",
+        log(10, "mail01", "local[3312]: fatal: mail01.rudisautotei.li: No space left on device",
             severity="ERROR"),
     ]
     spans = [

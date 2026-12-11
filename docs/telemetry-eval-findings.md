@@ -508,7 +508,7 @@ Two real defects, both found by a black-box run rather than by reading the code.
 | Id | Defect | How it showed up |
 |---|---|---|
 | **KI-30** | The control week contained the incident's failed rebuild and rollback: `pipeline #1189` (`ambiguous argument 'v1.3.9'`), `pipeline #1190` (`MANIFEST_UNKNOWN`) and `delivery.build.failures = 2`. The phases exist in every variant, so the *events* were emitted unconditionally | An investigator reported "a failing deploy stage with no failure log", and the capture was checked directly |
-| **KI-31** | Every relay `Message-ID` was built from the newsletter campaign id: order confirmations carried `NL-2024-11.<hex>@www.rudisautoteile.ch`, so a grep for the campaign returned the whole relay log and the campaign appeared to start four minutes early | The investigator noticed the id before the campaign and called it a namespace collision |
+| **KI-31** | Every relay `Message-ID` was built from the newsletter campaign id: order confirmations carried `NL-2024-11.<hex>@www.rudisautotei.li`, so a grep for the campaign returned the whole relay log and the campaign appeared to start four minutes early | The investigator noticed the id before the campaign and called it a namespace collision |
 | **log/span duration** | The test send logged `in 4.2s` while its span lasted one story minute | The investigator compared the two and reported a contradiction |
 
 All three are fixed and guarded (`O-control-week-is-quiet`,

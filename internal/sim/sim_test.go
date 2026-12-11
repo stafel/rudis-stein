@@ -416,7 +416,7 @@ func TestSpoolExhaustionStopsLocalMail(t *testing.T) {
 	// The local mailboxes saw nothing while the spool was full.
 	var quiet, errored bool
 	for _, l := range rec.logs {
-		if strings.Contains(l.Body, "No space left on device") && strings.Contains(l.Body, "jobs@rudisautoteile.ch") {
+		if strings.Contains(l.Body, "No space left on device") && strings.Contains(l.Body, "jobs@rudisautotei.li") {
 			quiet = true
 		}
 		if strings.Contains(l.Body, "fatal:") && strings.Contains(l.Body, "No space left on device") {
