@@ -54,10 +54,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The binary from GitHub Releases, not the container image. Pulling
+      # rhysd/actionlint from Docker Hub failed twice in one day (500 then 504
+      # Gateway Timeout from its token endpoint), and a lint of a text file has
+      # no business depending on that registry. Pinned, so a new release cannot
+      # break the gate on its own.
       - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
         run: |
-          docker run --rm -v "$PWD:/repo" --workdir /repo \
-            rhysd/actionlint:latest -color
+          url="https://github.com/rhysd/actionlint/releases/download"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "${url}/v${ACTIONLINT_VERSION}/${tarball}" | sudo tar -xz -C /usr/local/bin actionlint
+          actionlint -color
 
   # Renders the lab chart exactly as Argo would, validates the dashboards, the
   # endpoints and the RBAC, and checks that every image exists for amd64 and
