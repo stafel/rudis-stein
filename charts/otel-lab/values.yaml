@@ -194,12 +194,15 @@ tempo:
     # The chart default is 24h, which would drop traces before the next course
     # day. Keep in step with prometheus (7d) and loki (168h).
     retention: 168h
+    # 512Mi was OOMKilled on a real cluster while ingesting the one-shot load:
+    # Tempo 3.x holds the WAL and a block in memory before flushing. 1Gi is the
+    # difference between a working lab and a CrashLoopBackOff on first install.
     resources:
       requests:
         cpu: 100m
-        memory: 192Mi
+        memory: 256Mi
       limits:
-        memory: 512Mi
+        memory: 1Gi
 
   persistence:
     enabled: false
@@ -507,12 +510,20 @@ opentelemetry-collector:
   # memory_limiter takes limit_percentage of the *container* limit. Without a
   # limit it falls back to node memory and the collector OOMKills instead of
   # protecting itself.
+  #
+  # 400Mi was too small in practice: the one-shot load pushes 45 minutes of the
+  # incident (tens of thousands of metric points and a few hundred thousand log
+  # records) through in about ten seconds, the limiter reached its threshold and
+  # started answering `Unavailable: data refused due to high memory usage` -
+  # which fails the load Job and crash-loops the live simulator. The limiter is
+  # doing its job; the container was simply sized for steady state and not for
+  # the deliberate burst that install performs.
   resources:
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 256Mi
     limits:
-      memory: 400Mi
+      memory: 1Gi
 
   config:
     exporters:
