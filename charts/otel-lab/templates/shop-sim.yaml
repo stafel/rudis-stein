@@ -74,13 +74,17 @@ metadata:
     {{- include "otel-lab.commonLabels" . | nindent 4 }}
   annotations:
     {{- include "otel-lab.syntheticAnnotations" . | nindent 4 }}
-    # Argo CD: after every other resource in the sync is healthy.
+    # Argo CD PostSync hook: runs after every other resource in the sync is
+    # healthy, which is what makes the load land instead of being dropped.
+    #
+    # Deliberately NOT also annotated with helm.sh/hook. Carrying both makes
+    # Argo exclude the object from the sync entirely - it completes with
+    # "all tasks run" and never creates the Job - so a fresh install silently
+    # ships an empty stack. Under plain `helm install` the Job is then an
+    # ordinary resource: created once, it runs once, which is the same effect
+    # that is wanted there.
     argocd.argoproj.io/hook: PostSync
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
-    # Helm: same intent, for `helm install` without Argo.
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
-    helm.sh/hook-weight: "10"
 spec:
   backoffLimit: 0
   template:
