@@ -19,6 +19,47 @@ Two objects with deliberately different lifetimes:
 Both carry shop-sim.dev/synthetic, and so does every record the simulator emits.
 */ -}}
 {{- $sim := index .Values "shop-sim" }}
+{{- /*
+Wait for the collector before starting.
+
+shop-sim dials OTLP once at startup and exits if nothing is listening yet. On a
+cold install the collector is often still pulling its image when the simulator
+starts, so the first pod crash-loops until the collector arrives. That is
+self-healing, but it looks broken, and under a tighter restart backoff it turns
+into CrashLoopBackOff.
+
+An init container that polls the TCP port is controller-agnostic: it works under
+Argo CD, under `helm install`, and under a bare kubectl apply, none of which
+guarantee ordering between two Deployments.
+*/ -}}
+{{- define "otel-lab.waitForCollector" -}}
+- name: wait-for-collector
+  image: docker.io/library/busybox:1.36
+  command: ["sh", "-c"]
+  args:
+    - |
+      host="{{ .host }}"
+      port="{{ .port }}"
+      echo "waiting for ${host}:${port} (up to {{ .timeoutSeconds }}s)"
+      i=0
+      until nc -z -w 2 "${host}" "${port}"; do
+        i=$((i + 1))
+        if [ "${i}" -ge {{ .timeoutSeconds }} ]; then
+          echo "gave up after ${i}s: ${host}:${port} never accepted a connection" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+      echo "${host}:${port} is accepting connections"
+  resources:
+    requests: {cpu: 5m, memory: 8Mi}
+    limits: {memory: 32Mi}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    readOnlyRootFilesystem: true
+{{- end -}}
 {{- if $sim.enabled }}
 {{- $img := $sim.image }}
 {{- $ns := include "otel-lab.namespace" . }}
@@ -56,6 +97,9 @@ spec:
         runAsUser: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        {{- $ep := splitList ":" $sim.otlpEndpoint }}
+        {{- include "otel-lab.waitForCollector" (dict "host" (index $ep 0) "port" (index $ep 1) "timeoutSeconds" 120) | nindent 8 }}
       containers:
         - name: shop-sim
           image: "{{ $img.repository }}:{{ $img.tag }}"
@@ -106,6 +150,9 @@ spec:
         runAsUser: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        {{- $ep := splitList ":" $sim.otlpEndpoint }}
+        {{- include "otel-lab.waitForCollector" (dict "host" (index $ep 0) "port" (index $ep 1) "timeoutSeconds" 120) | nindent 8 }}
       containers:
         - name: shop-sim
           image: "{{ $img.repository }}:{{ $img.tag }}"

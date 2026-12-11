@@ -42,8 +42,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-port_forward() { # namespace, service, local, remote
-  kubectl -n "${1}" port-forward "svc/${2}" "${3}:${4}" >/dev/null 2>&1 &
+port_forward() { # namespace, target (svc/... or deploy/...), local, remote
+  kubectl -n "${1}" port-forward "${2}" "${3}:${4}" >/dev/null 2>&1 &
   pids+=("$!")
 }
 
@@ -63,11 +63,14 @@ wait_for() { # url, name
 if [ "${SMOKE_NO_PORTFORWARD:-0}" != "1" ]; then
   command -v kubectl >/dev/null || { echo "kubectl is required" >&2; exit 1; }
   echo "== port-forwarding the stack"
-  port_forward "${NAMESPACE}" otel-collector 14318 4318
-  port_forward "${NAMESPACE}" otel-collector 14333 13133
-  port_forward "${NAMESPACE}" prometheus-server 19090 80
-  port_forward "${NAMESPACE}" loki 13100 3100
-  port_forward "${NAMESPACE}" tempo 13200 3200
+  port_forward "${NAMESPACE}" svc/otel-collector 14318 4318
+  # The health_check extension listens on 13133, which the chart's Service does
+  # not publish (it only carries the receivers). Forward the Deployment instead:
+  # port-forward reaches any port the pod is listening on.
+  port_forward "${NAMESPACE}" deploy/otel-collector 14333 13133
+  port_forward "${NAMESPACE}" svc/prometheus-server 19090 80
+  port_forward "${NAMESPACE}" svc/loki 13100 3100
+  port_forward "${NAMESPACE}" svc/tempo 13200 3200
   sleep 2
 fi
 
