@@ -99,6 +99,94 @@ recovers; ~6 600 messages stay deferred forever. The first
 
 ---
 
+## 2b. Reading the mail queue
+
+The queue is the subject of the incident, so it is worth reading as a set rather
+than one series at a time. `docs/contract.md` §3 has the reference table; this is
+how the pieces answer a question.
+
+### The six questions, in the order they are worth asking
+
+```promql
+# 1. Is work piling up, and where?
+postfix_qmgr_messages{queue="deferred"}          # failed at least once
+postfix_qmgr_messages{queue="active"}            # being delivered right now
+postfix_qmgr_messages{queue="incoming"}          # not routed yet
+
+# 2. How long has it been piling up?      <- the one that matters
+max(postfix_qmgr_queue_age_seconds)
+
+# 3. How full is the disk it is stacking on?
+postfix_qmgr_spool_used_bytes / postfix_qmgr_spool_max_bytes          # 1.0 = full
+node_filesystem_avail_bytes{mountpoint="/var/spool/postfix"}          # -> 0
+
+# 4. Is it descriptors rather than bytes?
+postfix_process_open_fds{postfix_process="qmgr"} / postfix_process_max_fds
+
+# 5. Rule out the neighbouring cause: inodes
+node_filesystem_files_free
+
+# 6. Sanity: the queue files can sit inside the spool, never outside it
+postfix_qmgr_queue_bytes / ignoring(spool) postfix_qmgr_spool_used_bytes   # <= 1
+```
+
+### What each one actually tells you
+
+| Series | Answers | Does **not** answer |
+|---|---|---|
+| `messages{queue="deferred"}` | work that failed and is waiting | whether it is stuck or just busy |
+| `messages{queue="active"}` | work in flight | whether it is making progress |
+| `messages{queue="incoming"}` | mail not yet routed | — |
+| `queue_age_seconds` | **how long** the oldest deferred message has waited | how many there are |
+| `queue_bytes` | footprint of the queue files | **which queue** holds them (not split) |
+| `spool_used/max` | how full the disk is | what filled it |
+| `avail_bytes` | what a process may still write | whether writes are *failing* yet |
+| `files_free` | inodes left | anything about bytes |
+| `process_open_fds` | descriptors per daemon | the machine's total |
+
+**The split is exclusive.** `active + deferred + incoming` is the total, so
+`sum(postfix_qmgr_messages)` is safe and does not double-count. The split exists
+because a single number cannot tell a stalled server from a busy one: 6 600 in
+`deferred` and 6 600 in `active` are opposite diagnoses.
+
+**Age over depth.** A count cannot separate "1 000 messages for a second" from
+"1 000 messages for two days", and the second one is this incident. That is why
+the alert in §12 fires on `queue_age_seconds > 3600` and takes the depth only as
+a corroborator.
+
+### Two traps specific to these series
+
+- **`process_open_fds` is the exporter's own table, not Postfix's.** It sits at a
+  handful out of its 1 MiB limit and does not move during the incident. The
+  exhaustion to look for is `postfix_process_open_fds{postfix_process="qmgr"}`,
+  which climbs with the queue and pins at 1 024 — the per-daemon limit.
+- **`files_free` barely moves.** That is its value: it *rules out* an inode
+  exhaustion, so a student can stop looking there. It is not a leading indicator.
+- **`queue_bytes` and `spool_used_bytes` do not match on a bare comparison.**
+  Both describe `mail01`, but the spool series carries an extra `spool` label, and
+  PromQL arithmetic matches on the *whole* label set - so
+  `postfix_qmgr_queue_bytes <= postfix_qmgr_spool_used_bytes` silently returns
+  nothing, which reads as "no data" rather than "you forgot `ignoring(spool)`".
+  The spool ratio above works because both sides carry the same labels.
+
+### The gaps are the exercise
+
+- `queue_bytes` is **total only, not per queue**. The incident is 3.1 MB messages
+  accumulating in `deferred`; a per-queue byte gauge would hand over "which queue
+  is eating the disk" without the reasoning. Recover it from the message count
+  times the message size.
+- There is **no per-recipient-domain depth**. "6 700 stuck for gmx.ch" has to come
+  out of the `550` log lines, not a label.
+
+### Why the spool limit is a metric
+
+`postfix_qmgr_spool_max_bytes` exists so fullness is a division of two series. It
+was previously a constant copied out of the scenario's `spool_max_bytes` into
+this document, which is correct until somebody edits the cast — at which point
+the answer key quietly stops matching the data.
+
+---
+
 ## 3. What did the receiving side say, and was the reaction correct?
 
 **Expectation.** `550 5.7.1 SPAM filter has blocked this source IP`, from
@@ -418,8 +506,8 @@ the second one separates "busy" from "stuck". Alert on the age.
 things that matter. Split it:
 
 ```promql
-rate(smtp_delivery_provider_permfail_total[5m]) by (provider_class)
- / rate(smtp_delivery_provider_attempts_total[5m]) by (provider_class)
+sum by (provider_class) (rate(smtp_delivery_provider_permfail_total[5m]))
+ / sum by (provider_class) (rate(smtp_delivery_provider_attempts_total[5m]))
 ```
 
 The `blocklist` provider refuses from its first attempt. The `greylist` provider
