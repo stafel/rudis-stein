@@ -1,6 +1,9 @@
 BINARY  := bin/shop-sim
 IMAGE   ?= localhost/shop-sim:0.1.0
 VERSION ?= 0.1.0-dev
+# Architectures for `make image-multi`: Debian/x86 SBC (amd64) and Raspberry Pi
+# 4/5, Apple Silicon, arm64 servers (arm64).
+PLATFORMS ?= linux/amd64,linux/arm64
 COMPOSE := $(shell command -v podman >/dev/null 2>&1 && echo "podman compose" || echo "docker compose")
 PYTHON  ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo python3)
 
@@ -10,7 +13,7 @@ EVAL_WINDOW  ?= 45m
 EVAL_PROFILE ?= vm
 EVAL_ARGS    ?=
 
-.PHONY: build test vet fmt image up down load plan run serve clean \
+.PHONY: build test vet fmt image image-multi image-push up down load plan run serve clean \
         eval-deps eval-capture eval-oracle eval eval-test eval-lint eval-rejudge
 
 build: ## build the binary
@@ -30,6 +33,12 @@ plan: build ## print the timeline and volume of the default run
 
 image: ## build the container image with podman
 	podman build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+
+image-multi: ## build a multi-arch manifest list ($(PLATFORMS))
+	podman build --platform $(PLATFORMS) --manifest $(IMAGE) --build-arg VERSION=$(VERSION) .
+
+image-push: image-multi ## push the multi-arch manifest to the registry in $(IMAGE)
+	podman manifest push --all $(IMAGE) docker://$(IMAGE)
 
 up: ## start the local lab stack
 	cd deploy/compose && $(COMPOSE) up -d

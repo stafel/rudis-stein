@@ -554,12 +554,12 @@ podman build -t localhost/shop-sim:0.1 .
 
 ### k3s
 
-- `deploy/k3s/00-namespace.yaml` … `10-otel-stack.yaml` — collector + Prometheus
-  + Loki + Tempo + Grafana, with a `local-path` PVC for each.
-- `deploy/k3s/20-shop-sim-job.yaml` — `Job`, `restartPolicy: Never`,
-  `--speed max --window 45m`, used to pre-load a student VM; `backoffLimit: 0`
+- `deploy/k3s/10-collector.yaml` … `50-grafana.yaml` — collector + Prometheus
+  + Loki + Tempo + Grafana, with a `local-path` PVC for the stateful three.
+- `deploy/k3s/60-shop-sim-load-job.yaml` — `Job`, `restartPolicy: Never`,
+  `--speed max --window 45m`, used to pre-load a stack; `backoffLimit: 0`
   because a deterministic run either succeeds or tells you why it didn't.
-- `deploy/k3s/30-shop-sim-deployment.yaml` — `Deployment` with `serve`, exposed
+- `deploy/k3s/61-shop-sim-deployment.yaml` — `Deployment` with `serve`, exposed
   via `Service` on the pod network only.
 - Both carry `app.kubernetes.io/part-of: otel-lab` and a
   `shop-sim.dev/synthetic: "true"` annotation so nobody mistakes the data for
@@ -617,4 +617,7 @@ Containerfile
 
 - Whether to ship an optional `Grafana` dashboard as a *facilitator* reference
   (not for students) — deferred until after the emitter works.
-- `arm64` image variant — trivial, only if lab nodes need it.
+- ~~`arm64` image variant~~ — resolved: the Containerfile cross-compiles from the
+  builder arch and `make image-multi` / `make image-push` produce a
+  `linux/amd64` + `linux/arm64` manifest list, so Debian, 64-bit Raspberry Pi and
+  Apple-Silicon Macs share one artifact (§11).

@@ -119,15 +119,50 @@ alert rules are the deliverable of the exercise and survive a restart of the
 lab. `grafana-data` is a named volume for that reason; the Prometheus, Loki and
 Tempo data is disposable and is not kept.
 
-On k3s:
+### k3s on Debian, Raspberry Pi and macOS
+
+The manifests are architecture-neutral; the only arch-specific artefact is the
+`shop-sim` image, which must match the node and be visible to that node's k3s
+containerd.
+
+| Host | Node arch | Build |
+|---|---|---|
+| Debian / x86 SBC | `linux/amd64` | `make image` |
+| Raspberry Pi 4/5, 64-bit OS | `linux/arm64` | `podman build --platform linux/arm64 ...` |
+| Apple Silicon Mac (k3s in a Linux VM, or `k3d`) | `linux/arm64` | `podman build --platform linux/arm64 ...` |
+| Intel Mac (k3s in a Linux VM, or `k3d`) | `linux/amd64` | `make image` |
+
+k3s is Linux-only: on macOS it runs inside a Linux VM (Lima, Multipass, UTM) or
+as `k3d` (k3s in Docker). The manifests are unchanged; only the import differs.
 
 ```bash
-podman build -t localhost/shop-sim:0.1.0 .
-k3s ctr images import <(podman save localhost/shop-sim:0.1.0)   # or push to a registry
+podman build -t localhost/shop-sim:0.1.0 .        # native arch
+k3s ctr images import <(podman save localhost/shop-sim:0.1.0)   # k3s node / VM
+# k3d:  k3d image import localhost/shop-sim:0.1.0 -c <cluster>
+
 kubectl apply -f deploy/k3s/
 ```
 
-`deploy/k3s/60-shop-sim-job.yaml` pre-loads a student VM;
+For a mixed-architecture cluster, build and push one manifest list instead of
+importing into every node, then point the two shop-sim manifests at it:
+
+```bash
+make image-push IMAGE=registry.example.com/shop-sim:0.1.0
+# edit deploy/k3s/60-*.yaml and 61-*.yaml: image: registry.example.com/shop-sim:0.1.0
+```
+
+Notes:
+
+- Use a 64-bit OS on the Pi: Tempo 2.6.1 has no `arm/v7` image, so 32-bit
+  Raspberry Pi OS cannot run the full stack. `linux/amd64` on a Pi is not a
+  thing; an x86 SBC is.
+- The stack requests ~1.5 GiB and can reach ~5.5 GiB at its limits. Give the k3s
+  VM at least 4 GiB (8 GiB is comfortable) and a Pi at least 4 GiB; below that,
+  start the simulator with `--profile small`.
+- Grafana is a `ClusterIP`. Reach it with
+  `kubectl -n otel-lab port-forward svc/grafana 3000:3000`, or add an Ingress.
+
+`deploy/k3s/60-shop-sim-load-job.yaml` pre-loads the stack;
 `deploy/k3s/61-shop-sim-deployment.yaml` runs it live with the control API.
 
 ## Evaluating the telemetry
