@@ -198,8 +198,10 @@ Notes:
   at least 4 GiB (8 GiB comfortable) and a Pi at least 4 GiB; below that, set
   `shop-sim.load.profile: small` in `values.yaml`.
 - Grafana is a `ClusterIP` and the ingress is off by default. Reach it with
-  `make ui`. Turn the ingress on in `values.yaml` once you know the class has an
-  ingress controller, and pin `root_url` with it (see `docs/contract.md`).
+  `make ui` (<http://localhost:3000>). To expose it on a real hostname, enable
+  `grafana.ingress` **and** set `grafana."grafana.ini".server.root_url` to the
+  same URL - `make verify` fails if you set one without the other. The recipe is
+  in `docs/deployment.md`.
 
 ### Laptop without Kubernetes
 

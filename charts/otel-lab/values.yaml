@@ -259,8 +259,31 @@ grafana:
     enabled: false
 
   # Off by default: no ingress controller is guaranteed on a student's cluster,
-  # and an Ingress that never routes is worse than no Ingress. Turn it on (and
-  # pin root_url, see docs/contract.md) once you know the class has one.
+  # and an Ingress that never routes is worse than no Ingress.
+  #
+  # If your cluster HAS an ingress controller, this is the whole recipe - and
+  # note the two keys, because both are easy to get wrong:
+  #
+  #   grafana:
+  #     ingress:
+  #       enabled: true
+  #       ingressClassName: traefik
+  #       hosts:
+  #         - otel-lab.example.org
+  #     grafana.ini:                    # <- a literal key containing a dot, NOT
+  #       server:                       #    a nested grafana: ini: block. It is
+  #         root_url: http://otel-lab.example.org/   # the grafana chart's own
+  #                                     #    naming, and a nested block is
+  #                                     #    silently ignored.
+  #
+  # root_url is not optional. The chart derives server.domain from the ingress
+  # host but leaves root_url unset, so Grafana falls back to
+  # http://<domain>:3000/ - a port no ingress serves. Login still works, because
+  # the login POST is relative, so the breakage only shows up afterwards in
+  # share/snapshot/embed links and public dashboards. `make verify` fails if an
+  # ingress is enabled without a matching root_url.
+  #
+  # Without an ingress controller, reach Grafana with `make ui` (port-forward).
   ingress:
     enabled: false
 

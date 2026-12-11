@@ -145,12 +145,76 @@ for d in docs:
                     parts = urlsplit(endpoint)
                     check(f"{ident} exporter {exp_name}", parts.hostname,
                           parts.port or (443 if parts.scheme == "https" else 80))
-        # grafana datasources provision urls as plain strings
-        for host, port in URL_RE.findall(body):
-            check(f"{ident}/{key}", host, int(port) if port else 80)
+        # Grafana datasources are internal service urls and must resolve.
+        # Everything else (server.root_url, public links) is by definition NOT a
+        # cluster Service, so it is checked against the ingress in step 4b.
+        if "datasources" in key:
+            for host, port in URL_RE.findall(body):
+                check(f"{ident}/{key}", host, int(port) if port else 80)
 
 sys.exit(1 if failed else 0)
 PY
+
+# --- 4b. an enabled ingress must be routed by root_url ---------------------
+# The grafana chart writes server.domain from the ingress host but never sets
+# root_url, so grafana falls back to http://<domain>:3000/ - a port no ingress
+# exposes. Login survives because the login POST is relative, so the breakage
+# only appears later in share links, snapshots and embeds: the same class as an
+# exporter endpoint without a scheme, and just as invisible to a render.
+python3 - "${RENDERED}" <<'PYEOF' || rc=1
+import sys, yaml
+from urllib.parse import urlsplit
+
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+hosts = {r["host"] for d in docs if d.get("kind") == "Ingress"
+         for r in (d.get("spec") or {}).get("rules") or [] if r.get("host")}
+
+failed = False
+if hosts:
+    # root_url lives in the grafana chart's "grafana.ini" configmap key
+    found = {}
+    for d in docs:
+        if d.get("kind") != "ConfigMap":
+            continue
+        for key, body in (d.get("data") or {}).items():
+            if not isinstance(body, str):
+                continue
+            section = None
+            for line in body.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    section = stripped[1:-1]
+                    continue
+                if section == "server" and stripped.startswith("root_url"):
+                    value = stripped.split("=", 1)[1].strip().strip("'\"")
+                    found[d["metadata"]["name"]] = value
+            # a domain with no root_url is the :3000 fallback
+            if section == "server" and "domain" in body and not found.get(d["metadata"]["name"]):
+                pass  # reported below via the missing-root_url case
+
+    if not found:
+        print(f"FAIL an Ingress is enabled for {sorted(hosts)} but no server.root_url "
+              f"is set: grafana will build absolute urls as http://<domain>:3000/",
+              file=sys.stderr)
+        print("     set grafana.\"grafana.ini\".server.root_url in values.yaml",
+              file=sys.stderr)
+        failed = True
+    for source, url in found.items():
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        if parts.hostname not in hosts:
+            print(f"FAIL {source}: root_url host {parts.hostname!r} is not an "
+                  f"ingress host {sorted(hosts)}", file=sys.stderr)
+            failed = True
+        elif port not in (80, 443):
+            print(f"FAIL {source}: root_url port {port} is not served by the "
+                  f"ingress (only 80/443)", file=sys.stderr)
+            failed = True
+        else:
+            print(f"OK   root_url {url} matches the ingress host")
+
+sys.exit(1 if failed else 0)
+PYEOF
 
 # --- 5. dashboards: valid json, only provisioned datasources ---------------
 # Checked against the render, not the template source: the sidecar only sees
