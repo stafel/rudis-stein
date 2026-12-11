@@ -589,6 +589,17 @@ opentelemetry-collector:
     limits:
       memory: 1Gi
 
+  # Publish the Prometheus exporter's port on the Service. Prometheus scrapes
+  # `otel-collector:8889`, so without a Service port the target is the pod port
+  # the Service does not route and every scrape times out - the series then
+  # silently never appear, which looks exactly like a broken pipeline.
+  ports:
+    metrics:
+      enabled: true
+      containerPort: 8889
+      servicePort: 8889
+      protocol: TCP
+
   config:
     exporters:
       # The chart also injects a `debug` exporter. Nothing lists it in a
