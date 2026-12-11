@@ -174,25 +174,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: make the package public
+      - name: make the package public (best effort)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           pkg="$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')"
           # The owner may be a user or an organisation; the endpoints differ.
-          if gh api --method PATCH "/orgs/${owner}/packages/container/${pkg}" \
-               -f visibility=public >/dev/null 2>&1; then
-            echo "package visibility set to public (org: ${owner})"
-          elif gh api --method PATCH "/user/packages/container/${pkg}" \
-                 -f visibility=public >/dev/null 2>&1; then
-            echo "package visibility set to public (user: ${owner})"
-          else
-            # Not fatal on its own: the check below decides. It is fatal if the
-            # package really is still private.
-            echo "::warning::could not set package visibility automatically; \
-          flip it once at https://github.com/users/${owner}/packages/container/${pkg}/settings"
-          fi
+          for endpoint in \
+            "/orgs/${owner}/packages/container/${pkg}" \
+            "/user/packages/container/${pkg}"; do
+            if gh api --method PATCH "${endpoint}" -f visibility=public >/dev/null 2>&1; then
+              echo "package visibility set to public via ${endpoint}"
+              exit 0
+            fi
+          done
+          # Not a failure: the token can legitimately lack admin on the package
+          # even when the package is already public, and GitHub answers 404
+          # rather than 403 in that case. The next step settles it by asking the
+          # registry anonymously, which is what a student's kubelet does.
+          echo "note: could not flip visibility automatically (token lacks admin on"
+          echo "      the package, or it is already public). The anonymous pull"
+          echo "      check below is authoritative."
+          echo "      Manual flip: https://github.com/users/${owner}/packages/container/${pkg}/settings"
 
       - name: verify anonymous pull
         run: |
